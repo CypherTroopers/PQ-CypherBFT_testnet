@@ -4,20 +4,210 @@ cypher Tutorial
 Public testnet fork
 --
 
-This branch supports chain ID 161666 from transaction block 393885.
-The inherited history through block 393884 uses chain ID 16166.
-The four validator identities and their endpoints are supplied separately.
-See [the fork configuration](params/config.go) and [committee validation](core/testnet.go).
+**Joining the PQ-CypherBFT testnet after PQ activation?** Follow steps 1–4
+below. No validator keys, PQ enrollment, mining or operator files are
+required to sync. The network ID is **161666**. Transaction blocks through
+**393884** retain chain ID **16166**. Block **393885** starts chain **161666**.
 
-The fork requires a separate data directory with the matching snapshot and
-a public committee manifest. This repository does not include operator
-configuration. The fork requires network ID 161666. A fresh genesis database
-cannot start this fork.
+Every new node starts with the original snapshot at transaction block
+**393884** (key block **374688**) and the original four seats, even after
+the committee changes. Your node downloads the later blocks from peers and
+checks the consensus rules at each height, including the switch to ML-DSA-44
+at key block **374698**. See [the fork configuration](params/config.go)
+and [snapshot checks](core/testnet.go).
 
-After PQ activation, follow [Join as a common miner](#join-as-a-common-miner)
-to compete for a seat with a new validator wallet. See
-[Miner commands](#miner-commands) to start mining, set an EVM reward
-wallet and verify a payment.
+### 1. Clone and build on Linux
+
+Use Bash on Debian or Ubuntu **x86-64** with a user who can run `sudo`.
+The commands use a separate data directory. Leave any existing chain and
+keystore untouched. Skip the general setup instructions further down this
+page. Never run `init` or `eth.rescueCommittee` for this fork.
+
+```bash
+sudo apt-get update && sudo apt-get install -y git ca-certificates
+git clone --branch publicTestNet --single-branch \
+  https://github.com/CypherTroopers/PQ-CypherBFT_testnet.git \
+  "$HOME/cypher-161666-src"
+```
+
+On a fresh system, review [update.sh](update.sh) before running it. It installs
+or updates system packages and toolchains, including Go, Rust, Node.js and
+PM2. Skip this command if the dependencies are already installed.
+
+```bash
+cd "$HOME/cypher-161666-src" && ./update.sh
+```
+
+```bash
+cd "$HOME/cypher-161666-src" &&
+export PATH="/usr/local/go/bin:$HOME/.cargo/bin:$PATH" &&
+make cypher && test -x build/bin/cypher && test -x build/bin/qc
+```
+
+### 2. Restore the snapshot once
+
+Allow space for the archive, about 2.4 GiB of extracted data and continuing
+archive growth. The following block creates a fresh directory, copies the
+[two public files](#public-committee-and-peers) from this README and checks
+the download before extraction. It stops if the directory already exists.
+Wait for `Snapshot ready`. The two archive checks compare the download
+against the release checksum and the pinned hash for this fork.
+
+```bash
+(
+  set -euo pipefail
+  umask 077
+  README="$HOME/cypher-161666-src/README.md"
+  DATA="$HOME/chaindb-161666"
+  mkdir "$DATA"
+  cd "$DATA"
+  for file in committee.json peers.toml; do
+    awk -v file="$file" '
+      $0 == "<!-- 161666 " file " -->" { found = 1; next }
+      found && /^```/ { if (copy) exit; copy = 1; next }
+      copy { print }
+    ' "$README" > "$file"
+  done
+  sha256sum -c - <<'CHECKSUMS'
+f1ce997a8b36c7ed81df3498fa65c33a1b44115dabaec8fd63ed7bcf50a4efd4  committee.json
+55c02192fd532578ac244731c49bbe3ef519dfd0835e7b5c2abd7786b55934de  peers.toml
+CHECKSUMS
+
+  wget https://github.com/CypherTroopers/tarlatest/releases/download/393884/chaindata0-393884.tar.zst \
+  && wget https://github.com/CypherTroopers/tarlatest/releases/download/393884/chaindata0-393884.tar.zst.sha256 \
+  && sha256sum -c chaindata0-393884.tar.zst.sha256 || exit 1
+  echo '5b4555f7f06db52d6ddc3392b487cd097631a21e0861e4bbc7e08ca6983ca4ff  chaindata0-393884.tar.zst' | sha256sum -c -
+  mkdir cypher
+  tar -I zstd -xf chaindata0-393884.tar.zst -C cypher
+  test -s cypher/chaindata/CURRENT
+  echo "Snapshot ready in $DATA"
+)
+```
+
+### 3. Start or restart your node
+
+The example queries `https://ifconfig.io` for **your** public IPv4 address.
+To skip this lookup, first run `export NODE_IP=192.0.2.10` with the example
+address replaced by yours. Use TCP/UDP 6000 for P2P and discovery. Miners
+also need inbound UDP 7102 for RNet and 7112 for QUIC (RNet port + 10).
+Forward those ports if mining behind NAT.
+
+```bash
+(
+  set -euo pipefail
+  cd "$HOME/cypher-161666-src"
+  DATA="$HOME/chaindb-161666"
+  test -s "$DATA/cypher/chaindata/CURRENT"
+  test -s "$DATA/committee.json"
+  BOOTNODES=$(awk -F '"' '$2 ~ /^enode:/ {print $2}' "$DATA/peers.toml" | paste -sd, -)
+  test -n "$BOOTNODES"
+  NODE_IP="${NODE_IP:-$(curl -4fsS --max-time 10 https://ifconfig.io)}"
+  exec ./build/bin/cypher \
+    --networkid 161666 \
+    --datadir "$DATA" \
+    --forkcommittee "$DATA/committee.json" \
+    --config "$DATA/peers.toml" \
+    --bootnodes "$BOOTNODES" \
+    --nat "extip:$NODE_IP" \
+    --port 6000 --rnetport 7102 \
+    --syncmode full --gcmode archive --cache 512 \
+    --miner.threads 1 --verbosity 4 --metrics \
+    console
+)
+```
+
+Keep the terminal open. The four peers are both discovery seeds and static
+peers for direct connections. HTTP and WebSocket RPC stay off. To stop the
+node, type `exit` in **this** console and wait for shutdown. To restart,
+repeat step 3 with the same files. Do not restore the snapshot again.
+
+### 4. Check synchronization
+
+Run these lines at the JavaScript prompt in the node terminal.
+
+```javascript
+Number(eth.chainId())
+net.version
+net.peerCount
+eth.syncing
+eth.blockNumber
+eth.keyBlockNumber
+eth.getBlock(393884).hash
+eth.pqCommitteeStatus().active
+```
+
+Both IDs should read `161666`. Check the block 393884 hash against
+`parentHash` in the [manifest below](#public-committee-and-peers).
+Wait for peers, a transaction height above
+393884, key height at least 374698, `eth.syncing === false` and
+`eth.pqCommitteeStatus().active === true`. A node with zero peers can also
+report `false` for syncing. If it stays at the snapshot, check outbound TCP
+to `77.216.193.77` on ports 31000–31003 and that the public nodes are online.
+
+For a final check, get a recent block number and hash from the public RPC in
+a separate terminal. In the console, run `eth.getBlock(number).hash` with
+that **same decimal number** once your node reaches it. The hashes must match.
+
+```bash
+curl -fsS https://rpc.funoncypherium.org/ -H 'Content-Type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["latest",false]}' |
+  python3 -c 'import json,sys; b=json.load(sys.stdin)["result"]; print(int(b["number"],16),b["hash"])'
+```
+
+You can now follow the [explorer](https://exp.funoncypherium.org/) or
+[Join as a common miner](#join-as-a-common-miner). A synced node can stay
+online without mining.
+
+### Public committee and peers
+
+Step 2 reads both blocks below automatically. Keep the four initial seats
+in order. The manifest contains the fork parent hashes, public BLS keys,
+committee addresses and RNet endpoints. The peer list contains the separate
+P2P node IDs and ports. No validator keystore is needed.
+
+<!-- 161666 committee.json -->
+```json
+{
+  "block": 393885,
+  "parentHash": "0x1be05d5201f8461d3b164255796ca606e24c4b6bf038f54579a7203f215ee7f9",
+  "keyNumber": 374688,
+  "keyHash": "0x84333b458dc50c9452805f1c6a68a13636e2000ee20f324f9c98f13df2432fca",
+  "committeeHash": "0x45e88baa678717dd42cc5f73adb4d3b6231768885b5507a4e64f6447886e05f4",
+  "committee": [
+    {
+      "address": "77.216.193.77:32000",
+      "coinbase": "0x3C6D5DdCA03E2a6bC20434F6cb67b0c5Da9c1756",
+      "public": "ffa3e3b757c2f8efd0692b052f0361750554cc6b0852ea7d276d0a6cdefc2319273b6d09ba79a74677e46cb81b2f4d46ad7127ebd4bd38084fa9d9112198a51b"
+    },
+    {
+      "address": "77.216.193.77:32001",
+      "coinbase": "0x6845860825D842eEDf354FAFc7575687f6C8852F",
+      "public": "f565f5935cf0ffc197a58883d059d834e6c972b61f08a32c9bb78a7e03a30f1eb649b1e52ff4adb278b75b6ed611d3262d3c4a81519078e151127ec57988d00e"
+    },
+    {
+      "address": "77.216.193.77:32002",
+      "coinbase": "0x0a279BF711574eFf383D062486359418301eEf2E",
+      "public": "65614720444c3d67dc4df3ae83606161406aec599eb231d04a3756d0afa9ca18d99378c719128816086d627feca321009a489577815893614a2c0cdc63aca685"
+    },
+    {
+      "address": "77.216.193.77:32003",
+      "coinbase": "0x350090374312EE8ADdEc2bc1543550653D4f7221",
+      "public": "61cdd8f7ab7eea159f3eb7464ac316326f84ed494d0058e9a30fdcd6496e882140b9c229284f2fd8730fab6cf08f80f27379541302c21e5c2a212472999f3a14"
+    }
+  ]
+}
+```
+
+<!-- 161666 peers.toml -->
+```toml
+[Node.P2P]
+StaticNodes = [
+  "enode://a542c42a364a474457c5e32abaa058db6b13789e5f9d48c4b41686d30d53e2f79f51c1253dcb792dd3e7ff8b22b066ca7375a51a9fb6868aa998f47242681ee4@77.216.193.77:31000",
+  "enode://64eb0f6d50f63156b4f72b92517f142a94048f93249a5df1af667090ff26a45857ebf6a9e1cf8de16489daec749d57b339148db8ccbaea72bcf8d4a2a5c3dbe6@77.216.193.77:31001",
+  "enode://25cda75eff840d77c1d4e39b35ac4b47f548790ef33d9d2f9ec99bac49c0c42f322cb60b21cf5c3b9cfa648c114296ae3279f7d245f753a765909fd44adb5bf3@77.216.193.77:31002",
+  "enode://6230cb3b9d0577a8870f2074b813fb1c8b94f0e1b7fd941e0575f9e7debfdfcc260d98b94722159df9981db1043bb6afbcb36698337520c3d6cadee87aa0f2b0@77.216.193.77:31003",
+]
+```
 
 Go version
 --
@@ -357,72 +547,33 @@ You gain a vote only when a confirmed key block selects your key.
 
 ### 1. Start a separate node
 
-Build with `make cypher` and keep `qc` beside `cypher`. Obtain the original
-snapshot at transaction block 393884 (key block 374688), its SHA-256
-checksum, the public fork committee JSON and a testnet peer's enode URL
-from the operator. Use a separate data directory with your own node key
-and keystore. Skip `init` and `eth.rescueCommittee`.
+Follow [Public testnet fork](#public-testnet-fork) through step 4. An
+already synced node can keep running. Use your own reachable IPv4 address
+and allow UDP 7102 and 7112 for the example RNet and QUIC ports.
 
-Run these commands from the repository root. Replace the example paths
-and IPv4 address. Keep the same data directory and manifest on restart.
+### 2. Attach over IPC and check eligibility
 
-```sh
-DATA="$HOME/cypher-161666"
-MANIFEST="/path/to/committee.json"
-NODE_IP="192.0.2.10"
+Leave the first terminal running. Open a second terminal and attach to
+the Unix socket. The built-in `console` can show sync status, but PQ wallet
+creation, listing and mining require [local IPC](reconfig/enrollment.go).
+
+```bash
+cd "$HOME/cypher-161666-src" &&
+./build/bin/cypher attach "ipc:$HOME/chaindb-161666/cypher.ipc"
 ```
 
-**First setup only** — place the archive and its checksum file in the
-same directory. Check that the last command succeeds before starting.
-
-```sh
-(
-  cd /path/to/snapshot &&
-  sha256sum -c chaindata0-393884.tar.zst.sha256 &&
-  mkdir -p "$DATA" && mkdir "$DATA/cypher" &&
-  tar -I zstd -xf chaindata0-393884.tar.zst -C "$DATA/cypher" &&
-  test -s "$DATA/cypher/chaindata/CURRENT"
-)
-```
-
-Use an IPv4 address reachable by the committee. The example uses TCP
-30303 for ETH and UDP 7100 for RNet with QUIC on UDP 7110
-(`rnetport + 10`). Allow the relevant ports through your firewall and NAT.
-Keep HTTP and WebSocket RPC disabled.
-
-```sh
-./build/bin/cypher --datadir "$DATA" --networkid 161666 \
-  --forkcommittee "$MANIFEST" --syncmode full --gcmode archive \
-  --cache 512 --miner.threads 1 --nat "extip:$NODE_IP" \
-  --port 30303 --rnetport 7100 \
-  --nodiscover --bootnodes "" --discovery.dns ""
-```
-
-### 2. Connect and check the chain
-
-In another terminal, attach to the same data directory.
-
-```sh
-./build/bin/cypher attach "ipc:$HOME/cypher-161666/cypher.ipc"
-```
-
-In the IPC console, add the operator's testnet peer. Repeat for other
-peers and after restarts if you use manual peering.
+Use the attached console for the rest of these steps. Typing `exit` here
+disconnects this console and leaves the node running.
 
 ```javascript
-admin.addPeer("<testnet enode URL>")
-Number(eth.chainId())
-net.version
 net.peerCount
 eth.syncing
-eth.blockNumber
 eth.keyBlockNumber
 eth.pqCommitteeStatus().active
 ```
 
-Check that both IDs are 161666, at least one peer is connected, both
-heights match a current testnet peer, `eth.syncing` is `false` and
-`active` is `true`. An isolated node can also report `eth.syncing === false`.
+Wait until your node matches the public chain, the key height is at least
+374698 and `active` is `true`. Only the initial validators needed to enroll.
 
 ### 3. Start PoW and set the reward address
 
