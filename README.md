@@ -4,7 +4,7 @@ cypher Tutorial
 Public testnet fork
 --
 
-**Joining the PQ-CypherBFT testnet after PQ activation?** Follow steps 1–4
+**Joining the PQ-CypherBFT testnet after PQ activation?** Follow steps 1–3
 below. No validator keys, PQ enrollment, mining or operator files are
 required to sync. The network ID is **161666**. Transaction blocks through
 **393884** retain chain ID **16166**. Block **393885** starts chain **161666**.
@@ -21,7 +21,7 @@ and [snapshot checks](core/testnet.go).
 Use Bash on Debian or Ubuntu **x86-64** with a user who can run `sudo`.
 The commands use a separate data directory. Leave any existing chain and
 keystore untouched. Skip the general setup instructions further down this
-page. Never run `init` or `eth.rescueCommittee` for this fork.
+page. Do not run `init` on your live data or call `eth.rescueCommittee`.
 
 ```bash
 sudo apt-get update && sudo apt-get install -y git ca-certificates
@@ -44,10 +44,45 @@ export PATH="/usr/local/go/bin:$HOME/.cargo/bin:$PATH" &&
 make cypher && test -x build/bin/cypher && test -x build/bin/qc
 ```
 
-### 2. Restore the snapshot once
+### 2. Start or restart with one command
 
-Allow space for the archive, about 2.4 GiB of extracted data and continuing
-archive growth. The following block creates a fresh directory, copies the
+After building, use the same command for the first start and every restart.
+Allow about 540 MiB for the download, 2.4 GiB for the extracted snapshot
+and additional disk space as the archive grows.
+
+```bash
+cd "$HOME/cypher-161666-src" && ./start.sh
+```
+
+- **First start.** [start.sh](start.sh) reads the [public committee and peers](#public-committee-and-peers)
+  below. It runs `cypher init genesis.json` in a temporary directory, keeps
+  the node key and deletes only the temporary genesis database. It downloads
+  the 393884 archive and checksum, checks the pinned SHA-256, extracts the
+  database and moves it into place before launching the node.
+- **Restart.** The script reuses `$HOME/chaindb-161666`, including a snapshot
+  restored with the earlier manual instructions. It skips initialization,
+  download and extraction. If an existing database looks incomplete, it
+  stops without replacing it. Keep your keystore and node key backed up.
+- **Prepare without starting.** Run `./start.sh --setup-only`. When ready,
+  run `./start.sh`. Use `./start.sh --no-console` for a process manager.
+
+The script queries `https://ifconfig.io` for your IPv4 address at launch.
+To skip the lookup, set `NODE_IP` to your own IPv4 address. Use TCP/UDP 6000
+for P2P and discovery. Miners also need inbound UDP 7102 for RNet and 7112
+for QUIC. Forward those ports if mining behind NAT.
+
+To select another dedicated testnet data directory, export
+`CYPHER_DATADIR` with its absolute path before each run. Keep the same
+setting in any shell you use for IPC. HTTP and WebSocket RPC stay off.
+In the default mode, keep the node terminal open. Type `exit` there and
+wait for shutdown before restarting.
+
+<details>
+<summary>Manual alternative to start.sh</summary>
+
+#### Restore once
+
+The following block creates a fresh directory, copies the
 [two public files](#public-committee-and-peers) from this README and checks
 the download before extraction. It stops if the directory already exists.
 Wait for `Snapshot ready`. The two archive checks compare the download
@@ -84,7 +119,7 @@ CHECKSUMS
 )
 ```
 
-### 3. Start or restart your node
+#### Start or restart manually
 
 The example queries `https://ifconfig.io` for **your** public IPv4 address.
 To skip this lookup, first run `export NODE_IP=192.0.2.10` with the example
@@ -117,13 +152,21 @@ Forward those ports if mining behind NAT.
 ```
 
 Keep the terminal open. The four peers are both discovery seeds and static
-peers for direct connections. HTTP and WebSocket RPC stay off. To stop the
-node, type `exit` in **this** console and wait for shutdown. To restart,
-repeat step 3 with the same files. Do not restore the snapshot again.
+peers for direct connections. On restart, repeat only the start command.
 
-### 4. Check synchronization
+</details>
 
-Run these lines at the JavaScript prompt in the node terminal.
+### 3. Check synchronization
+
+Use the JavaScript prompt in the node terminal. If you started the node
+with `--no-console`, first open a local IPC console in another terminal.
+
+```bash
+cd "$HOME/cypher-161666-src" &&
+./build/bin/cypher attach "ipc:${CYPHER_DATADIR:-$HOME/chaindb-161666}/cypher.ipc"
+```
+
+Run the following checks in the console.
 
 ```javascript
 Number(eth.chainId())
@@ -160,7 +203,7 @@ online without mining.
 
 ### Public committee and peers
 
-Step 2 reads both blocks below automatically. Keep the four initial seats
+The launcher reads both blocks below automatically. Keep the four initial seats
 in order. The manifest contains the fork parent hashes, public BLS keys,
 committee addresses and RNet endpoints. The peer list contains the separate
 P2P node IDs and ports. No validator keystore is needed.
@@ -547,7 +590,7 @@ You gain a vote only when a confirmed key block selects your key.
 
 ### 1. Start a separate node
 
-Follow [Public testnet fork](#public-testnet-fork) through step 4. An
+Follow [Public testnet fork](#public-testnet-fork) through step 3. An
 already synced node can keep running. Use your own reachable IPv4 address
 and allow UDP 7102 and 7112 for the example RNet and QUIC ports.
 
@@ -559,7 +602,7 @@ creation, listing and mining require [local IPC](reconfig/enrollment.go).
 
 ```bash
 cd "$HOME/cypher-161666-src" &&
-./build/bin/cypher attach "ipc:$HOME/chaindb-161666/cypher.ipc"
+./build/bin/cypher attach "ipc:${CYPHER_DATADIR:-$HOME/chaindb-161666}/cypher.ipc"
 ```
 
 Use the attached console for the rest of these steps. Typing `exit` here
