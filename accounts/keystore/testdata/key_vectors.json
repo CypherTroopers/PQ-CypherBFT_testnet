@@ -1,0 +1,170 @@
+{
+  "V1": {
+    "test1": {
+      "json": {
+        "Crypto": {
+          "cipher": "aes-128-cbc",
+          "cipherparams": {
+            "iv": "35337770fc2117994ecdcad026bccff4"
+          },
+          "ciphertext": "6143d3192db8b66eabd693d9c4e414dcfaee52abda451af79ccf474dafb35f1bfc7ea013aa9d2ee35969a1a2e8d752d0",
+          "kdf": "scrypt",
+          "kdfparams": {
+            "dklen": 32,
+            "n": 262144,
+            "p": 1,
+            "r": 8,
+            "salt": "9afcddebca541253a2f4053391c673ff9fe23097cd8555d149d929e4ccf1257f"
+          },
+          "mac": "3f3d5af884b17a100b0b3232c0636c230a54dc2ac8d986227219b0dd89197644",
+          "version": "1"
+        },
+        "address": "cb61d5a9c4896fb9658090b597ef0e7be6f7b67e",
+        "id": "e25f7c1f-d318-4f29-b62c-687190d4d299",
+        "version": "1"
+      },
+      "password": "g",
+      "priv": "d1b1178d3529626a1a93e073f65028370d14c7eb0936eb42abef05db6f37ad7d"
+    }
+  },
+  "V3": {
+    "wikipage_test_vector_scrypt": {
+      "json": {
+        "crypto": {
+          "cipher": "aes-128-ctr",
+          "cipherparams": {
+            "iv": "83dbcc02d8ccb40e466191a123791e0e"
+          },
+          "ciphertext": "d172bf743a674da9cdad04534d56926ef8358534d458fffccd4e6ad2fbde479c",
+          "kdf": "scrypt",
+          "kdfparams": {
+            "dklen": 32,
+            "n": 262144,
+            "r": 1,
+            "p": 8,
+            "salt": "ab0c7876052600dd703518d6fc3fe8984592145b591fc8fb5c6d43190334ba19"
+          },
+          "mac": "2103ac29920d71da29f15d75b4a16dbe95cfd7ff8faea1056c33131d846e3097"
+        },
+        "id": "3198bc9c-6672-5ab3-d995-4942343ae5b6",
+        "version": 3
+      },
+      "password": "testpassword",
+      "priv": "7a28b5ba57c53603b0b07b56bba752f7784bf506fa95edc395f5cf6c7514fe9d"
+    },
+    "wikipage_test_vector_pbkdf2": {
+      "json": {
+        "crypto": {
+          "cipher": "aes-128-ctr",
+          "cipherparams": {
+            "iv": "6087dab2f9fdbbfaddc31a909735c1e6"
+          },
+          "ciphertext": "5318b4d5bcd28de64ee5559e671353e16f075ecae9f99c7a79a38af5f869aa46",
+          "kdf": "pbkdf2",
+          "kdfparams": {
+            "c": 262144,
+            "dklen": 32,
+            "prf": "hmac-sha256",
+            "salt": "ae3cd4e7013836a3df6bd7241b12db061dbe2c6785853cce422d148a624ce0bd"
+          },
+          "mac": "517ead924a9d0dc3124507e3393d175ce3ff7c1e96529c6c555ce9e51205e9b2"
+        },
+        "id": "3198bc9c-6672-5ab3-d995-4942343ae5b6",
+        "version": 3
+      },
+      "password": "testpassword",
+      "priv": "7a28b5ba57c53603b0b07b56bba752f7784bf506fa95edc395f5cf6c7514fe9d"
+    },
+    "31_byte_key": {
+      "json": {
+        "crypto": {
+          "cipher": "aes-128-ctr",
+          "cipherparams": {
+            "iv": "e0c41130a323adc1446fc82f724bca2f"
+          },
+          "ciphertext": "9517cd5bdbe69076f9bf5057248c6c050141e970efa36ce53692d5d59a3984",
+          "kdf": "scrypt",
+          "kdfparams": {
+            "dklen": 32,
+            "n": 2,
+            "r": 8,
+            "p": 1,
+            "salt": "711f816911c92d649fb4c84b047915679933555030b3552c1212609b38208c63"
+          },
+          "mac": "d5e116151c6aa71470e67a7d42c9620c75c4d23229847dcc127794f0732b0db5"
+        },
+        "id": "fecfc4ce-e956-48fd-953b-30f8b52ed66c",
+        "version": 3
+      },
+      "password": "foo",
+      "priv": "fa7b3db73dc7dfdf8c5fbdb796d741e4488628c41fc4febd9160a866ba0f35"
+    },
+    "30_byte_key": {
+      "json": {
+        "crypto": {
+          "cipher": "aes-128-ctr",
+          "cipherparams": {
+            "iv": "3ca92af36ad7c2cd92454c59cea5ef00"
+          },
+          "ciphertext": "108b7d34f3442fc26ab1ab90ca91476ba6bfa8c00975a49ef9051dc675aa",
+          "kdf": "scrypt",
+          "kdfparams": {
+            "dklen": 32,
+            "n": 2,
+            "r": 8,
+            "p": 1,
+            "salt": "d0769e608fb86cda848065642a9c6fa046845c928175662b8e356c77f914cd3b"
+          },
+          "mac": "75d0e6759f7b3cefa319c3be41680ab6beea7d8328653474bd06706d4cc67420"
+        },
+        "id": "a37e1559-5955-450d-8075-7b8931b392b2",
+        "version": 3
+      },
+      "password": "foo",
+      "priv": "81c29e8142bb6a81bef5a92bda7a8328a5c85bb2f9542e76f9b0f94fc018"
+    }
+  },
+  "Light": {
+    "address": "45dea0fb0bba44f4fcf290bba71fd57d7117cbb8",
+    "crypto": {
+      "cipher": "aes-128-ctr",
+      "ciphertext": "b87781948a1befd247bff51ef4063f716cf6c2d3481163e9a8f42e1f9bb74145",
+      "cipherparams": {
+        "iv": "dc4926b48a105133d2f16b96833abf1e"
+      },
+      "kdf": "scrypt",
+      "kdfparams": {
+        "dklen": 32,
+        "n": 2,
+        "p": 1,
+        "r": 8,
+        "salt": "004244bbdc51cadda545b1cfa43cff9ed2ae88e08c61f1479dbb45410722f8f0"
+      },
+      "mac": "39990c1684557447940d4c69e06b1b82b2aceacb43f284df65c956daf3046b85"
+    },
+    "id": "ce541d8d-c79b-40f8-9f8c-20f59616faba",
+    "version": 3
+  },
+  "V1File": {
+    "address": "cb61d5a9c4896fb9658090b597ef0e7be6f7b67e",
+    "Crypto": {
+      "cipher": "aes-128-cbc",
+      "ciphertext": "6143d3192db8b66eabd693d9c4e414dcfaee52abda451af79ccf474dafb35f1bfc7ea013aa9d2ee35969a1a2e8d752d0",
+      "cipherparams": {
+        "iv": "35337770fc2117994ecdcad026bccff4"
+      },
+      "kdf": "scrypt",
+      "kdfparams": {
+        "n": 262144,
+        "r": 8,
+        "p": 1,
+        "dklen": 32,
+        "salt": "9afcddebca541253a2f4053391c673ff9fe23097cd8555d149d929e4ccf1257f"
+      },
+      "mac": "3f3d5af884b17a100b0b3232c0636c230a54dc2ac8d986227219b0dd89197644",
+      "version": "1"
+    },
+    "id": "e25f7c1f-d318-4f29-b62c-687190d4d299",
+    "version": "1"
+  }
+}
