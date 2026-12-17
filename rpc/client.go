@@ -76,6 +76,7 @@ type BatchElem struct {
 type Client struct {
 	idgen    func() ID // for subscriptions
 	isHTTP   bool
+	isIPC    bool
 	services *serviceRegistry
 
 	idCounter uint32

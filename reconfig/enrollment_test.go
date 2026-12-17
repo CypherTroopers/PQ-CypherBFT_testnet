@@ -10,10 +10,12 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cypherium/cypher/PQ"
@@ -30,6 +32,7 @@ import (
 	"github.com/cypherium/cypher/crypto"
 	"github.com/cypherium/cypher/crypto/bls"
 	"github.com/cypherium/cypher/event"
+	"github.com/cypherium/cypher/internal/ethapi"
 	"github.com/cypherium/cypher/miner"
 	"github.com/cypherium/cypher/params"
 	"github.com/cypherium/cypher/reconfig/bftview"
@@ -206,6 +209,128 @@ func (pqPrompter) PromptPassword(label string) (string, error) {
 	return "wallet", nil
 }
 
+func TestPQAddressConsole(t *testing.T) {
+	t.Chdir("..")
+	store := keystore.NewKeyStore(t.TempDir(), keystore.LightScryptN, keystore.LightScryptP)
+	manager := accounts.NewManager(&accounts.Config{}, store)
+	defer manager.Close()
+	b := &ReconfigBackend{service: &Service{}, accountManager: manager}
+	server := rpc.NewServer()
+	defer server.Stop()
+	for _, a := range b.apis() {
+		if err := server.RegisterName(a.Namespace, a.Service); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := server.RegisterName("eth", ethapi.NewPublicAccountAPI(manager)); err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(t.TempDir(), "wallet.sock")
+	listener, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go server.ServeListener(listener)
+	evaluator := func(client *rpc.Client) func(string) string {
+		t.Cleanup(client.Close)
+		var out bytes.Buffer
+		js, err := console.New(console.Config{DataDir: t.TempDir(), Client: client, Printer: &out, Prompter: pqPrompter{prompt.Stdin}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { js.Stop(false) })
+		return func(code string) string {
+			out.Reset()
+			js.Evaluate(code)
+			return strings.ToLower(out.String())
+		}
+	}
+	ipc := func() func(string) string {
+		client, err := rpc.DialIPC(context.Background(), sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return evaluator(client)
+	}
+	eval := ipc()
+	// The RPC still takes its historical string argument. Both JS accessors
+	// must work against that API, including when attaching to an older node.
+	id := NewPublicReconfigAPI(b).Id("")
+	if got := eval("reconfig.id"); !strings.Contains(got, strings.ToLower(fmt.Sprintf("%q", id))) {
+		t.Error("reconfig.id", got)
+	}
+	if got := eval("var nodeID; reconfig.getId(function(e, id) { if (!e) nodeID = id; }); typeof nodeID === 'string' && nodeID === reconfig.id"); !strings.Contains(got, "true") {
+		t.Error("reconfig.getId callback", got)
+	}
+	if got := eval("eth.miningAddress === null && eth.pqAccounts.length === 0"); !strings.Contains(got, "true") {
+		t.Fatal("idle miner or empty wallet list", got)
+	}
+	for i, code := range []string{"var pqAddress = personal.newPQAccount()", "personal.newPQAccount()"} {
+		got := eval(code)
+		list, err := pq.ListAccounts(store.PQDirectory())
+		if err != nil || len(list) != i+1 || strings.Count(got, "0x") != 1 || strings.Contains(got, "undefined") {
+			t.Fatal("wallet creation should display one address", err, got)
+		}
+		if i == 0 && !strings.Contains(got, strings.ToLower(list[0].Hex())) {
+			t.Fatal("wallet address missing", got)
+		}
+	}
+	if got := eval("eth.pqAccounts.indexOf(pqAddress) >= 0 && eth.pqAccounts.length === 2 && eth.accounts.length === 0"); !strings.Contains(got, "true") {
+		t.Fatal("account lists or assignment", got)
+	}
+	if got := eval("var ordinary = 1"); !strings.Contains(got, "undefined") || strings.Contains(got, "0x") {
+		t.Fatal("wallet result leaked into another evaluation", got)
+	}
+	if got := eval("var invalid = personal.newPQAccount('')"); !strings.Contains(got, "empty pq wallet passphrase") || strings.Contains(got, "0x") {
+		t.Fatal("failed wallet creation", got)
+	}
+	reconnected := ipc()
+	if got := reconnected("eth"); !strings.Contains(got, "pqaccounts:") || !strings.Contains(got, "miningaddress:") {
+		t.Fatal("missing IPC properties after reconnect", got)
+	}
+	if got := reconnected("eth.pqAccounts.length === 2 && eth.pqAccounts.join() === personal.listPQAccounts().join()"); !strings.Contains(got, "true") {
+		t.Fatal("wallet list after reconnect", got)
+	}
+
+	// Deliberately expose all registered services to each test transport.
+	http := httptest.NewServer(server)
+	defer http.Close()
+	ws := httptest.NewServer(server.WebsocketHandler([]string{"*"}))
+	defer ws.Close()
+	for _, url := range []string{http.URL, "ws" + strings.TrimPrefix(ws.URL, "http"), ""} {
+		var client *rpc.Client
+		if url == "" {
+			client = rpc.DialInProc(server)
+		} else if client, err = rpc.Dial(url); err != nil {
+			t.Fatal(err)
+		}
+		for _, method := range []string{"eth_pqAccounts", "eth_miningAddress"} {
+			if err := client.Call(nil, method); err == nil || !strings.Contains(err.Error(), "local IPC") {
+				t.Fatal("expected IPC restriction", url, method, err)
+			}
+		}
+		if got := evaluator(client)("'pqAccounts' in eth || 'miningAddress' in eth"); !strings.Contains(got, "false") {
+			t.Fatal("local properties visible outside IPC", url, got)
+		}
+	}
+}
+
+func checkMiningAddress(t *testing.T, client *rpc.Client, want common.Address) {
+	t.Helper()
+	var got *common.Address
+	if err := client.Call(&got, "eth_miningAddress"); err != nil {
+		t.Fatal(err)
+	}
+	if want == (common.Address{}) {
+		if got != nil {
+			t.Fatalf("stopped miner returned %s, want null", got)
+		}
+	} else if got == nil || *got != want {
+		t.Fatalf("mining address %v, want %s", got, want)
+	}
+}
+
 // Use temporary IPC and the worker's loopback UDP probe, without starting nodes.
 func TestPQEnrollment(t *testing.T) {
 	t.Chdir("..") // Load the bundled JavaScript source maps from the repository root.
@@ -214,6 +339,60 @@ func TestPQEnrollment(t *testing.T) {
 	}
 	for _, n := range []int{7, 21} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) { exerciseEnrollment(t, n) })
+	}
+}
+
+// Run the actual pacemaker against the current roster, with its own view
+// and ACK map so no test timeout can enqueue work on the running fixture.
+func checkLeaderTimeouts(t *testing.T, s *Service) {
+	t.Helper()
+	roster, local := bftview.GetCurrentMember(), bftview.IamMember()
+	if roster == nil || local < 0 || len(roster.List) < 2 {
+		t.Fatal("missing local or remote seat")
+	}
+	remote := (local + 1) % len(roster.List)
+	for _, tc := range []struct {
+		name   string
+		index  int
+		silent bool
+	}{
+		{"localLeader", local, false},
+		{"healthyPeer", remote, false},
+		{"silentPeer", remote, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				probe := &Service{keyService: s.keyService, netService: &netService{serverID: s.Self()}}
+				probe.currentView.LeaderIndex = uint(tc.index)
+				// A stale entry can survive earlier rotations, even for this node.
+				ack := probe.netService.getAckInfo(roster.List[tc.index].Address)
+				timer := &paceMakerTimer{service: probe, startTime: time.Now()}
+				done := make(chan struct{})
+				go func() { defer close(done); timer.loopTimer() }()
+				defer func() { timer.close(); <-done }()
+
+				time.Sleep(params.AckTimeout - time.Second)
+				synctest.Wait()
+				if probe.GetCurrentView().NoDone {
+					t.Fatal("leader changed before the heartbeat deadline")
+				}
+				if tc.index == remote && !tc.silent {
+					ack.setAckTime(time.Now())
+				}
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				if probe.GetCurrentView().NoDone != tc.silent {
+					t.Fatal("only a silent remote leader should time out")
+				}
+				if !tc.silent {
+					time.Sleep(params.PaceMakerTimeout - params.AckTimeout)
+					synctest.Wait()
+					if !probe.GetCurrentView().NoDone {
+						t.Fatal("normal idle rotation did not occur")
+					}
+				}
+			})
+		})
 	}
 }
 
@@ -326,6 +505,7 @@ func exerciseEnrollment(t *testing.T, n int) {
 	defer s.stop()
 	bftview.SetServerCoinBase(payout)
 	checkQUICSigner(t, s, false)
+	t.Run("BLSHeartbeat", func(t *testing.T) { checkLeaderTimeouts(t, s) })
 	api := &pqEnrollmentAPI{b}
 	if _, err := (&pqWalletAPI{b}).NewPQAccount(context.Background(), "no"); err == nil {
 		t.Fatal("non-IPC access")
@@ -349,19 +529,25 @@ func exerciseEnrollment(t *testing.T, n int) {
 		t.Fatal(err)
 	}
 	defer client.Close()
+	checkMiningAddress(t, client, miner.Address)
 	var output bytes.Buffer
 	js, err := console.New(console.Config{DataDir: t.TempDir(), Client: client, Printer: &output, Prompter: pqPrompter{prompt.Stdin}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer js.Stop(false)
-	js.Evaluate("personal.newPQAccount()")
+	js.Evaluate("var pqAddress = personal.newPQAccount()")
 	var addr common.Address
 	list, err := pq.ListAccounts(store.PQDirectory())
 	if err != nil || len(list) != 1 || !strings.Contains(strings.ToLower(output.String()), strings.ToLower(list[0].Hex())) {
 		t.Fatal("JS wallet creation", err, output.String())
 	}
 	addr = list[0]
+	output.Reset()
+	js.Evaluate(fmt.Sprintf("eth.miningAddress.toLowerCase() === '%s' && eth.pqAccounts[0] === pqAddress", strings.ToLower(miner.Address.Hex())))
+	if !strings.Contains(output.String(), "true") {
+		t.Fatal("JS mining account or wallet", output.String())
+	}
 	output.Reset()
 	js.Evaluate("personal.listPQAccounts()")
 	if !strings.Contains(strings.ToLower(output.String()), strings.ToLower(addr.Hex())) {
@@ -596,6 +782,7 @@ func exerciseEnrollment(t *testing.T, n int) {
 	if !statusAfter.LocalSignerReady || statusAfter.Active {
 		t.Fatal("registered signer not ready for handover")
 	}
+	checkMiningAddress(t, client, miner.Address)
 	output.Reset()
 	js.Evaluate(fmt.Sprintf("eth.pqCommitteeStatus().registered === %d && eth.getPQKey('%s') === '%s'", statusAfter.Registered, miner.Address.Hex(), public))
 	if !strings.Contains(output.String(), "true") {
@@ -645,7 +832,8 @@ func exerciseEnrollment(t *testing.T, n int) {
 			t.Fatal("reopening a key reopened enrollment")
 		}
 	}
-	exercisePQCutover(t, b, addr, legacyBlock, signers, pqKeys, user)
+	exercisePQCutover(t, b, client, addr, legacyBlock, signers, pqKeys, user)
+	checkMiningAddress(t, client, common.Address{})
 	var audits []qcAuditFrame
 	t.Run("audit", func(t *testing.T) { audits = exerciseQCAudit(t, b, pqKeys) })
 	t.Run("candidate", func(t *testing.T) {
@@ -912,7 +1100,7 @@ func checkDualCandidate(t *testing.T, b *ReconfigBackend) {
 
 // Exercise the real key proposal, HotStuff dispatch, local Decide and canonical
 // callbacks. Other voters have ephemeral keys. No network nodes are started.
-func exercisePQCutover(t *testing.T, b *ReconfigBackend, addr common.Address, historical *types.Block,
+func exercisePQCutover(t *testing.T, b *ReconfigBackend, client *rpc.Client, addr common.Address, historical *types.Block,
 	legacy map[string]*bls.SecretKey, keys map[string]*mldsa.PrivateKey, user *ecdsa.PrivateKey) {
 	s, chain, bc := b.service, b.keyBlockchain, b.blockchain
 	cfg := chain.Config()
@@ -997,6 +1185,7 @@ func exercisePQCutover(t *testing.T, b *ReconfigBackend, addr common.Address, hi
 			status.NextKeyDualSigning == cfg.PQTransitionParent(chain.CurrentBlockN()) {
 			t.Fatal("wrong dual signing status", err)
 		}
+		checkMiningAddress(t, client, common.HexToAddress(cfg.GenCommittee[0].CoinBase))
 	}
 	first := transfer(1)
 	raw, err = s.txService.tryProposalNewBlock(types.Normal_Block)
@@ -1120,6 +1309,7 @@ func exercisePQCutover(t *testing.T, b *ReconfigBackend, addr common.Address, hi
 		pow.GetCoinbase() != payout || bftview.GetServerCoinBase() != payout || pq.Address(pow.GetPubKey()) != addr {
 		t.Fatal("live handover changed identity, state or payout")
 	}
+	checkMiningAddress(t, client, addr)
 	if s.protocolMng.SignHash(state) != nil {
 		t.Fatal("legacy signer not retired")
 	}
@@ -1129,6 +1319,7 @@ func exercisePQCutover(t *testing.T, b *ReconfigBackend, addr common.Address, hi
 	}
 	status, err := api.PqCommitteeStatus()
 	checkQUICSigner(t, s, true)
+	t.Run("PQHeartbeat", func(t *testing.T) { checkLeaderTimeouts(t, s) })
 	if err != nil || status.Transport != nil || !status.Active || !status.LocalSignerReady || status.Registered != n {
 		t.Fatal("post-activation status", err)
 	}
@@ -1284,7 +1475,9 @@ func exercisePQCandidate(t *testing.T, b *ReconfigBackend, server *rpc.Server, c
 	if err := open(incumbent, "wallet"); err != nil || !s.consensusReady() || bftview.IamMember() != 0 {
 		t.Fatal("incumbent could not restart with PQ wallet", err)
 	}
+	checkMiningAddress(t, client, incumbent)
 	s.stop()
+	checkMiningAddress(t, client, common.Address{})
 	netService.serverAddress, netService.serverID = "127.0.0.1:9200", "127.0.0.1:9200"
 	// Continue directly from the first canonical PQ roster.
 	cfg := chain.Config()
@@ -1307,6 +1500,7 @@ func exercisePQCandidate(t *testing.T, b *ReconfigBackend, server *rpc.Server, c
 	if err := s.start(&common.NodeConfig{}); err == nil || open(old, "miner") == nil || open(addr, "wrong") == nil {
 		t.Fatal("accepted a BLS start, Ed25519 wallet or wrong passphrase")
 	}
+	checkMiningAddress(t, client, common.Address{})
 	if err := open(addr, "candidate"); err != nil {
 		t.Fatal(err)
 	}
@@ -1341,6 +1535,7 @@ func exercisePQCandidate(t *testing.T, b *ReconfigBackend, server *rpc.Server, c
 	payout := common.HexToAddress("0x9876")
 	pow.SetCoinbase(payout)
 	bftview.SetServerCoinBase(payout)
+	checkMiningAddress(t, client, addr)
 	if !bytes.Equal(pow.GetPubKey(), pub) || pow.GetCoinbase() != payout {
 		t.Fatal("payout override changed the worker's identity")
 	}

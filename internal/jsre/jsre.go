@@ -44,6 +44,7 @@ type JSRE struct {
 	stopEventLoop chan bool
 	closed        chan struct{}
 	vm            *goja.Runtime
+	fallback      []goja.Value // Only set during an interactive evaluation on the JS loop.
 }
 
 // Call is the argument type of Go functions which are callable from JS.
@@ -269,12 +270,29 @@ func MakeCallback(vm *goja.Runtime, fn func(Call) (goja.Value, error)) goja.Valu
 	})
 }
 
+// ShowIfUndefined lets a JS callback display a result captured by a declaration
+// such as "var address = ...". It does not change the JavaScript return value.
+// Call only on the JS event loop.
+func (re *JSRE) ShowIfUndefined(value goja.Value) {
+	if re.fallback != nil && value != nil && !goja.IsUndefined(value) && !goja.IsNull(value) {
+		re.fallback = append(re.fallback, value)
+	}
+}
+
 // Evaluate executes code and pretty prints the result to the specified output stream.
 func (re *JSRE) Evaluate(code string, w io.Writer) {
 	re.Do(func(vm *goja.Runtime) {
+		re.fallback = []goja.Value{}
+		defer func() { re.fallback = nil }()
 		val, err := vm.RunString(code)
 		if err != nil {
 			prettyError(vm, err, w)
+		} else if goja.IsUndefined(val) && len(re.fallback) > 0 {
+			for _, value := range re.fallback {
+				prettyPrint(vm, value, w)
+				fmt.Fprintln(w)
+			}
+			return
 		} else {
 			prettyPrint(vm, val, w)
 		}
