@@ -113,7 +113,7 @@ if [[ -e "$chain" || -L "$chain" ]]; then
 else
     new_db=true
 fi
-public_file committee.json f1ce997a8b36c7ed81df3498fa65c33a1b44115dabaec8fd63ed7bcf50a4efd4
+public_file committee.json 9891125d90032c52168f176692e2563e20b8b3c281d97c038409523b63529ec0
 public_file peers.toml 55c02192fd532578ac244731c49bbe3ef519dfd0835e7b5c2abd7786b55934de
 if [[ "$new_db" == true ]]; then
     install_snapshot

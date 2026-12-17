@@ -21,9 +21,12 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net"
+	"net/netip"
 
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/crypto"
+	"github.com/cypherium/cypher/p2p/netutil"
 
 	ethparams "github.com/ethereum/go-ethereum/params"
 )
@@ -58,15 +61,66 @@ var (
 	TestnetParentKeyHash = common.HexToHash("0x84333b458dc50c9452805f1c6a68a13636e2000ee20f324f9c98f13df2432fca")
 )
 
+// ExCommitteeConfig is opt-in on the 161666 fork. Existing private trials
+// remain loopback-only unless the manifest explicitly selects public routing.
+// StartKey is the first confirmed key parent subject to the new signing rules.
+type ExCommitteeConfig struct {
+	StartKey uint64 `json:"startKey"`
+	Policy   string `json:"policy"`
+	Public   bool   `json:"public,omitempty"`
+}
+
+const (
+	ExOldest = "oldest-pow"
+	ExNewest = "newest-reserved"
+)
+
+// AllowsEndpoint checks the advertised RNet endpoint before any dial or
+// route update. A reachable address alone never grants committee membership.
+func (x *ExCommitteeConfig) AllowsEndpoint(address string) bool {
+	ep, err := netip.ParseAddrPort(address)
+	if err != nil || !ep.Addr().Is4() || ep.String() != address || ep.Port() == 0 || ep.Port() > 65535-RNetQUICPortOffset {
+		return false
+	}
+	if x == nil || !x.Public {
+		return ep.Addr().IsLoopback()
+	}
+	ip := net.IP(ep.Addr().AsSlice())
+	// Also exclude carrier-grade NAT, the IETF protocol assignments and
+	// reserved class E space, which the legacy P2P lists do not fully cover.
+	return x.Policy == ExOldest && ep.Addr().IsGlobalUnicast() &&
+		!netutil.IsLAN(ip) && !netutil.IsSpecialNetwork(ip) &&
+		!(ip[0] == 100 && ip[1] >= 64 && ip[1] < 128) &&
+		!(ip[0] == 192 && ip[1] == 0 && ip[2] == 0) && ip[0] < 240
+}
+
+func (c *ChainConfig) ExActive(parent uint64) bool {
+	return c.IsPublicTestnet() && c.Testnet.ExCommittee != nil &&
+		parent >= c.Testnet.ExCommittee.StartKey && c.PQMiningActive(parent) && c.RNetQUICActive(parent)
+}
+
+// PQIdentityActive selects miners by their ML-DSA public keys. The first
+// affected rotation is the child of the configured, confirmed key. Standby
+// recovery always needs this rule, but the rule can run without recovery.
+func (c *ChainConfig) PQIdentityActive(parent uint64) bool {
+	if !c.IsPublicTestnet() {
+		return false
+	}
+	start := c.Testnet.PQIdentityStartKey
+	return c.ExActive(parent) || (start != nil && parent >= *start && c.PQMiningActive(parent))
+}
+
 // TestnetFork binds the ordered initial seats to one exact snapshot. It is
 // installed only for the explicitly selected public fork, never in genesis.
 type TestnetFork struct {
-	Block         uint64          `json:"block"`
-	ParentHash    common.Hash     `json:"parentHash"`
-	KeyNumber     uint64          `json:"keyNumber"`
-	KeyHash       common.Hash     `json:"keyHash"`
-	CommitteeHash common.Hash     `json:"committeeHash"`
-	Committee     []*common.Cnode `json:"committee"`
+	Block              uint64             `json:"block"`
+	ParentHash         common.Hash        `json:"parentHash"`
+	KeyNumber          uint64             `json:"keyNumber"`
+	KeyHash            common.Hash        `json:"keyHash"`
+	CommitteeHash      common.Hash        `json:"committeeHash"`
+	Committee          []*common.Cnode    `json:"committee"`
+	PQIdentityStartKey *uint64            `json:"pqIdentityStartKey,omitempty"`
+	ExCommittee        *ExCommitteeConfig `json:"exCommittee,omitempty"`
 }
 
 // WithTestnetFork applies the validated 161666 manifest to a private copy.

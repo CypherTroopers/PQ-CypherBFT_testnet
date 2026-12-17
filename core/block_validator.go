@@ -265,6 +265,17 @@ func (bc *BlockChain) PQBlockVoters(block *types.Block) (*pq.Voters, error) {
 		if !active {
 			return nil, nil
 		}
+		if key.BlockType() == types.ExReconfig {
+			if !cfg.ExActive(parent.NumberU64()) || len(block.Transactions()) != 0 || len(block.Uncles()) != 0 ||
+				block.Time()/1000 != key.Time() || block.Time() <= prev.Time || len(block.Extra()) != 0 {
+				return nil, types.ErrInvalidCommittee
+			}
+			x, err := bc.keyBlockChain.ExCommitteeAt(parent)
+			if err != nil {
+				return nil, err
+			}
+			return x.Voters(cfg, view.TxNumber, view.TxHash, true)
+		}
 		cm, err := bc.keyBlockChain.PQRotationCommittee(parent)
 		if err != nil {
 			return nil, err
@@ -306,12 +317,8 @@ func (bc *BlockChain) verifyScheduledConsensus(block *types.Block) (bool, error)
 		}
 		return true, nil
 	}
-	data := block.CopyOrg().EncodeToBytes()
-	si := block.SignInfo()
-	if len(data) == 0 || si == nil || !voters.VerifyQC(pq.Prepare, data, si.Signature, si.Exceptions, hotstuff.CalcThreshold(voters.Size())) {
-		return true, types.ErrInvalidSignature
-	}
-	return true, nil
+	_, _, err = bc.VerifyPQCertificate(block, voters)
+	return true, err
 }
 
 func (v *BlockValidator) VerifySignature(block *types.Block) error {

@@ -351,6 +351,48 @@ func TestQUICMutualAuthentication(t *testing.T) {
 	b.expect(t, QUICControl, nil)
 }
 
+func TestQUICReturningMember(t *testing.T) {
+	a := newQUICTestNode(t, "chain", nil)
+	b := newQUICTestNode(t, "chain", nil)
+	send := func(src, dst *quicTestNode) {
+		t.Helper()
+		if err := src.Send(t.Context(), dst.id.Address, &quicTestMessage{}); err != nil {
+			t.Fatal(err)
+		}
+		dst.expect(t, QUICControl, nil)
+	}
+	send(a, b)
+	send(b, a)
+	a.DropStalePeer(b.id)
+	if _, ok := a.Peer(b.id.Address); !ok {
+		t.Fatal("matching sessions were closed")
+	}
+
+	// Simulate a restart on the same endpoint while a's old socket still
+	// appears live. Only the authenticated reverse direction is renewed.
+	b.Disconnect(a.id.Address)
+	b.certMu.Lock()
+	b.cert = nil
+	b.certMu.Unlock()
+	send(b, a)
+	a.DropStalePeer(QUICIdentity{Address: b.id.Address, Public: a.id.Public})
+	if _, ok := a.Peer(b.id.Address); !ok {
+		t.Fatal("unrelated identity evicted the session")
+	}
+	a.DropStalePeer(b.id)
+	if _, ok := a.Peer(b.id.Address); ok {
+		t.Fatal("outdated transport certificate retained")
+	}
+	if _, ok := b.Peer(a.id.Address); !ok {
+		t.Fatal("fresh reverse direction was closed")
+	}
+	send(a, b)
+	a.DropStalePeer(b.id)
+	if _, ok := a.Peer(b.id.Address); !ok {
+		t.Fatal("renewed outbound connection was closed")
+	}
+}
+
 func TestQUICPromotedCandidateRenewsProbe(t *testing.T) {
 	for _, local := range []bool{false, true} {
 		t.Run(map[bool]string{false: "remote", true: "local"}[local], func(t *testing.T) {

@@ -189,6 +189,28 @@ func (kbc *KeyBlockChain) requiresDerivedCommittee(height uint64) bool {
 	return kbc.Config().PQConsensusActive(height, false) || (kbc.Config().IsPublicTestnet() && height > params.TestnetParentKey)
 }
 
+// RotatePoW is shared by the proposer, replicas and history replay.
+// The caller supplies a private roster copy. Old rules can use a payout
+// hint to remove a different seat. An Ex-Committee rotation always retires
+// the previous leader, including when a timeout selected a later proposer.
+func (kbc *KeyBlockChain) RotatePoW(parent uint64, cm *bftview.Committee, in *common.Cnode, index int, hint string) *common.Cnode {
+	if !kbc.Config().PQIdentityActive(parent) {
+		return cm.Add(in, index, hint)
+	}
+	if in == nil || index <= 0 || index >= len(cm.List) {
+		return nil
+	}
+	if !kbc.Config().ExActive(parent) {
+		return cm.AddByPublicKey(in, index, hint)
+	}
+	// Put the elected member first among the survivors. Add at index
+	// one then replaces the old leader and checks for duplicate keys.
+	leader := cm.List[index]
+	copy(cm.List[2:index+1], cm.List[1:index])
+	cm.List[1] = leader
+	return cm.AddByPublicKey(in, 1, "")
+}
+
 func (kbc *KeyBlockChain) deriveCommittee(block *types.KeyBlock, address string) (*bftview.Committee, error) {
 	n := block.NumberU64()
 	active := kbc.Config().PQConsensusActive(n, false)
@@ -208,6 +230,13 @@ func (kbc *KeyBlockChain) deriveCommittee(block *types.KeyBlock, address string)
 	}
 	if err != nil {
 		return nil, err
+	}
+	if block.BlockType() == types.ExReconfig {
+		x, err := kbc.ExCommitteeAt(parent)
+		if err != nil {
+			return nil, err
+		}
+		return x.RecoveryMembers(block)
 	}
 	leader, index := cm.Get(block.LeaderPubKey(), bftview.PublicKey)
 	if leader == nil || index <= 0 || pq.Inactive(leader.Public) || leader.CoinBase != block.LeaderAddress() {
@@ -234,8 +263,24 @@ func (kbc *KeyBlockChain) deriveCommittee(block *types.KeyBlock, address string)
 			!common.IsHexAddress(block.InAddress()) || block.OutAddress(0) == "" {
 			return nil, types.ErrInvalidCommittee
 		}
+		// Historically even an ordinary retirement used the payout as a
+		// search hint. Under the new rule only a marked removal can override
+		// the default seat, and the hint is the signed outgoing public key.
+		hint := block.OutAddress(1)
+		if kbc.Config().PQIdentityActive(n - 1) {
+			hint = ""
+			if block.OutAddress(0) != block.OutAddress(1) {
+				if kbc.Config().ExActive(n - 1) {
+					return nil, types.ErrInvalidCommittee
+				}
+				hint = block.OutPubKey()
+			}
+		}
+		if err := kbc.checkExAdmission(parent, block.InPubKey()); err != nil {
+			return nil, err
+		}
 		in := &common.Cnode{Public: block.InPubKey(), CoinBase: block.InAddress(), Address: address}
-		out := next.Add(in, index, block.OutAddress(1))
+		out := kbc.RotatePoW(n-1, next, in, index, hint)
 		if out == nil || out.Public != block.OutPubKey() || out.CoinBase != block.OutAddress(1) {
 			return nil, types.ErrInvalidCommittee
 		}
@@ -256,6 +301,9 @@ func (kbc *KeyBlockChain) validateKeyMembership(block *types.KeyBlock) error {
 	}
 	if err := kbc.ValidateRegistrations(h); err != nil {
 		return err
+	}
+	if h.BlockType == types.ExReconfig && (h.NumberU64() == 0 || !kbc.Config().ExActive(h.NumberU64()-1)) {
+		return types.ErrInvalidCommittee
 	}
 	if kbc.requiresDerivedCommittee(h.NumberU64()) {
 		_, err := kbc.deriveCommittee(block, "")

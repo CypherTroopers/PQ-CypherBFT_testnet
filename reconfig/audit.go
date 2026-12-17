@@ -56,7 +56,14 @@ func (n *netService) auditAt(height uint64) (*auditJob, error) {
 		return nil, types.ErrInvalidCommittee
 	}
 	info := block.SignInfo()
-	audit, err := group.PrepareAudit(block.CopyOrg().EncodeToBytes(), info.Signature, info.Exceptions, hotstuff.CalcThreshold(group.Size()))
+	cert, threshold := info.Signature, hotstuff.CalcThreshold(group.Size())
+	if n.kbc.Config().ExActive(group.View().KeyNumber) {
+		cert, threshold, err = n.bc.VerifyPQCertificate(block, group)
+		if err != nil {
+			return nil, err
+		}
+	}
+	audit, err := group.PrepareAudit(block.CopyOrg().EncodeToBytes(), cert, info.Exceptions, threshold)
 	if err != nil {
 		return nil, err
 	}

@@ -3,8 +3,10 @@ package types
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
 	"math/big"
+	"slices"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -19,6 +21,7 @@ const (
 	TimeReconfig    = 2
 	PaceReconfig    = 3
 	PacePowReconfig = 4
+	ExReconfig      = 5 // Emergency rotation, authenticated by the outgoing Ex-Committee.
 	Initialization  = 9
 )
 
@@ -98,6 +101,7 @@ type KeyBlockBody struct {
 	InAddress     string `json:"inAddress" gencodec:"required"`
 	OutPubKey     string `json:"outPubKey" gencodec:"required"`
 	OutAddress    string `json:"outAddress" gencodec:"required"`
+	FailedSeats   []uint64 `json:"failedSeats,omitempty" rlp:"tail"`
 }
 
 // Block represents an entire block in the Cypherium blockchain.
@@ -109,6 +113,7 @@ type KeyBlock struct {
 	inAddress     string
 	outPubKey     string
 	outAddress    string
+	failedSeats   []uint64
 	// caches
 	hash atomic.Value
 	size atomic.Value
@@ -133,6 +138,7 @@ type extKeyblock struct {
 	InAddress     string `json:"inAddress" gencodec:"required"`
 	OutPubKey     string `json:"outPubKey" gencodec:"required"`
 	OutAddress    string `json:"outAddress" gencodec:"required"`
+	FailedSeats   []uint64 `json:"failedSeats,omitempty" rlp:"tail"`
 }
 
 // NewBlock creates a new block. The input data is copied,
@@ -182,6 +188,10 @@ func (b *KeyBlock) DecodeRLP(s *rlp.Stream) error {
 		return err
 	}
 
+	if eb.Header == nil || (eb.Header.BlockType != ExReconfig && len(eb.FailedSeats) != 0) {
+		return errors.New("invalid key-block recovery seats")
+	}
+	b.failedSeats = eb.FailedSeats
 	b.header = eb.Header
 	b.leaderPubKey, b.leaderAddress = eb.LeaderPubKey, eb.LeaderAddress
 	b.inPubKey, b.inAddress, b.outPubKey, b.outAddress = eb.InPubKey, eb.InAddress, eb.OutPubKey, eb.OutAddress
@@ -198,6 +208,7 @@ func (b *KeyBlock) EncodeRLP(w io.Writer) error {
 		InAddress:     b.inAddress,
 		OutPubKey:     b.outPubKey,
 		OutAddress:    b.outAddress,
+		FailedSeats:   b.failedSeats,
 		LeaderPubKey:  b.leaderPubKey,
 		LeaderAddress: b.leaderAddress,
 	})
@@ -286,6 +297,7 @@ func (b *KeyBlock) Body() *KeyBlockBody {
 	keyBody.InAddress = b.inAddress
 	keyBody.OutPubKey = b.outPubKey
 	keyBody.OutAddress = b.outAddress
+	keyBody.FailedSeats = slices.Clone(b.failedSeats)
 	return keyBody
 }
 
@@ -312,7 +324,21 @@ func (b *KeyBlock) WithBody(inPubKey string, inAddress string, outPubKey string,
 	block.inAddress = inAddress
 	block.outPubKey = outPubKey
 	block.outAddress = outAddress
+	block.failedSeats = slices.Clone(b.failedSeats)
 	return block
+}
+
+func (b *KeyBlock) FailedSeats() []uint64 { return slices.Clone(b.failedSeats) }
+
+// WithFailedSeats is used only for the emergency rotation body. Its exact
+// bytes are signed in KeyInfo and committed by the recovery key header.
+func (b *KeyBlock) WithFailedSeats(seats []uint64) *KeyBlock {
+	if len(seats) == 0 && len(b.failedSeats) == 0 {
+		return b
+	}
+	cpy := b.CopyMe()
+	cpy.failedSeats = slices.Clone(seats)
+	return cpy
 }
 
 func (b *KeyBlock) CopyMe() *KeyBlock {
@@ -325,6 +351,7 @@ func (b *KeyBlock) CopyMe() *KeyBlock {
 	block.inAddress = b.inAddress
 	block.outPubKey = b.outPubKey
 	block.outAddress = b.outAddress
+	block.failedSeats = slices.Clone(b.failedSeats)
 	return block
 }
 

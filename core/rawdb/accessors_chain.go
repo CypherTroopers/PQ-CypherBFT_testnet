@@ -836,7 +836,7 @@ func ReadKeyBlock(db ethdb.Reader, hash common.Hash, number uint64) *types.KeyBl
 	if body == nil {
 		return nil
 	}
-	b := types.NewKeyBlockWithHeader(header).WithBody(body.InPubKey, body.InAddress, body.OutPubKey, body.OutAddress, body.LeaderPubKey, body.LeaderAddress).CopyMe()
+	b := types.NewKeyBlockWithHeader(header).WithBody(body.InPubKey, body.InAddress, body.OutPubKey, body.OutAddress, body.LeaderPubKey, body.LeaderAddress).WithFailedSeats(body.FailedSeats)
 	return b
 }
 

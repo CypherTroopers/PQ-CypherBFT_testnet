@@ -150,6 +150,14 @@ func newService(sName, sIp string, chainConfig *params.ChainConfig, backend *Rec
 
 	s.protocolMng = hotstuff.NewHotstuffProtocolManager(s, nil, nil)
 	bftview.SetCommitteeConfig(backend.ChainDb(), backend.KeyBlockChain(), s)
+	if chainConfig.IsPublicTestnet() && chainConfig.Testnet.ExCommittee != nil {
+		s.netService.ex, err = newExService(s, backend.exJournal, backend.ChainDb())
+		if err != nil {
+			s.netService.closeTransport()
+			s.msgSub1.Unsubscribe()
+			return nil, err
+		}
+	}
 	if chainConfig.RNetQUICKeyHeight != nil {
 		if err := s.startQUIC(); err != nil {
 			s.netService.closeTransport()
@@ -184,10 +192,22 @@ func (s *Service) OnNewView(data []byte, extraes [][]byte) error { //buf is snap
 	}
 	s.muCurrentView.Unlock()
 
+	// The quorum is already authenticated. Different seats may relay the
+	// same PoW candidate, so process identical attachments once per view.
+	var seen map[string]struct{}
+	if s.kbc.Config().PQMiningActive(view.KeyNumber) {
+		seen = make(map[string]struct{}, len(extraes))
+	}
 	var bestCandidates []*types.Candidate
 	for _, extraD := range extraes {
 		if extraD == nil {
 			continue
+		}
+		if seen != nil {
+			if _, ok := seen[string(extraD)]; ok {
+				continue
+			}
+			seen[string(extraD)] = struct{}{}
 		}
 		cand := types.DecodeToCandidate(extraD)
 		if cand == nil {
@@ -278,6 +298,9 @@ func (s *Service) SignPQ(v *pq.Voters, phase pq.Phase, data, extra []byte) ([]by
 	}
 	if v.Dual() {
 		return v.SignDual(s.pqKey, s.Self(), phase, data, extra, s.protocolMng.SignHash)
+	}
+	if ex := s.netService.ex; ex != nil && phase != pq.NewView && s.kbc.Config().ExActive(view.KeyNumber) {
+		return ex.signActive(s.pqKey, v, phase, data, extra)
 	}
 	return v.Sign(s.pqKey, s.Self(), phase, data, extra)
 }
@@ -493,7 +516,8 @@ func (s *Service) Propose() (e error, kState []byte, tState []byte, extra []byte
 	}
 
 	s.muCurrentView.Lock()
-	leaderIndex, noDone := s.currentView.LeaderIndex, s.currentView.NoDone
+	view := s.currentView
+	leaderIndex, noDone := view.LeaderIndex, view.NoDone
 	if s.replicaView == nil {
 		s.muCurrentView.Unlock()
 		return hotstuff.ErrInvalidLeaderView, nil, nil, nil
@@ -513,6 +537,16 @@ func (s *Service) Propose() (e error, kState []byte, tState []byte, extra []byte
 	}
 	s.muCurrentView.Unlock()
 
+	if ex := s.netService.ex; ex != nil && s.kbc.Config().ExActive(view.KeyNumber) {
+		proposal, err := ex.resumeProposal(&view)
+		if err != nil {
+			return err, nil, nil, nil
+		}
+		if proposal != nil {
+			proposeOK = true
+			return nil, nil, proposal.Data, proposal.Extra
+		}
+	}
 	if leaderIndex > 0 {
 		keyblock, mb, bestCandi, err := s.keyService.tryProposalChangeCommittee(leaderIndex, !noDone)
 		if err == nil && keyblock != nil && mb != nil {
@@ -549,7 +583,15 @@ func (s *Service) OnViewDone(tSign *hotstuff.SignedState) error {
 		return nil
 	}
 	block := types.DecodeToBlock(tSign.State)
-	err := s.txService.decideNewBlock(block, tSign.Sign, tSign.Mask)
+	sig := tSign.Sign
+	if ex := s.netService.ex; ex != nil && s.kbc.Config().ExActive(s.kbc.CurrentBlockN()) {
+		var err error
+		sig, err = ex.withCustody(block, tSign)
+		if err != nil {
+			return err
+		}
+	}
+	err := s.txService.decideNewBlock(block, sig, tSign.Mask)
 	if err != nil {
 		return err
 	}
@@ -925,6 +967,37 @@ func (s *Service) handleCommitteeMsg() {
 	}
 }
 
+// Restore routing with the same membership rules used by Prepare and import.
+// An Ex-Committee recovery can replace several seats in a single key.
+func (s *Service) restoreCommittee(k *types.KeyBlock, in *common.Cnode, needIP bool) *bftview.Committee {
+	if n := k.NumberU64(); n == 0 || !s.kbc.Config().PQIdentityActive(n-1) {
+		cm, _ := bftview.GetCommittee(in, k, needIP)
+		return cm
+	}
+	var address string
+	if in != nil {
+		if !k.HasNewNode() || in.Public != k.InPubKey() || in.CoinBase != k.InAddress() {
+			return nil
+		}
+		address = in.Address
+	}
+	// A historical roster can still lack the nominees' endpoints. Use
+	// the same recovery validation on the authenticated parent snapshot
+	// before starting the first NewView with the new committee.
+	if needIP && k.BlockType() == types.ExReconfig && s.netService.ex != nil {
+		if x := s.netService.ex.snapshot.Load(); x != nil && x.Key.Hash() == k.ParentHash() {
+			if cm, err := x.RecoveryMembers(k); err == nil && cm.HasIP() {
+				return cm
+			}
+		}
+	}
+	cm, err := s.kbc.DerivePQCommittee(k, address)
+	if err != nil || (needIP && !cm.HasIP()) {
+		return nil
+	}
+	return cm
+}
+
 // Save committee by keyblock
 func (s *Service) saveCommittee(curKeyBlock *types.KeyBlock) {
 	mb := bftview.LoadMember(curKeyBlock.NumberU64(), curKeyBlock.Hash(), false)
@@ -940,7 +1013,7 @@ func (s *Service) saveCommittee(curKeyBlock *types.KeyBlock) {
 		}
 	}
 
-	mb, _ = bftview.GetCommittee(newNode, curKeyBlock, false)
+	mb = s.restoreCommittee(curKeyBlock, newNode, false)
 	if mb != nil {
 		mb.StoreWithoutCallback(curKeyBlock)
 	}
@@ -967,13 +1040,21 @@ func (s *Service) updateCommittee(keyBlock *types.KeyBlock) bool {
 		if ac.committee != nil {
 			mb = ac.committee
 		} else if ac.node != nil {
-			mb, _ = bftview.GetCommittee(ac.node, curKeyBlock, true)
+			mb = s.restoreCommittee(curKeyBlock, ac.node, true)
 		}
 	}
 	s.muCommitteeInfo.Unlock()
 
 	if mb == nil && !curKeyBlock.HasNewNode() {
-		mb, _ = bftview.GetCommittee(nil, curKeyBlock, true)
+		mb = s.restoreCommittee(curKeyBlock, nil, true)
+	}
+	// A PoW winner can learn the certified rotation before a peer sends
+	// the endpoint roster, especially when replaying a QC after a crash.
+	if n := curKeyBlock.NumberU64(); mb == nil && n > 0 && s.kbc.Config().PQIdentityActive(n-1) && curKeyBlock.HasNewNode() &&
+		curKeyBlock.InPubKey() == bftview.GetServerInfo(bftview.PublicKey) {
+		mb = exRoute(s.kbc.Config().Testnet.ExCommittee, bftview.LoadMember(n, curKeyBlock.Hash(), false), nil, network.QUICIdentity{
+			Public: curKeyBlock.InPubKey(), Address: s.netService.serverAddress,
+		})
 	}
 
 	if mb != nil {
@@ -986,8 +1067,33 @@ func (s *Service) updateCommittee(keyBlock *types.KeyBlock) bool {
 
 func (s *Service) Committee_OnStored(keyblock *types.KeyBlock, mb *bftview.Committee) {
 	log.Debug("store committee", "keyNumber", keyblock.NumberU64(), "ip0", mb.List[0].Address, "ipn", mb.List[len(mb.List)-1].Address)
-	if keyblock.HasNewNode() && keyblock.NumberU64() == s.kbc.CurrentBlockN() {
+	n := keyblock.NumberU64()
+	if !keyblock.HasNewNode() || n != s.kbc.CurrentBlockN() {
+		return
+	}
+	if n == 0 || !s.kbc.Config().PQIdentityActive(n-1) {
 		s.netService.AdjustConnect(keyblock.OutAddress(1))
+		return
+	}
+	if keyblock.Hash() != s.kbc.CurrentBlock().Hash() {
+		return
+	}
+	// The key-only roster may have reached the auditor before the PoW
+	// winner's route. Refresh a partial cache before waking the same worker.
+	if s.netService.audit != nil && mb.HasIP() && bftview.LoadMember(n, keyblock.Hash(), true) != nil {
+		s.netService.audit.notify()
+	}
+	// A normally retired Ex-Committee peer still exchanges custody messages.
+	if s.kbc.Config().ExActive(n-1) {
+		return
+	}
+	if prev := bftview.LoadMember(n-1, keyblock.ParentHash(), false); prev != nil {
+		out, _ := prev.Get(keyblock.OutPubKey(), bftview.PublicKey)
+		if out != nil && out.Address != "" {
+			if active, _ := mb.Get(out.Address, bftview.Address); active == nil {
+				s.netService.AdjustConnect(out.Address)
+			}
+		}
 	}
 }
 
@@ -1103,6 +1209,12 @@ func (s *Service) setNextLeader(isDone bool) {
 
 	s.waittingView.TxNumber = s.currentView.TxNumber + 1
 	s.waittingView.KeyNumber = s.currentView.KeyNumber + 1
+	// A timeout is tentative. In an Ex-Committee epoch a returning
+	// leader can still finalize this slot with the original quorum.
+	// An authenticated normal block then also releases the local wait.
+	if !isDone && s.keyService.config.ExActive(s.currentView.KeyNumber) {
+		s.waittingView.KeyNumber = s.currentView.KeyNumber
+	}
 }
 
 func (s *Service) procBlockDone(block *types.Block) {
@@ -1114,6 +1226,9 @@ func (s *Service) procBlockDone(block *types.Block) {
 
 	if keyblock != nil {
 		beKeyBlock = true
+		if ex := s.netService.ex; ex != nil && keyblock.BlockType() == types.ExReconfig {
+			ex.cancelOldView(block.NumberU64())
+		}
 		log.Info("@KeyBlockDone", "number", keyblock.NumberU64(), "T_number", keyblock.T_Number())
 		// A new member needs the public roster before updateCommittee
 		// checks membership and fills in the addresses received over RNet.
@@ -1321,6 +1436,14 @@ func (s *Service) startMining(config *common.NodeConfig, key *mldsa.PrivateKey) 
 	// Refresh the canonical view while stopped. The transport and application
 	// must then be running for retained messages to replay successfully.
 	s.updateCurrentView(nil, nil, false)
+	var relay *exFrame
+	if ex := s.netService.ex; ex != nil && s.kbc.Config().ExActive(parent.NumberU64()) {
+		var err error
+		if relay, err = ex.restoreRotation(); err != nil {
+			s.releaseSigners()
+			return fmt.Errorf("restore Ex-Committee vote: %w", err)
+		}
+	}
 
 	err := runConsensusStart(consensusStartHooks{
 		startTransport: func() {
@@ -1339,8 +1462,13 @@ func (s *Service) startMining(config *common.NodeConfig, key *mldsa.PrivateKey) 
 		},
 		replayPending: s.replayPendingSynchronouslyLocked,
 		startConsensus: func() {
-			head := s.bc.CurrentBlockN()
-			s.enqueueNewViewMsg(head)
+			head := s.bc.CurrentBlock()
+			if relay != nil && relay.Parent == head.Hash() {
+				log.Info("Relaying stored rotation QC", "number", head.NumberU64()+1)
+				s.netService.ex.offer(exInput{local: true, frame: relay})
+			} else {
+				s.enqueueNewViewMsg(head.NumberU64())
+			}
 			if bftview.IamMember() >= 0 {
 				s.pacetMakerTimer.start()
 			}
@@ -1450,6 +1578,17 @@ func (s *Service) Exceptions(blockNumber int64) []string {
 		return nil
 	}
 	cm := s.kbc.GetCommitteeByHash(block.KeyHash())
+	if cfg := s.kbc.Config(); cfg.IsPublicTestnet() && cfg.Testnet.ExCommittee != nil && block.BlockType() == types.Key_Block {
+		// Emergency approvals use the outgoing epoch's authority. Interpreting
+		// the mask as ordinary votes can name the wrong missing validator.
+		if k := types.DecodeToKeyBlock(block.KeyInfo()); k != nil && k.BlockType() == types.ExReconfig {
+			x, err := s.kbc.ExCommitteeAt(s.kbc.GetBlockByHash(block.KeyHash()))
+			if err != nil || x == nil {
+				return nil
+			}
+			cm = x.Authority().List
+		}
+	}
 	if cm == nil {
 		return nil
 	}

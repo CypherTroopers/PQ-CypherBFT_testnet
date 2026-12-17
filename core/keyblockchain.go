@@ -21,6 +21,7 @@ import (
 	"github.com/cypherium/cypher/reconfig/bftview"
 	"github.com/cypherium/cypher/rlp"
 	lru "github.com/hashicorp/golang-lru"
+	"golang.org/x/sync/singleflight"
 )
 
 var (
@@ -30,6 +31,7 @@ var (
 
 type KeyBlockChain struct {
 	pqCache     enrollmentCache
+	exRoster    atomic.Pointer[ExCommittee] // Last verified epoch, never used for routing.
 	chainConfig *params.ChainConfig // Chain & network configuration
 	db          ethdb.Database      // Low level persistent database to store final content in
 
@@ -43,7 +45,7 @@ type KeyBlockChain struct {
 	chainmu sync.RWMutex // insertion lock
 	procmu  sync.RWMutex // block processor lock
 
-	currentBlock atomic.Value // Current head of the block chain
+	currentBlock atomic.Pointer[keyBlockHead]
 
 	blockCache    *lru.Cache // Cache for the most recent entire blocks
 	blockRLPCache *lru.Cache // Cache for the most recent entire blocks in rlp format
@@ -158,14 +160,64 @@ func (kbc *KeyBlockChain) GetBlock(hash common.Hash, number uint64) *types.KeyBl
 func (kbc *KeyBlockChain) GetTd(hash common.Hash, number uint64) *big.Int {
 	return kbc.khc.GetTd(hash, number)
 }
+
+// Publish the parent and its local PoW results together. A late verification
+// can only populate its own head, even across a same-height replacement.
+type keyBlockHead struct {
+	block    *types.KeyBlock
+	verified *lru.Cache
+	checking singleflight.Group
+}
+
 func (kbc *KeyBlockChain) CurrentBlock() *types.KeyBlock {
-	return kbc.currentBlock.Load().(*types.KeyBlock)
+	return kbc.currentBlock.Load().block
 }
 func (kbc *KeyBlockChain) CurrentBlockN() uint64 {
 	return kbc.CurrentBlock().NumberU64()
 }
 func (kbc *KeyBlockChain) CurrentBlockStore(block *types.KeyBlock) {
-	kbc.currentBlock.Store(block)
+	head := &keyBlockHead{block: block}
+	if block != nil && kbc.chainConfig.PQMiningActive(block.NumberU64()) {
+		head.verified, _ = lru.New(128)
+	}
+	kbc.currentBlock.Store(head)
+}
+
+// VerifyCandidatePoW reuses only a successful local seal check. Membership,
+// eligibility, best nonce and proposal checks remain the caller's responsibility.
+func (kbc *KeyBlockChain) VerifyCandidatePoW(engine consensus.Engine, c *types.Candidate) error {
+	head := kbc.currentBlock.Load()
+	if head == nil || head.verified == nil || engine != kbc.engine {
+		return engine.VerifyCandidate(kbc, c)
+	}
+	if c == nil || c.KeyCandidate == nil || c.KeyCandidate.Number == nil || c.KeyCandidate.Difficulty == nil {
+		return ErrCandidatePowVerificationFail
+	}
+	h := c.KeyCandidate
+	if h.ParentHash != head.block.Hash() || !h.Number.IsUint64() || h.Number.Uint64() != head.block.NumberU64()+1 {
+		return engine.VerifyCandidate(kbc, c)
+	}
+	// Hash() is memoized on a mutable candidate and HashNoNonce omits the
+	// seal. Use fresh, complete RLP bytes. Larger candidates bypass caching.
+	raw := c.EncodeToBytes()
+	if len(raw) == 0 || len(raw) > 8*1024 {
+		return engine.VerifyCandidate(kbc, c)
+	}
+	key := string(raw)
+	if head.verified.Contains(key) {
+		return nil
+	}
+	_, err, _ := head.checking.Do(key, func() (any, error) {
+		if head.verified.Contains(key) {
+			return nil, nil
+		}
+		if err := engine.VerifyCandidate(kbc, c); err != nil {
+			return nil, err
+		}
+		head.verified.Add(key, struct{}{})
+		return nil, nil
+	})
+	return err
 }
 
 // GetKeyHeaderByHash retrieves a block header from the database by hash, caching it if
@@ -217,7 +269,7 @@ func (kbc *KeyBlockChain) loadLastState() error {
 	}
 
 	// Everything seems to be fine, set as the head block
-	kbc.currentBlock.Store(currentBlock)
+	kbc.CurrentBlockStore(currentBlock)
 	// Restore the last known head header
 	currentHeader := currentBlock.Header()
 	if head := rawdb.ReadHeadHeaderHash(kbc.db); head != (common.Hash{}) {
@@ -261,7 +313,7 @@ func (kbc *KeyBlockChain) insert(block *types.KeyBlock) error {
 	rawdb.WriteKeyBlockHash(kbc.db, block.Hash(), block.NumberU64())
 	rawdb.WriteHeadKeyBlockHash(kbc.db, block.Hash())
 
-	kbc.currentBlock.Store(block)
+	kbc.CurrentBlockStore(block)
 	kbc.khc.SetCurrentHeader(block.Header())
 
 	return nil

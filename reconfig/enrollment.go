@@ -336,6 +336,7 @@ type RNetStatus struct {
 }
 
 type PQStatus struct {
+	ExCommittee           *exStatus      `json:"exCommittee,omitempty"`
 	Transport             *RNetStatus    `json:"transport,omitempty"`
 	Audit                 *QCAuditStatus `json:"audit,omitempty"`
 	KeyHeight             uint64         `json:"keyHeight"`
@@ -435,6 +436,13 @@ func (api *pqEnrollmentAPI) pqStatusAt(head *types.KeyBlock) (*PQStatus, error) 
 	}
 	if s := api.backend.service; s != nil && s.netService != nil && s.netService.audit != nil {
 		status.Audit = s.netService.audit.snapshot()
+	}
+	if cfg.ExActive(status.KeyHeight) {
+		x, err := chain.ExCommitteeAt(head)
+		if err != nil {
+			return nil, err
+		}
+		status.ExCommittee = exStatusAt(x, cfg.Testnet.ExCommittee.Policy, api.backend.service)
 	}
 	status.Unregistered = status.CommitteeSize - status.Registered
 	status.RegistrationsComplete = status.Unregistered == 0

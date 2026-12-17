@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/big"
 	"os"
+	"sync/atomic"
 	"testing"
 
 	"github.com/cypherium/cypher/common"
@@ -134,6 +135,121 @@ func (b *candidateTestBackend) KeyBlockChain() *KeyBlockChain { return &b.kbc }
 func (b *candidateTestBackend) CandidatePool() *CandidatePool { return &b.pool }
 func (b *candidateTestBackend) Engine() consensus.Engine      { return b.pow }
 
+type countingSealEngine struct {
+	consensus.Engine
+	calls atomic.Int32
+	first func()
+}
+
+func (e *countingSealEngine) VerifyCandidate(chain types.KeyChainReader, c *types.Candidate) error {
+	if e.calls.Add(1) == 1 && e.first != nil {
+		e.first()
+	}
+	return e.Engine.VerifyCandidate(chain, c)
+}
+
+func TestCandidatePoWReuse(t *testing.T) {
+	fork, _ := testnetCommitteeFixture(t)
+	cfg := params.MainnetChainConfig.WithTestnetFork(&fork)
+	height := cfg.PQActivationKeyHeight.Uint64()
+	head := types.NewKeyBlock(&types.KeyBlockHeader{Number: new(big.Int).SetUint64(height), Difficulty: big.NewInt(1)})
+	pow := ethash.NewTester()
+	defer pow.Close()
+	pow.SetThreads(1)
+	key, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := types.NewCandidate(head.Hash(), big.NewInt(1), height+1, 25, nil,
+		[]byte{127, 0, 0, 1}, common.HexString(key.PublicKey().Bytes()), common.Address{}.Hex(), 9200)
+	sealed, err := pow.SealCandidate(c, t.Context().Done())
+	if err != nil || sealed == nil {
+		t.Fatal("cannot seal candidate", err)
+	}
+	raw := sealed.EncodeToBytes()
+	e := &countingSealEngine{Engine: pow}
+	b := &candidateTestBackend{pow: e}
+	b.kbc.engine, b.kbc.chainConfig, b.pool.backend = e, cfg, b
+	b.kbc.CurrentBlockStore(head)
+
+	// A pool check and independently decoded relays share one local result.
+	if err := b.pool.verify(sealed); err != nil {
+		t.Fatal(err)
+	}
+	verify := func(c *types.Candidate) error { return b.kbc.VerifyCandidatePoW(e, c) }
+	for range 10 {
+		if err := verify(types.DecodeToCandidate(raw)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := e.calls.Load(); got != 1 {
+		t.Fatalf("verified one seal %d times", got)
+	}
+	for name, change := range map[string]func(*types.Candidate){
+		"nonce":      func(v *types.Candidate) { v.KeyCandidate.Nonce[0] ^= 1 },
+		"mix":        func(v *types.Candidate) { v.KeyCandidate.MixDigest[0] ^= 1 },
+		"parent":     func(v *types.Candidate) { v.KeyCandidate.ParentHash[0] ^= 1 },
+		"number":     func(v *types.Candidate) { v.KeyCandidate.Number.SetUint64(height + 2) },
+		"difficulty": func(v *types.Candidate) { v.KeyCandidate.Difficulty.SetInt64(2) },
+		"time":       func(v *types.Candidate) { v.KeyCandidate.Time++ },
+		"committee":  func(v *types.Candidate) { v.KeyCandidate.CommitteeHash[0] ^= 1 },
+		"tx height":  func(v *types.Candidate) { v.KeyCandidate.T_Number++ },
+		"key":        func(v *types.Candidate) { v.PubKey += "00" },
+		"payout":     func(v *types.Candidate) { v.Coinbase = common.BigToAddress(common.Big1).Hex() },
+		"ip":         func(v *types.Candidate) { v.IP[3]++ },
+		"port":       func(v *types.Candidate) { v.Port++ },
+	} {
+		v := types.DecodeToCandidate(raw)
+		v.Hash() // Prime the candidate's own memoized hash before mutation.
+		change(v)
+		before := e.calls.Load()
+		if verify(v) == nil || verify(v) == nil || e.calls.Load() != before+2 {
+			t.Fatalf("%s: altered seal accepted or failed verification cached", name)
+		}
+	}
+
+	// A changed block type does not affect Ethash, but it is a distinct candidate.
+	other := types.DecodeToCandidate(raw)
+	other.KeyCandidate.BlockType = types.PacePowReconfig
+	before := e.calls.Load()
+	if verify(other) != nil || verify(other) != nil || e.calls.Load() != before+1 {
+		t.Fatal("distinct valid seal not checked exactly once")
+	}
+	foreign := &countingSealEngine{Engine: pow}
+	if b.kbc.VerifyCandidatePoW(foreign, sealed) != nil || foreign.calls.Load() != 1 {
+		t.Fatal("verification shared across engines")
+	}
+
+	// Overlapping checks on a cold head must not warm a replacement head.
+	entered, release := make(chan struct{}), make(chan struct{})
+	e = &countingSealEngine{Engine: pow, first: func() { close(entered); <-release }}
+	b.kbc.engine = e
+	b.kbc.CurrentBlockStore(head)
+	done := make(chan error, 1)
+	go func() { done <- verify(sealed) }()
+	<-entered
+	h := head.Header()
+	h.Time++
+	b.kbc.CurrentBlockStore(types.NewKeyBlock(h))
+	b.kbc.CurrentBlockStore(head)
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	results := make(chan error, 32)
+	for range cap(results) {
+		go func() { results <- verify(types.DecodeToCandidate(raw)) }()
+	}
+	for range cap(results) {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := e.calls.Load(); got != 2 {
+		t.Fatalf("expected one check per head, got %d", got)
+	}
+}
+
 func TestPublicTestnetCandidateAdmission(t *testing.T) {
 	fork, _ := testnetCommitteeFixture(t)
 	engine := ethash.NewTester()
@@ -182,8 +298,9 @@ func TestPublicTestnetCandidateAdmission(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			db := rawdb.NewMemoryDatabase()
 			defer db.Close()
-			b := &candidateTestBackend{pow: engine}
-			b.kbc.chainConfig = tc.config
+			counter := &countingSealEngine{Engine: engine}
+			b := &candidateTestBackend{pow: counter}
+			b.kbc.chainConfig, b.kbc.engine = tc.config, counter
 			b.bc.currentBlock.Store(types.NewBlockWithHeader(executionHeader(params.TestnetForkBlock)))
 			cm := &bftview.Committee{List: fork.Committee}
 			public := legacy.GetPublicKey().SerializeToHexStr()
@@ -218,6 +335,13 @@ func TestPublicTestnetCandidateAdmission(t *testing.T) {
 				t.Fatal("could not seal candidate", err)
 			}
 			err = pool.AddRemote(sealed, false)
+			wantChecks := int32(2)
+			if tc.config.PQMiningActive(tc.head) {
+				wantChecks = 1
+			}
+			if repeat := pool.verify(sealed); repeat != nil || counter.calls.Load() != wantChecks {
+				t.Fatalf("repeated seal check: error %v, checks %d, want %d", repeat, counter.calls.Load(), wantChecks)
+			}
 			if tc.head == activation-1 {
 				if err == nil || probe != "" {
 					t.Fatal("admitted a candidate for the activation block")

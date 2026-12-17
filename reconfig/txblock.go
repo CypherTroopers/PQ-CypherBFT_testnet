@@ -102,6 +102,9 @@ func (txS *txService) tryProposalNewKeyBlock(keyblock *types.KeyBlock) ([]byte, 
 	header.Root = work.publicState.IntermediateRoot(false)
 
 	header.BlockType = types.Key_Block
+	if keyblock.BlockType() == types.ExReconfig {
+		keyblock.SetTime(header.Time / 1000)
+	}
 	header.Difficulty = keyblock.Difficulty()
 	header.MixDigest = keyblock.MixDigest()
 	header.Nonce = types.EncodeNonce(keyblock.Nonce())
@@ -199,7 +202,9 @@ func (txS *txService) verifyTxBlock(txblock *types.Block) error {
 		retErr = fmt.Errorf("keyhash:%x does not match current keyhash: %x", header.KeyHash, kbc.CurrentBlock().Hash())
 		return retErr
 	}
-	if bftview.IamLeader(txS.s.GetCurrentView().LeaderIndex) {
+	// In the experiment even the current leader may be asked to certify
+	// a recovery assembled by another member of the active quorum.
+	if bftview.IamLeader(txS.s.GetCurrentView().LeaderIndex) && !bc.Config().ExActive(kbc.CurrentBlockN()) {
 		return nil
 	}
 	err := bc.Engine().VerifyHeader(bc, header, false)
@@ -223,7 +228,7 @@ func (txS *txService) verifyTxBlock(txblock *types.Block) error {
 	}
 	// Verify the execution result before voting, including EIP-2935
 	// system writes on blocks without user transactions.
-	if bc.Config().IsBerlin(header.Number) {
+	if bc.Config().IsBerlin(header.Number) || bc.Config().ExActive(kbc.CurrentBlockN()) {
 		parent := bc.GetBlock(header.ParentHash, blockNum-1)
 		if parent == nil {
 			return consensus.ErrUnknownAncestor

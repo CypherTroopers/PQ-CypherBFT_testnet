@@ -43,6 +43,16 @@ import (
 	"github.com/cypherium/cypher/rpc"
 )
 
+type viewSealCounter struct {
+	*ethash.Ethash
+	checks int
+}
+
+func (e *viewSealCounter) VerifyCandidate(reader types.KeyChainReader, c *types.Candidate) error {
+	e.checks++
+	return e.Ethash.VerifyCandidate(reader, c)
+}
+
 func TestCandidatePoWInput(t *testing.T) {
 	engine := ethash.NewTester()
 	defer engine.Close()
@@ -1633,6 +1643,23 @@ func exercisePQCandidate(t *testing.T, b *ReconfigBackend, server *rpc.Server, c
 		t.Fatal("valid candidate was not admitted")
 	}
 	view := &bftview.View{KeyNumber: parent.NumberU64(), KeyHash: parent.Hash(), LeaderIndex: 1}
+	// Count the attachments reaching the engine independently of the chain's
+	// positive cache. A bad relay must not suppress a valid one from the same key.
+	counter := &viewSealCounter{Ethash: engine}
+	observer := &Service{kbc: chain, keyService: newKeyService(s, b, cfg)}
+	observer.keyService.engine = counter
+	badSeal := decode()
+	badSeal.KeyCandidate.MixDigest[0] ^= 1
+	badData := badSeal.EncodeToBytes()
+	for round := 1; round <= 2; round++ {
+		extras := [][]byte{badData, encoded, bytes.Clone(encoded), bytes.Clone(badData)}
+		if err := observer.OnNewView(view.EncodeToBytes(), extras); err != nil {
+			t.Fatal(err)
+		}
+		if counter.checks != 2*round {
+			t.Fatalf("round %d: checked %d seals, want two distinct attachments per view", round, counter.checks)
+		}
+	}
 	for _, normal := range []bool{true, false} {
 		block, next, _, err := s.keyService.tryProposalChangeCommittee(1, normal)
 		if err != nil || !block.HasNewNode() || next.In().Public != c.PubKey || next.In().CoinBase != payout.Hex() ||

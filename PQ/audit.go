@@ -38,7 +38,7 @@ type Audit struct {
 // commitment in its transcript. It does not replace the direct BLS checks.
 func (v *Voters) PrepareAudit(data, cert, mask []byte, threshold int) (*Audit, error) {
 	const pk, sig = mldsa.MLDSA44PublicKeySize, mldsa.MLDSA44SignatureSize
-	if v.view.LeaderIndex == 0 || len(data) == 0 || v.Size() > MaxAuditProof/pk ||
+	if (v.view.LeaderIndex == 0 && !v.recovery) || len(data) == 0 || v.Size() > MaxAuditProof/pk ||
 		len(cert) > MaxAuditProof || !v.VerifyQC(Prepare, data, cert, mask, threshold) {
 		return nil, types.ErrInvalidSignature
 	}

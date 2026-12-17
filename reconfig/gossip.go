@@ -138,6 +138,7 @@ type msgHeadInfo struct {
 }
 
 type netService struct {
+	ex *exService
 	*rnet.ServiceProcessor // We need to embed the ServiceProcessor, so that incoming messages are correctly handled.
 	server                 *rnet.Server
 	quic                   *network.QUIC
@@ -319,6 +320,9 @@ func (s *netService) StartStop(isStart bool) {
 		atomic.StoreInt32(&s.isStoping, 0)
 		if s.quic != nil {
 			s.workers.Go(func() { s.quicLoop(ctx) })
+			if s.ex != nil {
+				s.workers.Go(func() { s.ex.run(ctx) })
+			}
 		}
 		if s.audit != nil {
 			s.workers.Go(func() { s.auditLoop(ctx) })
@@ -594,6 +598,9 @@ func (s *netService) sendRaw(ctx context.Context, si *network.ServerIdentity, ms
 		return s.sendQUIC(ctx, si.Address.String(), msg)
 	}
 	if s.kbc != nil && s.kbc.Config().IsPublicTestnet() {
+		if s.ex != nil && !s.ex.config.AllowsEndpoint(si.Address.String()) {
+			return errors.New("RNet endpoint outside testnet policy")
+		}
 		payload, err := network.Marshal(msg)
 		if err != nil {
 			return err
@@ -651,6 +658,16 @@ func (s *netService) sendRawData(run context.Context, deadline time.Time, addres
 		defer s.workers.Done()
 		if s.IgnoreMsg(msg) {
 			return errSendMessageIgnored
+		}
+		if ex := s.ex; ex != nil && msg.Hmsg != nil && msg.Hmsg.Code == hotstuff.MsgNewView {
+			w := &exWrite{number: msg.Hmsg.Number, cancel: cancel}
+			ex.writing.Store(w)
+			defer ex.writing.CompareAndSwap(w, nil)
+			head := s.kbc.CurrentBlock()
+			if head.BlockType() == types.ExReconfig && w.number <= head.T_Number()+1 {
+				return errSendMessageIgnored
+			}
+			ex.rememberNewView(head, address, msg.Hmsg)
 		}
 		return sendResult(s.sendQUIC(ctx, address, msg))
 	}
@@ -1032,6 +1049,9 @@ func (s *Service) startQUIC() error {
 	}
 	network.RegisterMessage(&quicHello{})
 	network.RegisterMessage(&qcAuditFrame{})
+	if n.ex != nil {
+		network.RegisterMessage(&exFrame{})
+	}
 	n.quicWake = make(chan struct{}, 1)
 	n.recoveryPeers = make(map[string]uint64)
 	n.boundaryPeers = make(map[network.QUICIdentity]quicHello)
@@ -1085,6 +1105,12 @@ func (s *netService) quicMember(id network.QUICIdentity) bool {
 	if h > 0 && inRoster(bftview.LoadMember(h-1, head.ParentHash(), false), id, true) {
 		return true
 	}
+	if s.ex != nil {
+		x, err := s.ex.group(head)
+		if err == nil && x != nil && inRoster(x.Standby, id, true) {
+			return true
+		}
+	}
 	if s.kbc.Config().PQTransitionParent(h) && pq.ValidPublicKey(id.Public) {
 		next, err := s.kbc.PQSigningCommittee(head)
 		return err == nil && inRoster(next, id, true)
@@ -1093,6 +1119,9 @@ func (s *netService) quicMember(id network.QUICIdentity) bool {
 }
 
 func (s *netService) verifyQUIC(id network.QUICIdentity, digest, sig []byte) bool {
+	if s.ex != nil && !s.ex.config.AllowsEndpoint(id.Address) {
+		return false
+	}
 	head := s.kbc.CurrentBlock()
 	h := head.NumberU64()
 	cfg := s.kbc.Config()
@@ -1122,6 +1151,14 @@ func quicLane(message network.Message) network.QUICLane {
 		return network.QUICCommittee
 	case *qcAuditFrame:
 		return network.QUICBulk
+	case *exFrame:
+		if m.Kind == exIntroduce {
+			return network.QUICCommittee
+		}
+		if m.Kind == exPulse || m.Kind == exRequestView || m.Kind == exAck || m.Kind == exReport || m.Kind == exApprove {
+			return network.QUICControl
+		}
+		return network.QUICProposal
 	case *networkMsg:
 		if m.Hmsg == nil {
 			if m.MsgFlag == 0 && (m.Cmsg == nil) != (m.Bmsg == nil) {
@@ -1169,6 +1206,9 @@ func (s *netService) useQUIC(addr string, msg network.Message) bool {
 func (s *netService) sendQUIC(ctx context.Context, address string, msg network.Message) error {
 	if s.quic == nil {
 		return errors.New("RNet QUIC is required but unavailable")
+	}
+	if s.ex != nil && !s.ex.config.AllowsEndpoint(address) {
+		return errors.New("RNet endpoint outside testnet policy")
 	}
 	if address == s.serverAddress {
 		if probe, ok := msg.(*checkMinerMsg); ok && probe.AckFlag == 111 {
@@ -1282,6 +1322,9 @@ func (s *netService) allowQUIC(id network.QUICIdentity, message network.Message,
 			return inRoster(old, id, false) && inRoster(old, local, false)
 		}
 		return false
+	}
+	if f, ok := message.(*exFrame); ok {
+		return active && s.ex != nil && s.ex.allowed(head, local, id, f, outbound)
 	}
 	if f, ok := message.(*qcAuditFrame); ok {
 		return active && current && s.audit != nil && id.Public != local.Public && cfg.PQConsensusActive(h, false) &&
@@ -1403,6 +1446,10 @@ func (s *netService) deliverQUIC(id network.QUICIdentity, message network.Messag
 		}
 	case *qcAuditFrame:
 		s.audit.offer(id.Public, msg)
+	case *exFrame:
+		if s.ex != nil {
+			s.ex.offer(exInput{id: id, frame: msg})
+		}
 	case *heartBeatMsg:
 		s.handleHeartBeatMsgAck(env)
 	case *checkMinerMsg:

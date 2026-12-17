@@ -175,7 +175,7 @@ func (keyS *keyService) verifyKeyBlock(keyblock *types.KeyBlock, bestCandi *type
 			return fmt.Errorf("keyblock verify failed, not the best, my nonce is less than leader")
 		}
 		//verify bestCandi's MixDigest,Nonce with ip
-		err := keyS.engine.VerifyCandidate(keyS.kbc, bestCandi)
+		err := keyS.kbc.VerifyCandidatePoW(keyS.engine, bestCandi)
 		if err != nil {
 			return err //fmt.Errorf("keyblock verify failed,candidate pow verification failed!")
 		}
@@ -228,11 +228,8 @@ func (keyS *keyService) verifyKeyBlock(keyblock *types.KeyBlock, bestCandi *type
 		if outer.CoinBase != outAddress || outer.Public != keyblock.OutPubKey() {
 			return fmt.Errorf("keyblock verify failed, outer is not correct,outer=%s,my outer=%s", outAddress, outer.CoinBase)
 		}
-		if isBadAddress {
-			badAddress := keyS.getBadAddress()
-			if outAddress != badAddress {
-				return fmt.Errorf("keyblock verify failed, outer is not correct,outer =%s, badAddress=%s", outAddress, badAddress)
-			}
+		if isBadAddress && keyS.seatID(parent.NumberU64(), outer) != keyS.removalTarget(parent) {
+			return fmt.Errorf("keyblock verify failed, marked removal does not match the committee seat")
 		}
 	}
 
@@ -345,13 +342,13 @@ func (keyS *keyService) tryProposalChangeCommittee(leaderIndex uint, isDone bool
 			Public:   best.PubKey,
 		}
 
-		badAddress := keyS.getBadAddress()
-		outer := mb.Add(newNode, int(leaderIndex), badAddress)
+		target := keyS.removalTarget(curKeyBlock)
+		outer := keyS.kbc.RotatePoW(curKeyBlock.NumberU64(), mb, newNode, int(leaderIndex), target)
 		if outer == nil { //not new add
 			return nil, nil, nil, fmt.Errorf("not new best candidate")
 		}
 		outerPublic, outerCoinBase = outer.Public, outer.CoinBase
-		if badAddress != "" && outerCoinBase == badAddress {
+		if target != "" && keyS.seatID(curKeyBlock.NumberU64(), outer) == target {
 			outerCoinBase = "*" + outerCoinBase
 		}
 
@@ -389,34 +386,29 @@ func (keyS *keyService) getNextLeaderIndex(leaderIndex uint) uint {
 		return leaderIndex
 	}
 
-	badNodes := make(map[string]bool)
-	badAddr := keyS.getBadAddress()
-	if badAddr != "" {
-		badNodes[badAddr] = true
-	}
-
-	for loopi := 0; loopi < 3; loopi++ {
+	if !keyS.config.ExActive(curNumber) {
+		badNodes := make(map[string]bool)
+		if target := keyS.removalTarget(curblock); target != "" {
+			badNodes[target] = true
+		}
+		// The historical loop looked up the same immediate parent each time.
 		if curblock.BlockType() == types.PaceReconfig || curblock.BlockType() == types.PacePowReconfig {
-			curblock := kbc.GetBlockByHash(curblock.ParentHash())
-			if curblock != nil {
-				badNodes[curblock.LeaderAddress()] = true
+			if prev := kbc.GetBlockByHash(curblock.ParentHash()); prev != nil {
+				if keyS.config.PQIdentityActive(curNumber) {
+					badNodes[prev.LeaderPubKey()] = true
+				} else {
+					badNodes[prev.LeaderAddress()] = true
+				}
 			}
 		}
-	}
-
-	if len(badNodes) > 0 {
-		curNodes := kbc.GetCommitteeByNumber(curNumber)
-		if keyS.config.IsPublicTestnet() && curNumber == params.TestnetParentKey {
-			curNodes = mb.List
-		}
-		for i, r := range curNodes {
-			if leaderIndex == uint(i) {
-				if badNodes[r.CoinBase] {
-					leaderIndex = uint(i) + 1
-					if leaderIndex == uint(committeeSize) {
-						leaderIndex = 0
-					}
-
+		if len(badNodes) > 0 {
+			curNodes := kbc.GetCommitteeByNumber(curNumber)
+			if keyS.config.IsPublicTestnet() && curNumber == params.TestnetParentKey {
+				curNodes = mb.List
+			}
+			for i, r := range curNodes {
+				if leaderIndex == uint(i) && badNodes[keyS.seatID(curNumber, r)] {
+					leaderIndex = (uint(i) + 1) % uint(committeeSize)
 				}
 			}
 		}
@@ -438,7 +430,21 @@ func (keyS *keyService) getNextLeaderIndex(leaderIndex uint) uint {
 	return leaderIndex
 }
 
-func (keyS *keyService) getBadAddress() string {
+func (keyS *keyService) seatID(parent uint64, member *common.Cnode) string {
+	if keyS.config.PQIdentityActive(parent) {
+		return member.Public
+	}
+	return member.CoinBase
+}
+
+// removalTarget uses the same identities for proposal, verification and
+// pacemaker selection. The exceptions bitmap always refers to ordered seats.
+func (keyS *keyService) removalTarget(parent *types.KeyBlock) string {
+	// A quorum can finish before a healthy voter's response. In the
+	// experiment only a certified fault set can revoke a seat.
+	if keyS.config.ExActive(parent.NumberU64()) {
+		return ""
+	}
 	mb := bftview.GetCurrentMember()
 	if mb == nil {
 		return ""
@@ -446,7 +452,7 @@ func (keyS *keyService) getBadAddress() string {
 	cmLen := len(mb.List)
 	exps := make(map[int]int)
 
-	fromN := keyS.kbc.CurrentBlock().T_Number() + 1
+	fromN := parent.T_Number() + 1
 	if keyS.config.IsPublicTestnet() && fromN < params.TestnetForkBlock {
 		fromN = params.TestnetForkBlock
 	}
@@ -476,13 +482,25 @@ func (keyS *keyService) getBadAddress() string {
 			genesisCm[i] = *m
 		}
 	}
-	isGenesis := func(addr string) bool {
-		for _, r := range genesisCm {
-			if r.CoinBase == addr {
-				return true
+	// Preserve the early exception discount for the initial members.
+	// Their manifest predates ML-DSA and contains BLS public keys.
+	initial := make(map[string]bool, len(genesisCm))
+	if ToN-fromN < 10 {
+		if keyS.config.PQIdentityActive(parent.NumberU64()) {
+			enrolled, err := keyS.kbc.EnrollmentAt(parent.Header())
+			if err != nil {
+				return ""
+			}
+			for _, r := range genesisCm {
+				if public := enrolled.Public(r.Public); len(public) != 0 {
+					initial[common.HexString(public)] = true
+				}
+			}
+		} else {
+			for _, r := range genesisCm {
+				initial[r.CoinBase] = true
 			}
 		}
-		return false
 	}
 
 	ii := 0
@@ -493,7 +511,7 @@ func (keyS *keyService) getBadAddress() string {
 			continue
 		}
 
-		if ToN-fromN < 10 && isGenesis(mb.List[i].CoinBase) {
+		if initial[keyS.seatID(parent.NumberU64(), mb.List[i])] {
 			v = v - 1
 		}
 
@@ -502,7 +520,7 @@ func (keyS *keyService) getBadAddress() string {
 			ii = i
 		}
 	}
-	return mb.List[ii].CoinBase
+	return keyS.seatID(parent.NumberU64(), mb.List[ii])
 }
 
 // Clear candidate in cache
@@ -562,7 +580,7 @@ func (keyS *keyService) setBestCandidate(bestCandidates []*types.Candidate) {
 		if keyS.kbc.ValidateMiningCandidate(parent, cand) != nil {
 			continue
 		}
-		if keyS.config.PQConsensusActive(parent.NumberU64(), true) && keyS.engine.VerifyCandidate(keyS.kbc, cand) != nil {
+		if keyS.config.PQConsensusActive(parent.NumberU64(), true) && keyS.kbc.VerifyCandidatePoW(keyS.engine, cand) != nil {
 			continue
 		}
 		ck := cand.KeyCandidate

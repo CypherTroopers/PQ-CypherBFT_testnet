@@ -24,6 +24,7 @@ import (
 )
 
 var (
+	ErrAwaitCustody           = fmt.Errorf("awaiting Ex-Committee custody")
 	ErrNewViewFail            = fmt.Errorf("hotstuff new view fail")
 	ErrUnhandledMsg           = fmt.Errorf("hotstuff unhandled message")
 	ErrViewTimeout            = fmt.Errorf("hotstuff view timeout")
@@ -619,7 +620,9 @@ func (hsm *HotstuffProtocolManager) viewDone(v *View, kSign []byte, tSign []byte
 	}
 
 	if err := hsm.app.OnViewDone(tSignedState); err != nil {
-		log.Warn("application failed to finish view", "error", err, "ViewId", v.hash)
+		if err != ErrAwaitCustody {
+			log.Warn("application failed to finish view", "error", err, "ViewId", v.hash)
+		}
 		return err
 	}
 
@@ -769,6 +772,27 @@ func hasVote(index int, voteInfo []*VoteInfo) bool {
 	}
 
 	return false
+}
+
+// MissingNewViews snapshots only the seats whose authenticated NewView
+// has not yet been counted. A transport retry can wait if the manager is
+// busy. It must not stall monitoring or touch the consensus state.
+func (hsm *HotstuffProtocolManager) MissingNewViews(state []byte) []int {
+	if !hsm.mu.TryLock() {
+		return nil
+	}
+	defer hsm.mu.Unlock()
+	v := hsm.views[crypto.Keccak256Hash([]byte(hsm.app.Self()), state)]
+	if v == nil || v.phaseAsLeader != PhasePrepare || v.voters == nil || v.rosterErr != nil {
+		return nil
+	}
+	var missing []int
+	for i := 0; i < v.cmLen; i++ {
+		if !hasVote(i, v.highVoteInfo) {
+			missing = append(missing, i)
+		}
+	}
+	return missing
 }
 
 // validateNewViewVote authenticates the state and sender of a NewView against

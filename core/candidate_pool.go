@@ -398,6 +398,14 @@ func (kbc *KeyBlockChain) ValidateMiningCandidate(parent *types.KeyBlock, candid
 	if candidate == nil || candidate.KeyCandidate == nil || candidate.KeyCandidate.Number == nil {
 		return errors.New("missing mining candidate")
 	}
+	// The probe and the winning miner's RNet route must both be usable
+	// on this fork. Validate before queuing any outbound port check.
+	if cfg := kbc.Config(); cfg.IsPublicTestnet() && cfg.Testnet.ExCommittee != nil {
+		endpoint := net.JoinHostPort(net.IP(candidate.IP).String(), strconv.Itoa(candidate.Port))
+		if !cfg.Testnet.ExCommittee.AllowsEndpoint(endpoint) {
+			return errors.New("invalid Ex-Committee candidate endpoint")
+		}
+	}
 	if kbc.Config().PQTransitionParent(parent.NumberU64()) {
 		// The activation block translates the confirmed seats. A simultaneous
 		// admission would have no binding in the final registration snapshot.
@@ -431,7 +439,7 @@ func (kbc *KeyBlockChain) ValidateMiningCandidate(parent *types.KeyBlock, candid
 	if member, _ := cm.Get(candidate.PubKey, bftview.PublicKey); member != nil {
 		return ErrCandidateIsMember
 	}
-	return nil
+	return kbc.checkExAdmission(parent, candidate.PubKey)
 }
 
 func (cp *CandidatePool) add(candidate *types.Candidate, local bool, isPlaintext bool) error {
@@ -550,12 +558,13 @@ func (cp *CandidatePool) SubscribeNewCandidatePoolEvent(ch chan<- *types.Candida
 }
 
 func (cp *CandidatePool) verify(candidate *types.Candidate) error {
-	err := cp.backend.Engine().VerifyCandidate(cp.backend.KeyBlockChain(), candidate)
+	chain := cp.backend.KeyBlockChain()
+	err := chain.VerifyCandidatePoW(cp.backend.Engine(), candidate)
 	if err != nil {
 		return ErrCandidatePowVerificationFail
 	}
 
-	keyHeadNumber := cp.backend.KeyBlockChain().CurrentBlock().Number()
+	keyHeadNumber := chain.CurrentBlock().Number()
 	if keyHeadNumber.Cmp(candidate.KeyCandidate.Number) >= 0 {
 		return ErrCandidateNumberLow
 	}

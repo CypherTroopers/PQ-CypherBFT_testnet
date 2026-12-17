@@ -7,6 +7,12 @@
 Follow steps 1–3 to sync. Continue to step 4 to mine after PQ activation.
 You can sync without a wallet or a committee seat.
 
+**Returning from the previous testnet run?** Stop the previous client and
+use a fresh data directory for this run, even though the chain ID is still
+`161666`. For example, export `CYPHER_DATADIR="$HOME/chaindb-161666-ex"`
+before launching. Keep your encrypted wallets backed up. Do not copy the
+old chain database or committee file into the new directory.
+
 ## 1. Build on Linux
 
 Use Debian or Ubuntu **x86-64** with Bash and sudo access. Install Git and
@@ -42,7 +48,9 @@ and room for the archive to grow. Restarts reuse `$HOME/chaindb-161666`.
 Keep your mainnet data separate.
 
 - Allow TCP/UDP **6000** for peers and UDP **7102** and **7112** for mining.
-  Forward these ports if behind NAT. Only the RPC mode needs TCP **8000**.
+  Use a reachable public IPv4 address. If behind NAT, forward the same
+  port numbers and preserve the source UDP port for QUIC reachability checks.
+  Only the RPC mode needs TCP **8000**.
 - The scripts look up your public IPv4 address at `https://ifconfig.io`.
   To supply it yourself, export `NODE_IP` before launch.
 - Check `pm2 status`. For logs, use `pm2 logs cypher-miner --lines 30 --nostream`
@@ -216,6 +224,24 @@ A count of 1 and `localSignerReady === true` indicate a local signer for a
 current seat. The node votes automatically and resumes PoW if replaced.
 `miner.stop()` stops mining and voting while the node stays online.
 
+### Ex-Committee after PQ activation
+
+After key **374698** is confirmed, check `eth.pqCommitteeStatus().exCommittee`.
+The public policy is `oldest-pow`. Starting at **374699**, a normal PoW
+replacement puts the outgoing leader on standby for up to five key blocks
+with the four-seat committee. A rotation without a replacement adds no standby.
+
+Keep mining and leave the RNet ports reachable while on standby. Standbys
+can win a PoW seat again and have no ordinary committee vote. Recovery
+selects eligible standbys oldest first. Check `localRole`, `retirements`,
+`protected` and `contacts` in the same IPC response. The standby list
+starts empty and fills only as leaders leave. With four active seats, the
+first four eligible standbys enable protection. Before that, recovery
+requires a quorum of the active committee. A heartbeat timeout alone
+cannot transfer a seat.
+
+### Check the reward recipient
+
 The proposer earns the block reward. For a confirmed block your node proposed
 after setting the recipient, enter its **transaction block number**.
 
@@ -248,6 +274,7 @@ New miners joining after activation can skip this section.
 | 374692 | Switch RNet to QUIC after confirmation |
 | 374695–374697 | Require both BLS and ML-DSA-44 signatures |
 | 374698 | Require ML-DSA-44 alone for the activation key block and subsequent consensus |
+| 374699 onward | Allow PoW entry and normal leader retirement under `oldest-pow` |
 
 Before activation, use the committee member's Ed25519 mining address.
 Set `pqAddress` and `rewardAddress` as in step 4. Skip the start command
@@ -303,6 +330,11 @@ seats. The launcher extracts and verifies both files below automatically.
   "keyNumber": 374688,
   "keyHash": "0x84333b458dc50c9452805f1c6a68a13636e2000ee20f324f9c98f13df2432fca",
   "committeeHash": "0x45e88baa678717dd42cc5f73adb4d3b6231768885b5507a4e64f6447886e05f4",
+  "exCommittee": {
+    "startKey": 374698,
+    "policy": "oldest-pow",
+    "public": true
+  },
   "committee": [
     {
       "address": "77.216.193.77:32000",

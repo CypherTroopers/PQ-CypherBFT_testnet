@@ -81,6 +81,9 @@ type worker struct {
 	pubKey   []byte
 	coinBase common.Address
 	current  *Work // Protected by mu, including across miner.stop/start.
+	// A standby reservation lasts only for this signer and confirmed key.
+	reservedAt  common.Hash
+	reservedPub string
 
 	IP []byte
 
@@ -326,6 +329,9 @@ func (self *worker) commitNewWork() {
 	}
 	target := new(big.Int).Add(keyBlock.Number(), big.NewInt(1))
 	public := common.HexString(self.pubKey)
+	if self.reservedPub == public && self.reservedAt == keyBlock.Hash() {
+		return
+	}
 	if ethash.Mode(self.engine.PowMode()) != ethash.ModeLocalMock && self.candidatePool.FoundCandidate(target, public) {
 		return
 	}
@@ -347,6 +353,11 @@ func (self *worker) commitNewWork() {
 	port, _ := strconv.Atoi(self.config.RnetPort)
 	candidate := types.NewCandidate(keyBlock.Hash(), nil, target.Uint64(), txBlock.NumberU64(), nil, self.IP, public, self.coinBase.String(), port)
 	if err := self.chain.ValidateMiningCandidate(keyBlock, candidate); err != nil {
+		if err == core.ErrStandbyReserved {
+			self.reservedAt, self.reservedPub = keyBlock.Hash(), public
+			log.Info("Ex-Committee standby, PoW admission deferred", "key", keyBlock.NumberU64())
+			return
+		}
 		log.Warn("Cannot mine with this candidate key", "err", err)
 		return
 	}

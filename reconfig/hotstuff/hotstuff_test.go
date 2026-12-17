@@ -245,8 +245,15 @@ func TestPQHotStuff(t *testing.T) {
 			if len(apps[0].broadcasts) != 0 {
 				t.Fatal("duplicate NewView was counted")
 			}
+			missing := leader.MissingNewViews(apps[0].current)
+			if len(missing) != n-q || missing[0] != q || len(leader.MissingNewViews(nil)) != 0 {
+				t.Fatalf("wrong NewView recovery targets: %v", missing)
+			}
 			if err := leader.HandleMessage(apps[q].writes[0]); err != nil {
 				t.Fatal(err)
+			}
+			if len(leader.MissingNewViews(apps[0].current)) != 0 {
+				t.Fatal("leader requested NewView votes after reaching quorum")
 			}
 			prepare := apps[0].broadcasts[0]
 			for _, mutate := range []func(*HotstuffMessage){

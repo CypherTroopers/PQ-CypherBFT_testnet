@@ -411,8 +411,24 @@ func (committee *Committee) Copy() *Committee {
 	return p
 }
 
-// Add member node to committee, one in and one out
+// Add preserves the historical payout or endpoint hint for old rotations.
 func (committee *Committee) Add(r *common.Cnode, leaderIndex int, outAddress string) *common.Cnode {
+	outAddress = strings.TrimPrefix(outAddress, "*")
+	isIP := strings.Contains(outAddress, ".")
+	return committee.add(r, leaderIndex, func(m *common.Cnode) bool {
+		return outAddress != "" && ((isIP && m.Address == outAddress) || (!isIP && m.CoinBase == outAddress))
+	})
+}
+
+// AddByPublicKey keeps the existing rotation order and targets one miner
+// even when several miners have chosen the same reward address.
+func (committee *Committee) AddByPublicKey(r *common.Cnode, leaderIndex int, public string) *common.Cnode {
+	return committee.add(r, leaderIndex, func(m *common.Cnode) bool {
+		return public != "" && m.Public == public
+	})
+}
+
+func (committee *Committee) add(r *common.Cnode, leaderIndex int, matches func(*common.Cnode) bool) *common.Cnode {
 	n := len(committee.List)
 	leader := committee.List[leaderIndex]
 	list0 := committee.List[0]
@@ -422,16 +438,12 @@ func (committee *Committee) Add(r *common.Cnode, leaderIndex int, outAddress str
 				return nil
 			}
 		}
-		if outAddress != "" && outAddress[0] == '*' {
-			outAddress = outAddress[1:]
-		}
 		outAddrI := 0
-		isIp := strings.Contains(outAddress, ".")
 		var outer *common.Cnode
 		if leaderIndex > 0 {
 			for i := leaderIndex; i < n-1; i++ {
 				committee.List[i] = committee.List[i+1]
-				if outAddress != "" && outAddrI == 0 && ((isIp && committee.List[i].Address == outAddress) || (!isIp && committee.List[i].CoinBase == outAddress)) {
+				if outAddrI == 0 && matches(committee.List[i]) {
 					outAddrI = i
 				}
 			}

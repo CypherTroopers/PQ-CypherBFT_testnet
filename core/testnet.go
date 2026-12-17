@@ -43,6 +43,18 @@ func readTestnetFork(path string) (*params.TestnetFork, error) {
 		f.KeyNumber != params.TestnetParentKey || f.KeyHash != params.TestnetParentKeyHash || len(f.Committee) != 4 {
 		return nil, errors.New("expected four testnet members at the 393884/374688 checkpoint")
 	}
+	cfg := params.MainnetChainConfig.WithTestnetFork(&f)
+	if start := f.PQIdentityStartKey; start != nil && !cfg.PQMiningActive(*start) {
+		return nil, errors.New("PQ identity selection requires a confirmed ML-DSA key parent")
+	}
+	if x := f.ExCommittee; x != nil {
+		if (x.Policy != params.ExOldest && x.Policy != params.ExNewest) || !cfg.ExActive(x.StartKey) {
+			return nil, errors.New("invalid Ex-Committee policy or pre-PQ start height")
+		}
+		if x.Public && x.Policy != params.ExOldest {
+			return nil, errors.New("public Ex-Committee requires oldest-pow")
+		}
+	}
 	accounts, keys, hosts := map[common.Address]bool{}, map[string]bool{}, map[netip.AddrPort]bool{}
 	for i, m := range f.Committee {
 		if m == nil || !common.IsHexAddress(m.CoinBase) || !pq.ValidBLSKey(m.Public) {
@@ -51,6 +63,7 @@ func readTestnetFork(path string) (*params.TestnetFork, error) {
 		a := common.HexToAddress(m.CoinBase)
 		host, err := netip.ParseAddrPort(m.Address)
 		if a == (common.Address{}) || m.CoinBase != a.Hex() || err != nil || !host.Addr().Is4() ||
+			(f.ExCommittee != nil && !f.ExCommittee.AllowsEndpoint(m.Address)) ||
 			host.Addr().IsUnspecified() || host.Addr().IsMulticast() || host.Port() == 0 || host.String() != m.Address ||
 			accounts[a] || keys[m.Public] || hosts[host] {
 			return nil, fmt.Errorf("invalid or duplicate testnet identity or endpoint at seat %d", i)
@@ -81,6 +94,29 @@ func validateTestnetSnapshot(db ethdb.Database, stored *params.ChainConfig, path
 		}
 	} else {
 		old := stored.Testnet
+		// A restart must not reinterpret a historical key, even if the
+		// current payout addresses happen to be distinct.
+		if start := old.PQIdentityStartKey; start != nil {
+			if f.PQIdentityStartKey == nil || *start != *f.PQIdentityStartKey {
+				return nil, errors.New("PQ identity activation changed since first start")
+			}
+		} else if f.PQIdentityStartKey != nil {
+			h := rawdb.ReadKeyHeaderNumber(db, keyHead)
+			if h == nil || *h >= *f.PQIdentityStartKey {
+				return nil, errors.New("PQ identity activation must be scheduled before its key parent")
+			}
+		}
+		// Once selected a policy cannot be removed or changed on restart.
+		if x := old.ExCommittee; x != nil {
+			if f.ExCommittee == nil || *x != *f.ExCommittee {
+				return nil, errors.New("Ex-Committee configuration changed since first start")
+			}
+		} else if f.ExCommittee != nil {
+			h := rawdb.ReadKeyHeaderNumber(db, keyHead)
+			if h == nil || *h >= f.ExCommittee.StartKey {
+				return nil, errors.New("Ex-Committee activation must be scheduled before its key parent")
+			}
+		}
 		if !stored.IsPublicTestnet() || old.Block != f.Block || old.ParentHash != f.ParentHash ||
 			old.KeyNumber != f.KeyNumber || old.KeyHash != f.KeyHash || old.CommitteeHash != f.CommitteeHash {
 			return nil, errors.New("testnet fork or committee changed since first start")

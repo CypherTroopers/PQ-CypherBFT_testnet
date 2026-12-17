@@ -637,6 +637,32 @@ func (q *QUIC) Peer(addr string) (QUICIdentity, bool) {
 	return QUICIdentity{}, false
 }
 
+// DropStalePeer checks a live, authenticated reverse connection before
+// retiring a send path. A process restart changes the delegated transport
+// certificate even when the validator and its endpoint stay the same.
+// A later send must complete a fresh handshake and normal authorization.
+func (q *QUIC) DropStalePeer(id QUICIdentity) {
+	var stale *quic.Conn
+	q.mu.Lock()
+	p, incoming := q.peers[id.Address], q.incoming[id]
+	if p != nil && incoming != nil && incoming.Context().Err() == nil {
+		p.mu.Lock()
+		if out := p.session; out != nil && out.remote == id {
+			// Both sessions have passed verifyTLS with exactly one certificate.
+			from := incoming.ConnectionState().TLS.PeerCertificates[0]
+			to := out.conn.ConnectionState().TLS.PeerCertificates[0]
+			if !from.NotBefore.Before(to.NotBefore) && !from.Equal(to) {
+				stale, p.session = out.conn, nil
+			}
+		}
+		p.mu.Unlock()
+	}
+	q.mu.Unlock()
+	if stale != nil {
+		stale.CloseWithError(0, "peer reauthenticated")
+	}
+}
+
 // Disconnect evicts an outbound session without dropping a newly authenticated
 // reverse session from the next validator at this endpoint.
 func (q *QUIC) Disconnect(addr string) {

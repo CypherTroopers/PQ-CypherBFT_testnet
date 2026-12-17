@@ -70,16 +70,36 @@ const (
 // Voters is an immutable snapshot for one view, including late-replica replay.
 // The transport handles are used only for routing, never for a stored QC.
 type Voters struct {
-	view    bftview.View
-	prefix  [64]byte
-	keys    []*mldsa.PublicKey
-	ids     []string
-	blsKeys []*bls.PublicKey
-	sigSize int
+	view     bftview.View
+	prefix   [64]byte
+	keys     []*mldsa.PublicKey
+	ids      []string
+	blsKeys  []*bls.PublicKey
+	sigSize  int
+	recovery bool
 }
 
 func NewVoters(cfg *params.ChainConfig, view bftview.View, cm *bftview.Committee) (*Voters, error) {
 	return newVoters(cfg, view, cm, nil)
+}
+
+// NewExVoters separates custody and recovery from ordinary votes. The
+// active hash is in view, the ordered authority in the voter prefix.
+func NewExVoters(cfg *params.ChainConfig, view bftview.View, ex *bftview.Committee, recovery bool) (*Voters, error) {
+	if !cfg.ExActive(view.KeyNumber) || view.LeaderIndex != 0 || !view.NoDone {
+		return nil, types.ErrInvalidCommittee
+	}
+	v, err := NewVoters(cfg, view, ex)
+	if err != nil {
+		return nil, err
+	}
+	tag := "CypherBFT/Ex-Committee/custody/v1"
+	if recovery {
+		tag = "CypherBFT/Ex-Committee/recovery/v1"
+	}
+	v.prefix = sha3.Sum512(append([]byte(tag), v.prefix[:]...))
+	v.recovery = recovery
+	return v, nil
 }
 
 func parseBLSKey(public string) *bls.PublicKey {
@@ -153,6 +173,12 @@ func newVoters(cfg *params.ChainConfig, view bftview.View, cm, legacy *bftview.C
 		// enrollment window, the BLS roster in view and the translated roster.
 		domain = []any{voteDomain + "/dual", cfg.ChainID, cfg.PQRegistrationStartKeyHeight, cfg.PQRegistrationEndKeyHeight, &view, cm.RlpHash()}
 	}
+	if cfg.ExActive(view.KeyNumber) {
+		x := cfg.Testnet.ExCommittee
+		domain = append(domain, "Ex-Committee/v1", cfg.Testnet.CommitteeHash, x.StartKey, x.Policy)
+	} else if cfg.PQIdentityActive(view.KeyNumber) {
+		domain = append(domain, "PQ-identity/v1", cfg.Testnet.CommitteeHash, *cfg.Testnet.PQIdentityStartKey)
+	}
 	raw, err := rlp.EncodeToBytes(domain)
 	if err != nil {
 		return nil, err
@@ -161,6 +187,7 @@ func newVoters(cfg *params.ChainConfig, view bftview.View, cm, legacy *bftview.C
 	return v, nil
 }
 
+func (v *Voters) Recovery() bool     { return v.recovery }
 func (v *Voters) Dual() bool         { return v.blsKeys != nil }
 func (v *Voters) Size() int          { return len(v.keys) }
 func (v *Voters) View() bftview.View { return v.view }

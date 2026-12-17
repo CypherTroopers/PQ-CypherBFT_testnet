@@ -42,6 +42,7 @@ type ReconfigBackend struct {
 	blockchain     *core.BlockChain
 	keyBlockchain  *core.KeyBlockChain
 	chainDb        ethdb.Database // Block chain database
+	exJournal      string
 	txMu           sync.Mutex
 	txPool         *core.TxPool
 	accountManager *accounts.Manager
@@ -79,6 +80,7 @@ func New(stack *node.Node, chainConfig *params.ChainConfig, e Backend) (*Reconfi
 	backend := &ReconfigBackend{
 		eventMux:         stack.EventMux(),
 		chainDb:          e.ChainDb(),
+		exJournal:        stack.ResolvePath("ex-committee"),
 		blockchain:       e.BlockChain(),
 		keyBlockchain:    e.KeyBlockChain(),
 		txPool:           e.TxPool(),
