@@ -99,6 +99,7 @@ type Service struct {
 	protocolMng  *hotstuff.HotstuffProtocolManager
 	muSigner     sync.Mutex
 	pqKey        *mldsa.PrivateKey
+	miningAddr   common.Address // Guarded by muSigner, independent of the reward recipient.
 	setMiningKey func([]byte)
 
 	lastCmInfoMap   map[common.Hash]*cachedCommitteeInfo
@@ -1227,7 +1228,10 @@ func (s *Service) applyPQHead(head *types.KeyBlock) {
 		}
 		if len(public) == 0 {
 			s.pqKey = nil
+			s.miningAddr = common.Address{}
 			log.Warn("PQ activation: no matching unlocked validator wallet, voting disabled")
+		} else {
+			s.miningAddr = pq.Address(public)
 		}
 		bftview.SetServerInfo(s.netService.serverAddress, common.HexString(public))
 		if s.setMiningKey != nil {
@@ -1300,6 +1304,7 @@ func (s *Service) startMining(config *common.NodeConfig, key *mldsa.PrivateKey) 
 	}
 	s.muSigner.Lock()
 	s.pqKey = key
+	s.miningAddr = common.HexToAddress(config.Coinbase)
 	s.muSigner.Unlock()
 	bftview.SetServerInfo(s.netService.serverAddress, config.Public)
 	if config.Coinbase != "" {
@@ -1353,6 +1358,7 @@ func (s *Service) releaseSigners() {
 	defer s.muSigner.Unlock()
 	s.setRunState(0)
 	s.pqKey = nil
+	s.miningAddr = common.Address{}
 	if s.protocolMng != nil {
 		s.protocolMng.UpdateKeyPair(nil)
 	}
@@ -1409,22 +1415,32 @@ func (s *Service) setRunState(state int32) {
 	atomic.StoreInt32(&s.runningState, state)
 }
 
-func (s *Service) LeaderAckTime() time.Time {
+// leaderHeartbeatPeer returns the remote endpoint monitored by the pacemaker.
+// heartBeat_Loop never probes this node. Its own stale ACK must not cause an
+// early view change, but the normal idle rotation must still run.
+func (s *Service) leaderHeartbeatPeer() string {
 	mb := bftview.GetCurrentMember()
-	if mb != nil {
-		curView := s.GetCurrentView()
-		leader := mb.List[curView.LeaderIndex]
-		return s.netService.GetAckTime(leader.Address)
+	i := s.GetCurrentView().LeaderIndex
+	if mb == nil || i >= uint(len(mb.List)) || mb.List[i] == nil {
+		return ""
+	}
+	leader := mb.List[i]
+	if IsSelf(leader.Address) && leader.Public == bftview.GetServerInfo(bftview.PublicKey) {
+		return ""
+	}
+	return leader.Address
+}
+
+func (s *Service) LeaderAckTime() time.Time {
+	if addr := s.leaderHeartbeatPeer(); addr != "" {
+		return s.netService.GetAckTime(addr)
 	}
 	return time.Now()
 }
 
 func (s *Service) ResetLeaderAckTime() {
-	mb := bftview.GetCurrentMember()
-	if mb != nil {
-		curView := s.GetCurrentView()
-		leader := mb.List[curView.LeaderIndex]
-		s.netService.ResetAckTime(leader.Address)
+	if addr := s.leaderHeartbeatPeer(); addr != "" {
+		s.netService.ResetAckTime(addr)
 	}
 }
 

@@ -198,6 +198,9 @@ func (c *Console) initExtensions() error {
 		}
 		aliases[api] = struct{}{}
 		if file, ok := web3ext.Modules[api]; ok {
+			if api == "eth" && c.client.IsIPC() {
+				file += web3ext.EthIPCJs
+			}
 			if err = c.jsre.Compile(api+".js", file); err != nil {
 				return fmt.Errorf("%s.js: %v", api, err)
 			}
@@ -242,7 +245,13 @@ func (c *Console) initPersonal(vm *goja.Runtime, bridge *bridge) {
 	jeth.Set("unlockAccount", personal.Get("unlockAccount"))
 	jeth.Set("newAccount", personal.Get("newAccount"))
 	jeth.Set("newPQAccount", personal.Get("newPQAccount"))
-	personal.Set("newPQAccount", jsre.MakeCallback(vm, bridge.NewPQAccount))
+	personal.Set("newPQAccount", jsre.MakeCallback(vm, func(call jsre.Call) (goja.Value, error) {
+		addr, err := bridge.NewPQAccount(call)
+		if err == nil && c.client.IsIPC() {
+			c.jsre.ShowIfUndefined(addr)
+		}
+		return addr, err
+	}))
 	if eth := getObject(vm, "eth"); eth != nil {
 		jeth.Set("registerPQKey", eth.Get("registerPQKey"))
 		eth.Set("registerPQKey", jsre.MakeCallback(vm, bridge.RegisterPQKey))

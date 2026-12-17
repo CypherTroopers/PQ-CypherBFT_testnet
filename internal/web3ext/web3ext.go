@@ -597,9 +597,14 @@ web3._extend({
 		}),
 		new web3._extend.Method({
 			name: 'storageRoot',
-			call: 'eth_storageRoot',
-			params: 2,
-			inputFormatter: [web3._extend.formatters.inputAddressFormatter, null]
+			call: function(args) {
+				// Request only the account proof, with no storage slots.
+				args.splice(1, 0, []);
+				return 'eth_getProof';
+			},
+			params: 3,
+			inputFormatter: [web3._extend.formatters.inputAddressFormatter, null, web3._extend.formatters.inputDefaultBlockNumberFormatter],
+			outputFormatter: function(proof) { return proof.storageHash; }
 		}),
 		
 		new web3._extend.Method({
@@ -634,6 +639,23 @@ web3._extend({
 			getter: 'eth_keyBlockNumber',
             outputFormatter: web3._extend.utils.toDecimal
 		}),
+	]
+});
+`
+
+// EthIPCJs is added to the console only for IPC connections.
+const EthIPCJs = `
+web3._extend({
+	property: 'eth',
+	properties: [
+		new web3._extend.Property({
+			name: 'pqAccounts',
+			getter: 'eth_pqAccounts'
+		}),
+		new web3._extend.Property({
+			name: 'miningAddress',
+			getter: 'eth_miningAddress'
+		})
 	]
 });
 `
@@ -872,6 +894,13 @@ web3._extend({
        methods:
        [
 		new web3._extend.Method({
+			name: 'getId',
+			call: 'reconfig_id',
+			params: 1,
+			// Existing nodes require an unused string for the local ID.
+			inputFormatter: [function() { return ''; }]
+		}),
+		new web3._extend.Method({
 			name: 'members',
 			call: 'reconfig_members',
 			params: 1,
@@ -893,10 +922,6 @@ web3._extend({
        properties:
        [
                new web3._extend.Property({
-                       name: 'id',
-                       getter: 'reconfig_id'
-               }),
-               new web3._extend.Property({
                        name: 'leader',
                        getter: 'reconfig_leader'
                }),
@@ -909,7 +934,11 @@ web3._extend({
 					   getter: 'reconfig_roleList'
                }),
        ]
-})
+});
+Object.defineProperty(web3.reconfig, 'id', {
+	enumerable: true,
+	get: function() { return web3.reconfig.getId(); }
+});
 `
 
 const AccountingJs = `

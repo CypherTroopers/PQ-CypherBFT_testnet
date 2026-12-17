@@ -84,6 +84,10 @@ func (ctx ppctx) indent(level int) string {
 }
 
 func (ctx ppctx) printValue(v goja.Value, level int, inArray bool) {
+	if v == nil {
+		fmt.Fprint(ctx.w, ErrorColor("<unavailable>"))
+		return
+	}
 	if goja.IsNull(v) || goja.IsUndefined(v) {
 		fmt.Fprint(ctx.w, SpecialColor(v.String()))
 		return
@@ -105,18 +109,15 @@ func (ctx ppctx) printValue(v goja.Value, level int, inArray bool) {
 	}
 }
 
-// SafeGet attempt to get the value associated to `key`, and
-// catches the panic that goja creates if an error occurs in
-// key.
+// SafeGet returns nil when a getter throws. An actual JavaScript
+// undefined value must remain distinguishable in the console.
 func SafeGet(obj *goja.Object, key string) (ret goja.Value) {
 	defer func() {
 		if r := recover(); r != nil {
-			ret = goja.Undefined()
+			ret = nil
 		}
 	}()
-	ret = obj.Get(key)
-
-	return ret
+	return obj.Get(key)
 }
 
 func (ctx ppctx) printObject(obj *goja.Object, level int, inArray bool) {
@@ -206,20 +207,11 @@ func (ctx ppctx) fields(obj *goja.Object) []string {
 		seen[k] = true
 
 		key := SafeGet(obj, k)
-		if key == nil {
-			// The value corresponding to that key could not be found
-			// (typically because it is backed by an RPC call that is
-			// not supported by this instance.  Add it to the list of
-			// values so that it appears as `undefined` to the user.
-			vals = append(vals, k)
+		if _, callable := goja.AssertFunction(key); callable {
+			methods = append(methods, k)
 		} else {
-			if _, callable := goja.AssertFunction(key); callable {
-				methods = append(methods, k)
-			} else {
-				vals = append(vals, k)
-			}
+			vals = append(vals, k)
 		}
-
 	}
 	iterOwnAndConstructorKeys(ctx.vm, obj, add)
 	sort.Strings(vals)

@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cypherium/cypher/PQ"
 	"github.com/cypherium/cypher/accounts"
@@ -151,6 +152,29 @@ func (api *pqWalletAPI) ListPQAccounts(ctx context.Context) ([]common.Address, e
 		return nil, err
 	}
 	return pq.ListAccounts(ks.PQDirectory())
+}
+
+// PqAccounts shares the local IPC check and wallet list with personal_listPQAccounts.
+func (api *pqEnrollmentAPI) PqAccounts(ctx context.Context) ([]common.Address, error) {
+	return (&pqWalletAPI{api.backend}).ListPQAccounts(ctx)
+}
+
+// MiningAddress reports the active mining account independently of setEtherbase.
+func (api *pqEnrollmentAPI) MiningAddress(ctx context.Context) (*common.Address, error) {
+	if !rpc.IsLocalIPC(ctx) {
+		return nil, errors.New("mining address requires local IPC")
+	}
+	s := api.backend.service
+	if s == nil {
+		return nil, nil
+	}
+	s.muSigner.Lock()
+	defer s.muSigner.Unlock()
+	addr := s.miningAddr
+	if addr == (common.Address{}) || atomic.LoadInt32(&s.startingState) != 0 || atomic.LoadInt32(&s.runningState) == 0 {
+		return nil, nil
+	}
+	return &addr, nil
 }
 
 // The same miner.start path resumes an incumbent or starts a PoW candidate.
