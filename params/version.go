@@ -18,13 +18,17 @@ package params
 
 import (
 	"fmt"
+
+	gethversion "github.com/ethereum/go-ethereum/version"
 )
 
 const (
-	VersionMajor = 1        // Major version component of the current release
-	VersionMinor = 9        // Minor version component of the current release
-	VersionPatch = 20       // Patch version component of the current release
-	VersionMeta  = "stable" // Version metadata to append to the version string
+	// Report the Geth release linked into this build. Cypherium has its
+	// own release number and its own protocol and fork schedule.
+	VersionMajor = gethversion.Major
+	VersionMinor = gethversion.Minor
+	VersionPatch = gethversion.Patch
+	VersionMeta  = gethversion.Meta
 
 	CypherVersionMajor = 2
 	CypherVersionMinor = 0
@@ -45,14 +49,12 @@ var VersionWithMeta = func() string {
 	return v
 }()
 
-// Version holds the textual version string.
+// CypherVersion identifies the Cypherium release independently of Geth.
 var CypherVersion = func() string {
 	return fmt.Sprintf("%d.%d.%d", CypherVersionMajor, CypherVersionMinor, CypherVersionPatch)
 }()
 
-// ArchiveVersion holds the textual version string used for Geth archives.
-// e.g. "1.8.11-dea1ce05" for stable releases, or
-//      "1.8.13-unstable-21c059b6" for unstable releases
+// ArchiveVersion combines the Geth release and the Cypherium commit.
 func ArchiveVersion(gitCommit string) string {
 	vsn := Version
 	if VersionMeta != "stable" {

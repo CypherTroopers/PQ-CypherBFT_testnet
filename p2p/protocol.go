@@ -59,6 +59,10 @@ type Protocol struct {
 	// attempts to create connections to them.
 	DialCandidates enode.Iterator
 
+	// DiscoveryFilter optionally checks signed records from UDP discovery.
+	// Static and manually added peers still go through the protocol handshake.
+	DiscoveryFilter func(*enode.Node) bool
+
 	// Attributes contains protocol specific information for the node record.
 	Attributes []enr.Entry
 }

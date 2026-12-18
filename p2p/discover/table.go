@@ -28,6 +28,7 @@ import (
 	"fmt"
 	mrand "math/rand"
 	"net"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -324,25 +325,29 @@ func (tab *Table) doRevalidate(done chan<- struct{}) {
 
 	// Ping the selected node and wait for a pong.
 	remoteSeq, err := tab.net.ping(unwrapNode(last))
+	update := last
 
 	// Also fetch record if the node replied and returned a higher sequence number.
-	if last.Seq() < remoteSeq {
+	if err == nil && last.Seq() < remoteSeq {
 		n, err := tab.net.RequestENR(unwrapNode(last))
 		if err != nil {
 			tab.log.Debug("ENR request failed", "id", last.ID(), "addr", last.addr(), "err", err)
 		} else {
-			last = &node{Node: *n, addedAt: last.addedAt, livenessChecks: last.livenessChecks}
+			update = wrapNode(n)
 		}
 	}
 
 	tab.mutex.Lock()
 	defer tab.mutex.Unlock()
 	b := tab.buckets[bi]
+	// A new endpoint may have replaced this entry while the ping was in flight.
+	if !slices.Contains(b.entries, last) {
+		return
+	}
 	if err == nil {
-		// The node responded, move it to the front.
-		last.livenessChecks++
-		//tab.log.Debug("Revalidated node", "b", bi, "id", last.ID(), "checks", last.livenessChecks)
-		tab.bumpInBucket(b, last)
+		if tab.bumpInBucket(b, update) && sameEndpoint(last, update) {
+			b.entries[0].livenessChecks++
+		}
 		return
 	}
 	// No reply received, pick a replacement or delete the node if there aren't
@@ -603,6 +608,10 @@ func (tab *Table) replace(b *bucket, last *node) *node {
 	return r
 }
 
+func sameEndpoint(a, b *node) bool {
+	return a.IP().Equal(b.IP()) && a.UDP() == b.UDP() && a.TCP() == b.TCP()
+}
+
 // bumpInBucket moves the given node to the front of the bucket entry list
 // if it is contained in that list.
 func (tab *Table) bumpInBucket(b *bucket, n *node) bool {
@@ -617,7 +626,16 @@ func (tab *Table) bumpInBucket(b *bucket, n *node) bool {
 					return false
 				}
 			}
-			// Move it to the front.
+			old := b.entries[i]
+			if !sameEndpoint(old, n) {
+				n.addedAt, n.livenessChecks = time.Now(), 0
+			} else if n.Seq() <= old.Seq() {
+				// Inbound v4 PINGs carry no signed ENR. Keep the existing
+				// record and its validation state for the same endpoint.
+				n = old
+			} else {
+				n.addedAt, n.livenessChecks = old.addedAt, old.livenessChecks
+			}
 			copy(b.entries[1:], b.entries[:i])
 			b.entries[0] = n
 			return true

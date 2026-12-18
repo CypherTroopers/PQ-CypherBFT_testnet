@@ -15,7 +15,12 @@ negotiates the highest version shared with each peer on connection. Restart all
 nodes with the updated binary. Keep `--networkid 16166` for this network.
 Old eth/63–64 peers cannot connect to the default configuration.
 
-
+Discovery v4 and v5 share the P2P UDP port by default. Allow inbound
+and outbound UDP for discovery and TCP on the same port for peer connections.
+When running several nodes, use a unique data directory and P2P port for
+each. Check the advertised IP and port with `admin.nodeInfo.enode`.
+The `cypher` flags `--discovery.v4=false` and `--discovery.v5=false`
+disable individual discovery protocols. `--nodiscover` disables both.
 
 On chain 16166, EIP-2565 and fixed-price transfers start at transaction block
 400000. The EVM then upgrades every 100 transaction blocks through Berlin
@@ -190,9 +195,9 @@ Check the transaction block height.
 Enter and confirm a passphrase when prompted.
 
 #### 3. net
-List the peer nodes's detail from  P2P network.
+Use `net.peerCount` to count connected peers.
 #### 4. admin.peers
-List the number of peer nodes from  P2P network.
+List peer IDs, endpoints and negotiated protocols for both inbound and outbound connections.
 #### 5. eth.accounts
 List regular accounts. Use `personal.listPQAccounts()` for PQ validator wallets.
 #### 6. eth.getBalance(...)
@@ -244,8 +249,8 @@ From the repository root, attach to the running validator. Replace
 ./build/bin/cypher attach ipc:./chaindbname/cypher.ipc
 ```
 
-Run the JavaScript commands on **each validator**. Replace the placeholders
-with the local addresses, including `0x`. Wallet creation, listing and
+Run the JavaScript commands one at a time on **each validator**. Replace the
+address placeholders with your local `0x` addresses and keep the quotes. Wallet creation, listing and
 registration require local IPC. PQ wallets sign CypherBFT messages and are
 separate from EVM accounts and reward addresses.
 
@@ -255,16 +260,16 @@ separate from EVM accounts and reward addresses.
 personal.listPQAccounts()
 ```
 
-If the wallet already exists, set `var pqAddress = "<existing PQ address>"`
-using its address from the list. Otherwise, create one wallet and enter a
-nonempty passphrase twice.
+If you already have a wallet, copy its address and skip creation.
+To create a wallet, run this command by itself.
 
 ```javascript
-var pqAddress = personal.newPQAccount()
-pqAddress
+personal.newPQAccount()
 ```
 
-Save the returned `0x` address. Back up the encrypted `.pq` file in the
+Enter the same nonempty passphrase twice. Copy the returned `0x` address
+for `<PQ address>` below. If the two entries differ, no wallet is created.
+Back up the encrypted `.pq` file in the
 keystore's `pq/` subdirectory and keep the passphrase separately. Creating a
 wallet does not register it with the committee.
 
@@ -274,8 +279,8 @@ Use the Ed25519 mining address for this committee member. Enter it explicitly
 because `miner.setEtherbase()` can change the value of `eth.coinbase`.
 
 ```javascript
-var edAddress = "<Ed25519 mining address>"
 miner.status()
+eth.miningAddress
 eth.pqCommitteeStatus().openForNextKeyBlock
 ```
 
@@ -285,7 +290,7 @@ The **next key block** must fall within the configured registration window.
 With the heights unset, new registrations stay closed.
 
 ```javascript
-eth.registerPQKey(edAddress, pqAddress)
+eth.registerPQKey("<Ed25519 mining address>", "<PQ address>")
 ```
 
 Enter the Ed25519 passphrase first, then the PQ passphrase. A response with
@@ -296,7 +301,7 @@ after the next key block.
 ### 3. Check confirmation and readiness
 
 ```javascript
-eth.getPQKey(pqAddress)
+eth.getPQKey("<PQ address>")
 eth.pqCommitteeStatus()
 ```
 
@@ -333,8 +338,8 @@ unlocked key is cleared. Check `eth.pqCommitteeStatus().active` and use the
 **same** wallet from `personal.listPQAccounts()`.
 
 - **Before activation**, including dual signing, start mining with the Ed25519
-  account. Set `edAddress` and `pqAddress` again in the new console, then run
-  `eth.registerPQKey(edAddress, pqAddress)` to unlock the confirmed pair.
+  account. Repeat the command below to unlock the confirmed pair.
+  `eth.registerPQKey("<Ed25519 mining address>", "<PQ address>")`
   This returns `pending: false` even after registration closes. No new
   registration is submitted.
 - **After activation**, start mining with the registered PQ address and its
@@ -362,7 +367,8 @@ After activation, use the PQ validator wallet.
  miner.start(1, "<PQ address>", "<PQ passphrase>")
 ```
 
-A successful start returns `"Mining started"`. Reapply any custom reward
+A successful start returns `"Mining started"`. Use `eth.miningAddress` to check
+the signing address and `eth.coinbase` to check the recipient. Reapply any custom reward
 address with `miner.setEtherbase("<ECDSA reward address>")` after a restart.
 See [PQ validator commands over IPC](#pq-validator-commands-over-ipc) for
 registration and signer readiness.

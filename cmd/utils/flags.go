@@ -59,7 +59,6 @@ import (
 	"github.com/cypherium/cypher/miner"
 	"github.com/cypherium/cypher/node"
 	"github.com/cypherium/cypher/p2p"
-	"github.com/cypherium/cypher/p2p/discv5"
 	"github.com/cypherium/cypher/p2p/enode"
 	"github.com/cypherium/cypher/p2p/nat"
 	"github.com/cypherium/cypher/p2p/netutil"
@@ -632,9 +631,13 @@ var (
 		Name:  "nodiscover",
 		Usage: "Disables the peer discovery mechanism (manual peer addition)",
 	}
-	DiscoveryV5Flag = cli.BoolFlag{
-		Name:  "v5disc",
-		Usage: "Enables the experimental RLPx V5 (Topic Discovery) mechanism",
+	DiscoveryV4Flag = cli.BoolTFlag{
+		Name:  "discovery.v4, discv4",
+		Usage: "Enable v4 peer discovery",
+	}
+	DiscoveryV5Flag = cli.BoolTFlag{
+		Name:  "discovery.v5, discv5, v5disc",
+		Usage: "Enable v5 peer discovery",
 	}
 	NetrestrictFlag = cli.StringFlag{
 		Name:  "netrestrict",
@@ -874,10 +877,10 @@ func setBootstrapNodesV5(ctx *cli.Context, cfg *p2p.Config) {
 		return // already set, don't apply defaults.
 	}
 
-	cfg.BootstrapNodesV5 = make([]*discv5.Node, 0, len(urls))
+	cfg.BootstrapNodesV5 = make([]*enode.Node, 0, len(urls))
 	for _, url := range urls {
 		if url != "" {
-			node, err := discv5.ParseNode(url)
+			node, err := enode.Parse(enode.ValidSchemes, url)
 			if err != nil {
 				log.Error("Bootstrap URL invalid", "enode", url, "err", err)
 				continue
@@ -1200,18 +1203,19 @@ func SetP2PConfig(ctx *cli.Context, cfg *p2p.Config) {
 	if ctx.GlobalIsSet(MaxPendingPeersFlag.Name) {
 		cfg.MaxPendingPeers = ctx.GlobalInt(MaxPendingPeersFlag.Name)
 	}
-	if ctx.GlobalIsSet(NoDiscoverFlag.Name) || lightClient {
-		cfg.NoDiscovery = true
+	if ctx.GlobalIsSet(NoDiscoverFlag.Name) {
+		cfg.NoDiscovery = ctx.GlobalBool(NoDiscoverFlag.Name)
 	}
-
-	// if we're running a light client or server, force enable the v5 peer discovery
-	// unless it is explicitly disabled with --nodiscover note that explicitly specifying
-	// --v5disc overrides --nodiscover, in which case the later only disables v4 discovery
-	forceV5Discovery := (lightClient || lightServer) && !ctx.GlobalBool(NoDiscoverFlag.Name)
-	if ctx.GlobalIsSet(DiscoveryV5Flag.Name) {
-		cfg.DiscoveryV5 = ctx.GlobalBool(DiscoveryV5Flag.Name)
-	} else if forceV5Discovery {
-		cfg.DiscoveryV5 = true
+	if ctx.GlobalIsSet("discovery.v4") {
+		cfg.DiscoveryV4 = ctx.GlobalBoolT("discovery.v4")
+	} else if lightClient {
+		cfg.DiscoveryV4 = false
+	}
+	if ctx.GlobalIsSet("discovery.v5") {
+		cfg.DiscoveryV5 = ctx.GlobalBoolT("discovery.v5")
+	}
+	if cfg.NoDiscovery {
+		cfg.DiscoveryV4, cfg.DiscoveryV5 = false, false
 	}
 
 	if netrestrict := ctx.GlobalString(NetrestrictFlag.Name); netrestrict != "" {
@@ -1227,6 +1231,7 @@ func SetP2PConfig(ctx *cli.Context, cfg *p2p.Config) {
 		cfg.MaxPeers = 0
 		cfg.ListenAddr = ":0"
 		cfg.NoDiscovery = true
+		cfg.DiscoveryV4 = false
 		cfg.DiscoveryV5 = false
 	}
 }
