@@ -207,6 +207,14 @@ func (b *EthAPIBackend) KeyBlockByHash(ctx context.Context, blockHash common.Has
 func (b *EthAPIBackend) GetKeyBlockChain() *core.KeyBlockChain {
 	return b.eth.keyBlockChain
 }
+
+func (b *EthAPIBackend) KeyAuditReports(key *types.KeyBlock) map[string]any {
+	if b.eth.reconfig == nil {
+		return nil
+	}
+	return b.eth.reconfig.KeyAuditReports(key)
+}
+
 func (b *EthAPIBackend) MockKeyBlock(amount int64) {
 	b.eth.keyBlockChain.MockBlock(amount)
 }
