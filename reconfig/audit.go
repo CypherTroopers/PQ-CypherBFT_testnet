@@ -15,8 +15,8 @@ import (
 	"github.com/cypherium/cypher/rnet/network"
 )
 
-// Only the proof crosses the network. All identifiers must match the
-// receiver's own confirmed history before the verifier can be invoked.
+// The proof travels only over committee QUIC. All identifiers must match
+// the receiver's confirmed history before the verifier can be invoked.
 type qcAuditFrame struct {
 	Height    uint64
 	KeyHash   common.Hash
@@ -91,7 +91,8 @@ type QCAuditStatus struct {
 // cannot stall the canonical insert callback. The cursor is rebuilt from
 // committed blocks, so a restart never needs a saved witness or private key.
 type qcAuditor struct {
-	wake chan struct{}
+	wake    chan struct{}
+	reports *auditReports
 
 	mu     sync.Mutex
 	status QCAuditStatus
@@ -308,6 +309,10 @@ func (n *netService) auditKey(ctx context.Context, key *types.KeyBlock, local ne
 		if sent > 0 {
 			log.Info("zk-STARK proof distributed", "peers", sent, "height", h, "source", source, "failed", failed)
 		}
+	}
+	// Report persistence and relaying must not delay the committee's proof.
+	if reports := n.audit.reports; reports != nil && ctx.Err() == nil {
+		reports.publish(job.frame, seat, proof)
 	}
 	return nil
 }

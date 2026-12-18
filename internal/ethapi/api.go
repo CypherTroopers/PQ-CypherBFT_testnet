@@ -1430,6 +1430,14 @@ func (s *PublicBlockChainAPI) rpcOutputKeyBlock(b *types.KeyBlock) (map[string]i
 	if err != nil {
 		return nil, err
 	}
+	// Post-finality observations are local metadata, never header fields.
+	if reader, ok := s.b.(interface {
+		KeyAuditReports(*types.KeyBlock) map[string]any
+	}); ok {
+		if reports := reader.KeyAuditReports(b); reports != nil {
+			fields["audit"] = reports
+		}
+	}
 	return fields, err
 }
 

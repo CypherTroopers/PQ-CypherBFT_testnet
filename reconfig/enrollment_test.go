@@ -337,7 +337,7 @@ func TestPQEnrollment(t *testing.T) {
 	if err := bls.Init(bls.CurveFp254BNb); err != nil {
 		t.Fatal(err)
 	}
-	for _, n := range []int{7, 21} {
+	for _, n := range []int{4, 7, 21} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) { exerciseEnrollment(t, n) })
 	}
 }
@@ -398,7 +398,8 @@ func checkLeaderTimeouts(t *testing.T, s *Service) {
 
 func exerciseEnrollment(t *testing.T, n int) {
 	cfg := *params.MainnetChainConfig
-	if n == 21 {
+	lateRegistration := n == 4 || n == 21
+	if lateRegistration {
 		// Also exercise modern ECDSA transactions and status receipts.
 		// These EVM settings exist only in this in-memory fixture.
 		cfg = *params.TestChainConfig
@@ -408,7 +409,7 @@ func exerciseEnrollment(t *testing.T, n int) {
 	}
 	cfg.PQRegistrationStartKeyHeight = big.NewInt(1)
 	cfg.PQRegistrationEndKeyHeight = big.NewInt(1)
-	if n == 21 {
+	if lateRegistration {
 		// Confirm the last binding in the final registration block.
 		cfg.PQRegistrationEndKeyHeight = big.NewInt(2)
 	}
@@ -750,7 +751,7 @@ func exerciseEnrollment(t *testing.T, n int) {
 	if bc.Validator().VerifySignature(signed(bad, threshold)) == nil {
 		t.Fatal("BLS quorum accepted an invalid registration")
 	}
-	if n == 21 {
+	if lateRegistration {
 		// The leader still has the last request pending for key block 2.
 		next := bftview.LoadMember(1, keyBlock.Hash(), true)
 		h := keyBlock.Header()
@@ -771,8 +772,8 @@ func exerciseEnrollment(t *testing.T, n int) {
 		t.Fatal("key block not canonical")
 	}
 	statusAfter, err := api.PqCommitteeStatus()
-	if err != nil || statusAfter.Open != (n == 21) || statusAfter.Registered != len(keyBlock.Header().PQRegistrations) ||
-		statusAfter.RegistrationsComplete != (n == 7) {
+	if err != nil || statusAfter.Open != lateRegistration || statusAfter.Registered != len(keyBlock.Header().PQRegistrations) ||
+		statusAfter.RegistrationsComplete == lateRegistration {
 		t.Fatal("finalized status", statusAfter, err)
 	}
 	var public string

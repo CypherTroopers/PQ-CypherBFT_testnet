@@ -16,6 +16,7 @@ import (
 	"github.com/cypherium/cypher/log"
 	"github.com/cypherium/cypher/miner"
 	"github.com/cypherium/cypher/node"
+	"github.com/cypherium/cypher/p2p"
 	"github.com/cypherium/cypher/params"
 	"github.com/cypherium/cypher/reconfig/bftview"
 	"github.com/cypherium/cypher/rpc"
@@ -98,6 +99,11 @@ func New(stack *node.Node, chainConfig *params.ChainConfig, e Backend) (*Reconfi
 		return nil, err
 	}
 	backend.candidatePool.CheckMinerPort = backend.CheckMinerPort
+	if audit := backend.service.netService.audit; audit != nil {
+		// Reports are also available on fully synced nodes that never mine.
+		audit.reports = newAuditReports(backend.service.netService, backend.chainDb, backend.service)
+		stack.RegisterProtocols([]p2p.Protocol{audit.reports.protocol(stack.Server().Protocols)})
+	}
 
 	stack.RegisterAPIs(backend.apis())
 	stack.RegisterLifecycle(backend)
@@ -158,6 +164,9 @@ func (backend *ReconfigBackend) Start() error {
 func (backend *ReconfigBackend) Stop() error {
 	backend.service.stop()
 	backend.service.netService.closeTransport()
+	if audit := backend.service.netService.audit; audit != nil && audit.reports != nil {
+		audit.reports.close()
+	}
 	backend.blockchain.Stop()
 	backend.eventMux.Stop()
 
