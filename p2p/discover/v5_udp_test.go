@@ -21,7 +21,6 @@ import (
 	"crypto/ecdsa"
 	"encoding/binary"
 	"fmt"
-	"math/rand"
 	"net"
 	"reflect"
 	"testing"
@@ -50,11 +49,22 @@ func TestEndToEndV5(t *testing.T) {
 		defer node.Close()
 	}
 
+	// Each socket starts its initial lookup asynchronously. A lookup issued
+	// before those handshakes can only find the bootstrap node.
+	timeout := time.After(10 * time.Second)
+	for _, n := range nodes {
+		select {
+		case <-n.tab.initDone:
+		case <-timeout:
+			t.Fatal("discovery table did not initialize")
+		}
+	}
 	last := nodes[len(nodes)-1]
-	target := nodes[rand.Intn(len(nodes)-2)].Self()
-	results := last.Lookup(target.ID())
-	if len(results) == 0 || results[0].ID() != target.ID() {
-		t.Fatalf("lookup returned wrong results: %v", results)
+	for _, other := range nodes[:len(nodes)-1] {
+		target := other.Self().ID()
+		if results := last.Lookup(target); len(results) == 0 || results[0].ID() != target {
+			t.Fatalf("lookup for %v returned wrong results: %v", target, results)
+		}
 	}
 }
 
@@ -79,7 +89,7 @@ func startLocalhostV5(t *testing.T, cfg Config) *UDPv5 {
 	}
 	realaddr := socket.LocalAddr().(*net.UDPAddr)
 	ln.SetStaticIP(realaddr.IP)
-	ln.Set(enr.UDP(realaddr.Port))
+	ln.SetFallbackUDP(realaddr.Port)
 	udp, err := ListenV5(socket, ln, cfg)
 	if err != nil {
 		t.Fatal(err)

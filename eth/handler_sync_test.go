@@ -2,8 +2,10 @@ package eth
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math/big"
+	"net"
 	"slices"
 	"strings"
 	"testing"
@@ -23,6 +25,8 @@ import (
 	"github.com/cypherium/cypher/event"
 	"github.com/cypherium/cypher/p2p"
 	"github.com/cypherium/cypher/p2p/enode"
+	"github.com/cypherium/cypher/p2p/enr"
+	"github.com/cypherium/cypher/p2p/netutil"
 	"github.com/cypherium/cypher/params"
 	"github.com/cypherium/cypher/reconfig/bftview"
 	"github.com/cypherium/cypher/rlp"
@@ -187,6 +191,100 @@ func wirePeers(t *testing.T, version int, pool wirePool) (*peer, *peer) {
 	t.Cleanup(func() { timer.Stop(); left.Close() })
 	return newPeer(version, p2p.NewPeer(enode.ID{1}, "left", nil), left, pool.Get),
 		newPeer(version, p2p.NewPeer(enode.ID{2}, "right", nil), right, pool.Get)
+}
+
+// Capture the boundary between discovery and TCP, before any ETH handshake.
+type discoveryDials chan *enode.Node
+
+func (d discoveryDials) Dial(ctx context.Context, n *enode.Node) (net.Conn, error) {
+	select {
+	case d <- n:
+	case <-ctx.Done():
+	}
+	return nil, fmt.Errorf("test dial")
+}
+
+func TestEthDiscoveryForkFilter(t *testing.T) {
+	cfg, genesis := &params.ChainConfig{}, common.Hash{1}
+	pm := &ProtocolManager{forkFilter: forkid.NewStaticFilter(cfg, genesis)}
+	id := forkid.IDAt(cfg, genesis, 0)
+	wrong := id
+	wrong.Hash[0] ^= 1
+	loopback, err := netutil.ParseNetlist("127.0.0.0/8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := func(t *testing.T, config p2p.Config) *enode.Node {
+		t.Helper()
+		key, err := crypto.GenerateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		config.PrivateKey, config.ListenAddr = key, "127.0.0.1:0"
+		config.MaxPeers, config.NetRestrict = 12, loopback
+		srv := &p2p.Server{Config: config}
+		if err := srv.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(srv.Stop)
+		return srv.Self()
+	}
+	var seeds []*enode.Node
+	for _, attrs := range [][]enr.Entry{
+		{&ethEntry{ForkID: id}}, {&ethEntry{ForkID: wrong}}, nil, {enr.WithEntry("eth", "invalid")},
+	} {
+		seed := start(t, p2p.Config{
+			DiscoveryV4: true, DiscoveryV5: true, NoDial: true,
+			Protocols: []p2p.Protocol{{Name: "eth", Attributes: attrs}},
+		})
+		if got := pm.acceptDiscoveryNode(seed); got != (len(seeds) == 0) {
+			t.Fatalf("seed %d accepted: %t", len(seeds), got)
+		}
+		seeds = append(seeds, seed)
+	}
+	for _, version := range []string{"v4", "v5"} {
+		t.Run(version, func(t *testing.T) {
+			seen := make(chan enode.ID, 64)
+			dials := make(discoveryDials, 8)
+			filter := func(n *enode.Node) bool {
+				select {
+				case seen <- n.ID():
+				default:
+				}
+				return pm.acceptDiscoveryNode(n)
+			}
+			config := p2p.Config{Dialer: dials, Protocols: []p2p.Protocol{{Name: "eth", DiscoveryFilter: filter}}}
+			if version == "v4" {
+				config.DiscoveryV4 = true
+				for _, seed := range seeds {
+					// The v4 enode URL has no fork ID. Fetch the signed ENR over UDP.
+					config.BootstrapNodes = append(config.BootstrapNodes, enode.MustParse(seed.URLv4()))
+				}
+			} else {
+				config.DiscoveryV5, config.BootstrapNodesV5 = true, seeds
+			}
+			start(t, config)
+			waiting := make(map[enode.ID]bool)
+			for _, seed := range seeds {
+				waiting[seed.ID()] = true
+			}
+			dialed := false
+			timeout := time.After(15 * time.Second)
+			for !dialed || len(waiting) != 0 {
+				select {
+				case id := <-seen:
+					delete(waiting, id)
+				case n := <-dials:
+					if n.ID() != seeds[0].ID() || !pm.acceptDiscoveryNode(n) {
+						t.Fatalf("dialed an incompatible candidate %v", n.ID())
+					}
+					dialed = true
+				case <-timeout:
+					t.Fatalf("unseen seeds: %d, compatible peer dialed: %t", len(waiting), dialed)
+				}
+			}
+		})
+	}
 }
 
 func TestLatePeerRejectedDuringShutdown(t *testing.T) {

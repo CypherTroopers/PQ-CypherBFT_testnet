@@ -19,6 +19,7 @@ package p2p
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"encoding/hex"
 	"errors"
@@ -33,21 +34,22 @@ import (
 	"github.com/cypherium/cypher/crypto"
 	"github.com/cypherium/cypher/event"
 	"github.com/cypherium/cypher/log"
-	"github.com/cypherium/cypher/p2p/discover"
-	"github.com/cypherium/cypher/p2p/discv5"
 	"github.com/cypherium/cypher/p2p/enode"
-	"github.com/cypherium/cypher/p2p/enr"
 	"github.com/cypherium/cypher/p2p/nat"
 	"github.com/cypherium/cypher/p2p/netutil"
+	"github.com/ethereum/go-ethereum/p2p/discover"
+	gethenode "github.com/ethereum/go-ethereum/p2p/enode"
+	"github.com/ethereum/go-ethereum/p2p/enr"
+	gethnetutil "github.com/ethereum/go-ethereum/p2p/netutil"
 )
 
 const (
 	defaultDialTimeout = 15 * time.Second
 
-	// This is the fairness knob for the discovery mixer. When looking for peers, we'll
-	// wait this long for a single source of candidates before moving on and trying other
-	// sources.
-	discmixTimeout = 5 * time.Second
+	// Match Geth's ETH discovery limits. A slow DHT must not stall other sources.
+	discmixTimeout          = 100 * time.Millisecond
+	maxParallelENRRequests  = 16
+	discoveryPrefetchBuffer = 32
 
 	// Connectivity defaults.
 	defaultMaxPendingPeers = 50
@@ -89,9 +91,9 @@ type Config struct {
 	// Disabling is useful for protocol debugging (manual topology).
 	NoDiscovery bool
 
-	// DiscoveryV5 specifies whether the new topic-discovery based V5 discovery
-	// protocol should be started or not.
-	DiscoveryV5 bool `toml:",omitempty"`
+	// Both DHTs share the same UDP port, node key and signed ENR.
+	DiscoveryV4 bool
+	DiscoveryV5 bool
 
 	// Name sets the node name of this server.
 	// Use common.MakeName to create a name that follows existing conventions.
@@ -104,7 +106,7 @@ type Config struct {
 	// BootstrapNodesV5 are used to establish connectivity
 	// with the rest of the network using the V5 discovery
 	// protocol.
-	BootstrapNodesV5 []*discv5.Node `toml:",omitempty"`
+	BootstrapNodesV5 []*enode.Node `toml:",omitempty"`
 
 	// Static nodes are used as pre-configured connections which are always
 	// maintained and re-connected on disconnects.
@@ -178,10 +180,10 @@ type Server struct {
 	peerFeed     event.Feed
 	log          log.Logger
 
-	nodedb    *enode.DB
-	localnode *enode.LocalNode
+	nodedb    *gethenode.DB
+	localnode *gethenode.LocalNode
 	ntab      *discover.UDPv4
-	DiscV5    *discv5.Network
+	DiscV5    *discover.UDPv5
 	discmix   *enode.FairMix
 	dialsched *dialScheduler
 
@@ -292,7 +294,7 @@ func (c *conn) set(f connFlag, val bool) {
 }
 
 // LocalNode returns the local node record.
-func (srv *Server) LocalNode() *enode.LocalNode {
+func (srv *Server) LocalNode() *gethenode.LocalNode {
 	return srv.localnode
 }
 
@@ -384,7 +386,7 @@ func (srv *Server) Self() *enode.Node {
 	if ln == nil {
 		return enode.NewV4(&srv.PrivateKey.PublicKey, net.ParseIP("0.0.0.0"), 0, 0)
 	}
-	return ln.Node()
+	return enode.MustParse(ln.Node().String())
 }
 
 // Stop terminates the server and all active peer connections.
@@ -405,32 +407,6 @@ func (srv *Server) Stop() {
 	srv.loopWG.Wait()
 }
 
-// sharedUDPConn implements a shared connection. Write sends messages to the underlying connection while read returns
-// messages that were found unprocessable and sent to the unhandled channel by the primary listener.
-type sharedUDPConn struct {
-	*net.UDPConn
-	unhandled chan discover.ReadPacket
-}
-
-// ReadFromUDP implements discv5.conn
-func (s *sharedUDPConn) ReadFromUDP(b []byte) (n int, addr *net.UDPAddr, err error) {
-	packet, ok := <-s.unhandled
-	if !ok {
-		return 0, nil, errors.New("connection was closed")
-	}
-	l := len(packet.Data)
-	if l > len(b) {
-		l = len(b)
-	}
-	copy(b[:l], packet.Data[:l])
-	return l, packet.Addr, nil
-}
-
-// Close implements discv5.conn
-func (s *sharedUDPConn) Close() error {
-	return nil
-}
-
 // Start starts running the server.
 // Servers can not be re-used after stopping.
 func (srv *Server) Start() (err error) {
@@ -439,7 +415,6 @@ func (srv *Server) Start() (err error) {
 	if srv.running {
 		return errors.New("server already running")
 	}
-	srv.running = true
 	srv.log = srv.Config.Logger
 	if srv.log == nil {
 		srv.log = log.Root()
@@ -473,6 +448,20 @@ func (srv *Server) Start() (err error) {
 	if err := srv.setupLocalNode(); err != nil {
 		return err
 	}
+	// Until run takes ownership, roll back partial startup on a bind or
+	// discovery error. In particular, never leave v4 running after v5 fails.
+	defer func() {
+		if err != nil {
+			if srv.listener != nil {
+				srv.listener.Close()
+			}
+			close(srv.quit)
+			if srv.discmix != nil {
+				srv.discmix.Close()
+			}
+			srv.nodedb.Close()
+		}
+	}()
 	if srv.ListenAddr != "" {
 		if err := srv.setupListening(); err != nil {
 			return err
@@ -483,6 +472,7 @@ func (srv *Server) Start() (err error) {
 	}
 	srv.setupDialScheduler()
 
+	srv.running = true
 	srv.loopWG.Add(1)
 	go srv.run()
 	return nil
@@ -498,12 +488,12 @@ func (srv *Server) setupLocalNode() error {
 	sort.Sort(capsByNameAndVersion(srv.ourHandshake.Caps))
 
 	// Create the local node.
-	db, err := enode.OpenDB(srv.Config.NodeDatabase)
+	db, err := gethenode.OpenDB(srv.Config.NodeDatabase)
 	if err != nil {
 		return err
 	}
 	srv.nodedb = db
-	srv.localnode = enode.NewLocalNode(db, srv.PrivateKey)
+	srv.localnode = gethenode.NewLocalNode(db, srv.PrivateKey)
 	srv.localnode.SetFallbackIP(net.IP{127, 0, 0, 1})
 	// TODO: check conflicts
 	for _, p := range srv.Protocols {
@@ -532,23 +522,109 @@ func (srv *Server) setupLocalNode() error {
 	return nil
 }
 
+// discoveryNodes keeps the discovery and RLPx layers separated at the signed
+// record boundary. Parsing also verifies that both implementations select the
+// same identity and endpoint when an ENR contains more than one address.
+type discoveryNodes struct {
+	gethenode.Iterator
+	current *enode.Node
+}
+
+func (it *discoveryNodes) Next() bool {
+	for it.Iterator.Next() {
+		n := it.Iterator.Node()
+		if _, ok := n.TCPEndpoint(); !ok || n.IPAddr().IsMulticast() {
+			continue
+		}
+		if node := fromDiscoveryNode(n); node != nil {
+			it.current = node
+			return true
+		}
+	}
+	return false
+}
+
+func (it *discoveryNodes) Node() *enode.Node { return it.current }
+
+func fromDiscoveryNode(n *gethenode.Node) *enode.Node {
+	node, err := enode.Parse(enode.ValidSchemes, n.String())
+	if err != nil || node.ID() != enode.ID(n.ID()) || !node.IP().Equal(n.IP()) ||
+		node.TCP() != n.TCP() || node.UDP() != n.UDP() {
+		return nil
+	}
+	return node
+}
+
+type discoveryResolver struct {
+	resolve  func(*gethenode.Node) *gethenode.Node
+	restrict *netutil.Netlist
+}
+
+func (r discoveryResolver) Resolve(n *enode.Node) *enode.Node {
+	query, err := gethenode.Parse(gethenode.ValidSchemes, n.String())
+	if err != nil {
+		return nil
+	}
+	answer := r.resolve(query)
+	if answer == nil || answer.ID() != query.ID() || (r.restrict != nil && !r.restrict.Contains(answer.IP())) {
+		return nil
+	}
+	return fromDiscoveryNode(answer)
+}
+
+func discoverySeeds(nodes []*enode.Node) ([]*gethenode.Node, error) {
+	seeds := make([]*gethenode.Node, 0, len(nodes))
+	for _, n := range nodes {
+		if n == nil {
+			return nil, errors.New("nil discovery seed")
+		}
+		seed, err := gethenode.Parse(gethenode.ValidSchemes, n.String())
+		if err != nil {
+			return nil, fmt.Errorf("invalid discovery seed: %w", err)
+		}
+		seeds = append(seeds, seed)
+	}
+	return seeds, nil
+}
+
 func (srv *Server) setupDiscovery() error {
 	srv.discmix = enode.NewFairMix(discmixTimeout)
-
-	// Add protocol-specific discovery sources.
-	added := make(map[string]bool)
+	if srv.NoDiscovery {
+		return nil
+	}
+	// Keep DNS and static peers separate from UDP discovery. Each protocol
+	// can register multiple versions but needs only one source and filter.
+	added, filtered := make(map[string]bool), make(map[string]bool)
+	var filters []func(*enode.Node) bool
 	for _, proto := range srv.Protocols {
 		if proto.DialCandidates != nil && !added[proto.Name] {
 			srv.discmix.AddSource(proto.DialCandidates)
 			added[proto.Name] = true
 		}
+		if proto.DiscoveryFilter != nil && !filtered[proto.Name] {
+			filters = append(filters, proto.DiscoveryFilter)
+			filtered[proto.Name] = true
+		}
 	}
-
-	// Don't listen on UDP endpoint if DHT is disabled.
-	if srv.NoDiscovery && !srv.DiscoveryV5 {
+	if !srv.DiscoveryV4 && !srv.DiscoveryV5 {
 		return nil
 	}
+	accept := func(n *enode.Node) bool {
+		for _, filter := range filters {
+			if filter(n) {
+				return true
+			}
+		}
+		return len(filters) == 0
+	}
 
+	cfg := discover.Config{PrivateKey: srv.PrivateKey}
+	if srv.NetRestrict != nil {
+		cfg.NetRestrict = new(gethnetutil.Netlist)
+		for _, subnet := range *srv.NetRestrict {
+			cfg.NetRestrict.Add(subnet.String())
+		}
+	}
 	addr, err := net.ResolveUDPAddr("udp", srv.ListenAddr)
 	if err != nil {
 		return err
@@ -558,64 +634,82 @@ func (srv *Server) setupDiscovery() error {
 		return err
 	}
 	realaddr := conn.LocalAddr().(*net.UDPAddr)
-	srv.log.Debug("UDP listener up", "addr", realaddr)
-	if srv.NAT != nil {
-		if !realaddr.IP.IsLoopback() {
-			srv.loopWG.Add(1)
-			go func() {
-				nat.Map(srv.NAT, srv.quit, "udp", realaddr.Port, realaddr.Port, "ethereum discovery")
-				srv.loopWG.Done()
-			}()
-		}
-	}
 	srv.localnode.SetFallbackUDP(realaddr.Port)
 
-	// Discovery V4
-	var unhandled chan discover.ReadPacket
-	var sconn *sharedUDPConn
-	if !srv.NoDiscovery {
-		if srv.DiscoveryV5 {
-			unhandled = make(chan discover.ReadPacket, 100)
-			sconn = &sharedUDPConn{conn, unhandled}
-		}
-		cfg := discover.Config{
-			PrivateKey:  srv.PrivateKey,
-			NetRestrict: srv.NetRestrict,
-			Bootnodes:   srv.BootstrapNodes,
-			Unhandled:   unhandled,
-			Log:         srv.log,
-		}
-		ntab, err := discover.ListenUDP(conn, srv.localnode, cfg)
-		if err != nil {
-			return err
-		}
-		srv.ntab = ntab
-		srv.discmix.AddSource(ntab.RandomNodes())
+	// Share one socket and one ENR. V4 forwards unhandled datagrams to V5
+	// over a bounded channel, which is closed by the V4 read loop.
+	var v5conn discover.UDPConn = conn
+	if srv.DiscoveryV4 && srv.DiscoveryV5 {
+		unhandled := make(chan discover.ReadPacket, 100)
+		cfg.Unhandled = unhandled
+		v5conn = &discover.SharedUDPConn{UDPConn: conn, Unhandled: unhandled}
 	}
-
-	// Discovery V5
-	if srv.DiscoveryV5 {
-		var ntab *discv5.Network
-		var err error
-		if sconn != nil {
-			ntab, err = discv5.ListenUDP(srv.PrivateKey, sconn, "", srv.NetRestrict)
-		} else {
-			ntab, err = discv5.ListenUDP(srv.PrivateKey, conn, "", srv.NetRestrict)
+	if srv.DiscoveryV4 {
+		cfg.Bootnodes, err = discoverySeeds(srv.BootstrapNodes)
+		if err == nil {
+			srv.ntab, err = discover.ListenV4(conn, srv.localnode, cfg)
 		}
 		if err != nil {
+			conn.Close()
 			return err
 		}
-		if err := ntab.SetFallbackNodes(srv.BootstrapNodesV5); err != nil {
+	}
+	if srv.DiscoveryV5 {
+		cfg.Unhandled = nil
+		cfg.Bootnodes, err = discoverySeeds(srv.BootstrapNodesV5)
+		if err == nil {
+			srv.DiscV5, err = discover.ListenV5(v5conn, srv.localnode, cfg)
+		}
+		if err != nil {
+			if srv.ntab != nil {
+				srv.ntab.Close()
+			} else {
+				conn.Close()
+			}
 			return err
 		}
-		srv.DiscV5 = ntab
+	}
+	if srv.NAT != nil && !realaddr.IP.IsLoopback() {
+		srv.loopWG.Add(1)
+		go func() {
+			defer srv.loopWG.Done()
+			nat.Map(srv.NAT, srv.quit, "udp", realaddr.Port, realaddr.Port, "ethereum discovery")
+		}()
+	}
+	srv.log.Debug("UDP discovery started", "addr", realaddr, "v4", srv.DiscoveryV4, "v5", srv.DiscoveryV5)
+
+	addSource := func(it gethenode.Iterator) {
+		it = gethenode.NewBufferIter(it, discoveryPrefetchBuffer)
+		srv.discmix.AddSource(enode.Filter(&discoveryNodes{Iterator: it}, accept))
+	}
+	if srv.ntab != nil {
+		it := srv.ntab.RandomNodes()
+		if len(filters) > 0 {
+			// NEIGHBORS/v4 contains endpoints, not signed records. Resolve
+			// them with the same bounded concurrency used by Geth.
+			it = gethenode.AsyncFilter(it, func(ctx context.Context, n *gethenode.Node) *gethenode.Node {
+				if ctx.Err() != nil || n.TCP() == 0 || (srv.NetRestrict != nil && !srv.NetRestrict.Contains(n.IP())) {
+					return nil
+				}
+				record, err := srv.ntab.RequestENR(n)
+				if err != nil {
+					return nil
+				}
+				return record
+			}, maxParallelENRRequests)
+		}
+		addSource(it)
+	}
+	if srv.DiscV5 != nil {
+		// NODES/v5 already supplies signed records.
+		addSource(srv.DiscV5.RandomNodes())
 	}
 	return nil
 }
 
 func (srv *Server) setupDialScheduler() {
 	config := dialConfig{
-		self:           srv.localnode.ID(),
+		self:           enode.ID(srv.localnode.ID()),
 		maxDialPeers:   srv.maxDialedConns(),
 		maxActiveDials: srv.MaxPendingPeers,
 		log:            srv.Logger,
@@ -624,7 +718,9 @@ func (srv *Server) setupDialScheduler() {
 		clock:          srv.clock,
 	}
 	if srv.ntab != nil {
-		config.resolver = srv.ntab
+		config.resolver = discoveryResolver{srv.ntab.Resolve, srv.NetRestrict}
+	} else if srv.DiscV5 != nil {
+		config.resolver = discoveryResolver{srv.DiscV5.Resolve, srv.NetRestrict}
 	}
 	if config.dialer == nil {
 		config.dialer = tcpDialer{&net.Dialer{Timeout: defaultDialTimeout}}
@@ -807,7 +903,7 @@ func (srv *Server) postHandshakeChecks(peers map[enode.ID]*Peer, inboundCount in
 		return DiscTooManyPeers
 	case peers[c.node.ID()] != nil:
 		return DiscAlreadyConnected
-	case c.node.ID() == srv.localnode.ID():
+	case c.node.ID() == enode.ID(srv.localnode.ID()):
 		return DiscSelf
 	default:
 		return nil

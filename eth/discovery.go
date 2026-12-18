@@ -40,7 +40,8 @@ func (e ethEntry) ENRKey() string {
 }
 
 // startEthEntryUpdate starts the ENR updater loop.
-func (eth *Ethereum) startEthEntryUpdate(ln *enode.LocalNode) {
+func (eth *Ethereum) startEthEntryUpdate() {
+	ln := eth.p2pServer.LocalNode()
 	var newHead = make(chan core.ChainHeadEvent, 10)
 	sub := eth.blockchain.SubscribeChainHeadEvent(newHead)
 
@@ -69,6 +70,13 @@ func (eth *Ethereum) startEthEntryUpdate(ln *enode.LocalNode) {
 
 func (eth *Ethereum) currentEthEntry() *ethEntry {
 	return &ethEntry{ForkID: forkid.NewID(eth.blockchain)}
+}
+
+// acceptDiscoveryNode applies the same height-aware fork filter as the ETH
+// handshake. An ENR doesn't establish the network ID or authenticate a peer.
+func (pm *ProtocolManager) acceptDiscoveryNode(n *enode.Node) bool {
+	var entry ethEntry
+	return n.Load(&entry) == nil && pm.forkFilter(entry.ForkID) == nil
 }
 
 // setupDiscovery creates the node discovery source for the eth protocol.

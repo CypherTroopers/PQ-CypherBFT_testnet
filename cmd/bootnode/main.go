@@ -27,11 +27,10 @@ import (
 	"github.com/cypherium/cypher/cmd/utils"
 	"github.com/cypherium/cypher/crypto"
 	"github.com/cypherium/cypher/log"
-	"github.com/cypherium/cypher/p2p/discover"
-	"github.com/cypherium/cypher/p2p/discv5"
-	"github.com/cypherium/cypher/p2p/enode"
 	"github.com/cypherium/cypher/p2p/nat"
-	"github.com/cypherium/cypher/p2p/netutil"
+	"github.com/ethereum/go-ethereum/p2p/discover"
+	"github.com/ethereum/go-ethereum/p2p/enode"
+	"github.com/ethereum/go-ethereum/p2p/netutil"
 )
 
 func main() {
@@ -43,7 +42,7 @@ func main() {
 		nodeKeyHex  = flag.String("nodekeyhex", "", "private key as hex (for testing)")
 		natdesc     = flag.String("nat", "none", "port mapping mechanism (any|none|upnp|pmp|extip:<IP>)")
 		netrestrict = flag.String("netrestrict", "", "restrict network communication to the given IP networks (CIDR masks)")
-		runv5       = flag.Bool("v5", false, "run a v5 topic discovery bootnode")
+		runv5       = flag.Bool("v5", false, "run a Discovery v5 bootnode")
 		verbosity   = flag.Int("verbosity", int(log.LvlInfo), "log verbosity (0-9)")
 		vmodule     = flag.String("vmodule", "", "log verbosity pattern")
 
@@ -121,20 +120,23 @@ func main() {
 
 	printNotice(&nodeKey.PublicKey, *realaddr)
 
+	db, err := enode.OpenDB("")
+	if err != nil {
+		utils.Fatalf("%v", err)
+	}
+	ln := enode.NewLocalNode(db, nodeKey)
+	if !realaddr.IP.IsUnspecified() {
+		ln.SetFallbackIP(realaddr.IP)
+	}
+	ln.SetFallbackUDP(realaddr.Port)
+	cfg := discover.Config{PrivateKey: nodeKey, NetRestrict: restrictList}
 	if *runv5 {
-		if _, err := discv5.ListenUDP(nodeKey, conn, "", restrictList); err != nil {
-			utils.Fatalf("%v", err)
-		}
+		_, err = discover.ListenV5(conn, ln, cfg)
 	} else {
-		db, _ := enode.OpenDB("")
-		ln := enode.NewLocalNode(db, nodeKey)
-		cfg := discover.Config{
-			PrivateKey:  nodeKey,
-			NetRestrict: restrictList,
-		}
-		if _, err := discover.ListenUDP(conn, ln, cfg); err != nil {
-			utils.Fatalf("%v", err)
-		}
+		_, err = discover.ListenV4(conn, ln, cfg)
+	}
+	if err != nil {
+		utils.Fatalf("%v", err)
 	}
 
 	select {}

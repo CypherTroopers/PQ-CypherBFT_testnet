@@ -337,6 +337,39 @@ func TestTable_addVerifiedNode(t *testing.T) {
 	checkIPLimitInvariant(t, tab)
 }
 
+// A signed inbound PING creates a fresh v4 record even for an existing
+// endpoint. It must neither erase a successful check nor grant one to a
+// different endpoint.
+func TestTableRetainsLiveEndpoint(t *testing.T) {
+	tab, db := newTestTable(newPingRecorder())
+	<-tab.initDone
+	defer db.Close()
+	defer tab.close()
+	key := newkey()
+	ip := net.IP{88, 77, 66, 1}
+	ping := func(ip net.IP, port int) *node {
+		return wrapNode(enode.NewV4(&key.PublicKey, ip, 30303, port))
+	}
+	first := ping(ip, 30303)
+	tab.addSeenNode(first)
+	tab.doRevalidate(make(chan struct{}, 1))
+	for range 3 {
+		tab.addVerifiedNode(ping(ip, 30303))
+	}
+	tab.mutex.Lock()
+	defer tab.mutex.Unlock()
+	b := tab.bucket(first.ID())
+	if len(b.entries) != 1 || b.entries[0].livenessChecks == 0 || !b.entries[0].addedAt.Equal(first.addedAt) {
+		t.Fatal("an inbound PING discarded liveness or residence time")
+	}
+	for _, moved := range []*node{ping(ip, 30304), ping(net.IP{99, 99, 99, 99}, 30304)} {
+		if !tab.bumpInBucket(b, moved) || b.entries[0].livenessChecks != 0 || b.entries[0].addedAt.IsZero() {
+			t.Fatal("a new endpoint must be revalidated")
+		}
+		b.entries[0].livenessChecks = 1
+	}
+}
+
 func TestTable_addSeenNode(t *testing.T) {
 	tab, db := newTestTable(newPingRecorder())
 	<-tab.initDone

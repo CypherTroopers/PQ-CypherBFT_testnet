@@ -22,12 +22,15 @@ import (
 	"io/ioutil"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/cypherium/cypher/internal/cmdtest"
+	"github.com/cypherium/cypher/params"
 	"github.com/cypherium/cypher/rpc"
 	"github.com/docker/docker/pkg/reexec"
+	gethversion "github.com/ethereum/go-ethereum/version"
 )
 
 func tmpdir(t *testing.T) string {
@@ -122,6 +125,61 @@ func TestProtocolVersionSelection(t *testing.T) {
 			cmd.ExpectExit()
 			if cmd.Err != nil || got[1] != tc.want {
 				t.Fatalf("advertised %q, want %q (exit %v)", got[1], tc.want, cmd.Err)
+			}
+		})
+	}
+}
+
+func TestGethVersionMetadata(t *testing.T) {
+	release := fmt.Sprintf("%d.%d.%d", gethversion.Major, gethversion.Minor, gethversion.Patch)
+	display, archive := release, release
+	if gethversion.Meta != "" {
+		display += "-" + gethversion.Meta
+	}
+	if gethversion.Meta != "stable" {
+		archive += "-" + gethversion.Meta
+	}
+	cfg := defaultNodeConfig()
+	if name := cfg.NodeName(); !strings.HasPrefix(name, "Geth/v"+display) || !strings.Contains(name, "(cypherium-v"+params.CypherVersion+")/") {
+		t.Errorf("unexpected client name %q for go-ethereum %s", name, display)
+	}
+	if got := params.ArchiveVersion("abcdef123456"); got != archive+"-abcdef12" {
+		t.Errorf("unexpected archive version %q for go-ethereum %s", got, release)
+	}
+	cmd := runGeth(t, "version")
+	_, got := cmd.ExpectRegexp(`(?ms)^Version: ([^\n]+)\n.*^Cypher Version: ([^\n]+)\n.*\z`)
+	cmd.ExpectExit()
+	if cmd.Err != nil || got[1] != display || got[2] != params.CypherVersion {
+		t.Fatalf("unexpected CLI versions %q, %q (exit %v)", got[1], got[2], cmd.Err)
+	}
+}
+
+func TestDiscoveryFlags(t *testing.T) {
+	config := filepath.Join(t.TempDir(), "discovery.toml")
+	if err := os.WriteFile(config, []byte("[Node.P2P]\nDiscoveryV5 = false\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name        string
+		args        []string
+		off, v4, v5 bool
+	}{
+		{"default", nil, false, true, true},
+		{"v4-only", []string{"--discovery.v5=false"}, false, true, false},
+		{"v5-only", []string{"--discovery.v4=false"}, false, false, true},
+		{"aliases", []string{"--discv4=false", "--discv5=false"}, false, false, false},
+		{"legacy", []string{"--v5disc=false"}, false, true, false},
+		{"config", []string{"--config", config}, false, true, false},
+		{"override", []string{"--config", config, "--discovery.v5"}, false, true, true},
+		{"disabled", []string{"--nodiscover", "--v5disc"}, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append([]string{"--nat", "none", "--bootnodes", "", "--discovery.dns", ""}, tc.args...)
+			cmd := runGeth(t, append(args, "dumpconfig")...)
+			cmd.ExpectRegexp(fmt.Sprintf(`(?ms)^NoDiscovery = %t\nDiscoveryV4 = %t\nDiscoveryV5 = %t\n.*\z`, tc.off, tc.v4, tc.v5))
+			cmd.ExpectExit()
+			if cmd.Err != nil {
+				t.Fatal(cmd.Err)
 			}
 		})
 	}

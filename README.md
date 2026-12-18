@@ -53,6 +53,12 @@ Keep your mainnet data separate.
   Only the RPC mode needs TCP **8000**.
 - The scripts look up your public IPv4 address at `https://ifconfig.io`.
   To supply it yourself, export `NODE_IP` before launch.
+- Discovery v4 and v5 share the P2P UDP port by default. Allow inbound
+  and outbound UDP for discovery and TCP on the same port for peer connections.
+  When running several nodes, use a unique data directory and P2P port for
+  each. Check the advertised IP and port with `admin.nodeInfo.enode`.
+  The `cypher` flags `--discovery.v4=false` and `--discovery.v5=false`
+  disable individual discovery protocols. `--nodiscover` disables both.
 - Check `pm2 status`. For logs, use `pm2 logs cypher-miner --lines 30 --nostream`
   or substitute `cypher-rpc-miner`.
 
@@ -64,19 +70,24 @@ When the IPC socket appears, attach from the repository directory.
 ./build/bin/cypher attach "ipc:${CYPHER_DATADIR:-$HOME/chaindb-161666}/cypher.ipc"
 ```
 
-Run these commands in the **IPC console**.
+Run each command separately in the **IPC console**. Replace each quoted
+placeholder with your own value, keeping the quotes.
 
 ```javascript
 Number(eth.chainId())
 net.version
 net.peerCount
+admin.nodeInfo.enode
+admin.peers.filter(function (p) { return !p.network.static && !p.network.trusted }).length
 eth.syncing
 eth.blockNumber
 eth.keyBlockNumber
 eth.pqCommitteeStatus().active
 ```
 
-Both IDs must be `161666`. Wait for peers, `eth.syncing === false` and a
+The filtered count excludes static and trusted peers. It can start at zero
+while the node is connected to the initial four peers. It counts connections
+in both directions. Both IDs must be `161666`. Wait for peers, `eth.syncing === false` and a
 transaction height matching the [explorer](https://exp.funoncypherium.org/).
 A disconnected node can also report `false`. [Compare block hashes](#verify-sync)
 if unsure. For mining, wait for **key block 374698** or later and `active === true`.
@@ -86,46 +97,49 @@ if unsure. For mining, wait for **key block 374698** or later and `active === tr
 Use the attached IPC console. After activation, new miners join with an
 ML-DSA-44 wallet. They can submit PoW without prior committee registration.
 
-**Choose your PQ signing wallet.** Run `personal.listPQAccounts()` first.
-Reuse a saved wallet with `var pqAddress = "<existing PQ address>"`.
-Only create a new wallet if you need one.
+**Choose your PQ signing wallet.** List the wallets on this node first.
 
 ```javascript
-var pqAddress = personal.newPQAccount()
-pqAddress
+personal.listPQAccounts()
 ```
 
-Enter the passphrase twice. Back up the encrypted `.pq` file under
-`keystore/pq/` and store the passphrase separately.
+If you already have a wallet, copy its address and skip creation.
+To create a wallet, run this command by itself.
+
+```javascript
+personal.newPQAccount()
+```
+
+Enter the same nonempty passphrase twice. Copy the returned `0x` address
+for `<PQ address>` below. If the two entries differ, no wallet is created.
+Back up the encrypted `.pq` file under `keystore/pq/` and store the
+passphrase separately.
 
 **Choose the reward recipient.** In MetaMask, use the network settings at
 the top of this page and copy your EVM account's public `0x` address.
 Verify the full address. You never need to import or unlock this account
 on the node. Keep your MetaMask private key and recovery phrase off the server.
 
-```javascript
-var rewardAddress = "<your MetaMask 0x address>"
-rewardAddress
-```
-
 **Start mining.** Use the **PQ wallet passphrase**. It is visible while
 typing. Keep the leading space before `miner.start` to skip console history.
 
 ```javascript
- miner.start(1, pqAddress, "<PQ passphrase>")
+ miner.start(1, "<PQ address>", "<PQ passphrase>")
 ```
 
 After `"Mining started"`, immediately set and verify the reward address.
 If mining is already running, go straight to these commands.
 
 ```javascript
-miner.setEtherbase(rewardAddress)
+miner.setEtherbase("<your MetaMask 0x address>")
 eth.coinbase
-eth.coinbase.toLowerCase() === rewardAddress.toLowerCase()
+eth.coinbase.toLowerCase() === "<your MetaMask 0x address>".toLowerCase()
+eth.miningAddress
 miner.status()
 ```
 
 The setter and address comparison should both return `true`.
+`eth.miningAddress` shows the PQ signing address.
 **Repeat the reward setting after every successful `miner.start`.**
 Each start resets the recipient to the mining address. The override applies
 to new work and leaves the PQ signing key and past rewards unchanged.
@@ -192,7 +206,7 @@ curl -fsS https://rpc.funoncypherium.org/ -H 'Content-Type: application/json' \
   python3 -c 'import json,sys; b=json.load(sys.stdin)["result"]; print(int(b["number"],16),b["hash"])'
 ```
 
-Once your node reaches that height, run `eth.getBlock(number).hash` in IPC
+Once your node reaches that height, run `eth.getBlock(Number("<height>")).hash` in IPC
 using the printed decimal number. The hashes must match. Also compare
 `eth.getBlock(393884).hash` with `parentHash` in the [manifest](#public-committee-and-peers).
 If the node stays at the snapshot, check `admin.peers` and outbound TCP to
@@ -211,13 +225,10 @@ The worker builds the Ethash dataset and submits PoW automatically.
 Refresh these checks after each rotation.
 
 ```javascript
-var s = eth.pqCommitteeStatus()
-s.members.filter(function (m) {
-  return m.pqAddress && m.pqAddress.toLowerCase() === pqAddress.toLowerCase()
-}).length
-s.localSignerReady
-s.transport
-s.audit
+eth.pqCommitteeStatus().members.filter(function (m) { return m.pqAddress && m.pqAddress.toLowerCase() === "<PQ address>".toLowerCase() }).length
+eth.pqCommitteeStatus().localSignerReady
+eth.pqCommitteeStatus().transport
+eth.pqCommitteeStatus().audit
 ```
 
 A count of 1 and `localSignerReady === true` indicate a local signer for a
@@ -243,13 +254,12 @@ cannot transfer a seat.
 ### Check the reward recipient
 
 The proposer earns the block reward. For a confirmed block your node proposed
-after setting the recipient, enter its **transaction block number**.
+after setting the recipient, replace every `<height>` with the same decimal
+**transaction block number** and use the reward address for that block.
 
 ```javascript
-var h = Number("<height>")
-eth.getBlockByNumber(h, false).miner.toLowerCase() === rewardAddress.toLowerCase()
-var delta = eth.getBalance(rewardAddress, h).minus(eth.getBalance(rewardAddress, h - 1))
-web3.fromWei(delta, "ether").toFixed(18)
+eth.getBlockByNumber(Number("<height>"), false).miner.toLowerCase() === "<reward address>".toLowerCase()
+web3.fromWei(eth.getBalance("<reward address>", Number("<height>")).minus(eth.getBalance("<reward address>", Number("<height>") - 1)), "ether").toFixed(18)
 ```
 
 The comparison should return `true`. The balance change in CPH can include
@@ -277,13 +287,12 @@ New miners joining after activation can skip this section.
 | 374699 onward | Allow PoW entry and normal leader retirement under `oldest-pow` |
 
 Before activation, use the committee member's Ed25519 mining address.
-Set `pqAddress` and `rewardAddress` as in step 4. Skip the start command
+Use the PQ and reward addresses from step 4. Skip the start command
 if already mining. Keep the leading space before `miner.start`.
 
 ```javascript
-var edAddress = "<Ed25519 mining address>"
- miner.start(1, edAddress, "<Ed25519 passphrase>")
-miner.setEtherbase(rewardAddress)
+ miner.start(1, "<Ed25519 mining address>", "<Ed25519 passphrase>")
+miner.setEtherbase("<your MetaMask 0x address>")
 eth.pqCommitteeStatus().openForNextKeyBlock
 ```
 
@@ -292,8 +301,8 @@ its own IPC connection. Enter the Ed25519 passphrase first, then the PQ
 passphrase. Use the actual mining address even if the payout address changed.
 
 ```javascript
-eth.registerPQKey(edAddress, pqAddress)
-eth.getPQKey(pqAddress)
+eth.registerPQKey("<Ed25519 mining address>", "<PQ address>")
+eth.getPQKey("<PQ address>")
 eth.pqCommitteeStatus()
 ```
 
@@ -307,7 +316,7 @@ eth.pqCommitteeStatus()
 
 A running validator with a confirmed and unlocked key transitions automatically.
 After a restart before activation, resume Ed25519 mining and repeat
-`eth.registerPQKey(edAddress, pqAddress)` to reopen the same confirmed pair.
+`eth.registerPQKey("<Ed25519 mining address>", "<PQ address>")` to reopen the same confirmed pair.
 After activation, use the registered PQ wallet in step 4 to resume the seat.
 
 </details>
