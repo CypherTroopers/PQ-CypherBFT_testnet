@@ -3,6 +3,7 @@ use super::*;
 use p3_keccak::KeccakF;
 use p3_keccak_air::generate_trace_rows;
 use p3_matrix::dense::RowMajorMatrix;
+use p3_maybe_rayon::prelude::*;
 use p3_symmetric::Permutation;
 
 fn bits(target: &mut [F], x: i64) {
@@ -117,19 +118,26 @@ fn trace_signer(
             a[N - 1] = -a[N - 1];
         }
     }
-    for slice in data.chunks_exact_mut(WIDTH) {
+    // Build the invariant lane data once and copy it in field form.
+    let packed: [u64; GROUPS] = std::array::from_fn(|g| {
+        words[g * PACK..(g + 1) * PACK]
+            .iter()
+            .rev()
+            .fold(0u64, |acc, &digit| (acc << 6) | digit as u64)
+    });
+    let groups = packed.map(F::from_u64);
+    let signs = std::array::from_fn(|i| F::from_i64(unpack(&stream, i, 1)));
+    let bytes = std::array::from_fn(|i| F::from_u8(stream[8 + i]));
+    for (t, slice) in data.chunks_exact_mut(WIDTH).enumerate() {
         let r = Row::get_mut(slice);
-        for (dst, &v) in r.words.iter_mut().zip(&words) {
-            *dst = F::from_u8(v);
-        }
-        for i in 0..16 {
-            r.seed[i] = F::from_i64(unpack(sig, i, 16));
-        }
-        for i in 0..64 {
-            r.signs[i] = F::from_i64(unpack(&stream, i, 1));
-        }
-        for i in 0..DRAWS {
-            r.bytes[i] = F::from_u8(stream[8 + i]);
+        r.words = groups;
+        r.signs = signs;
+        r.bytes = bytes;
+        if t >= FIRST_COEFF {
+            let i = t - FIRST_COEFF;
+            for k in 0..4 {
+                r.pending[k] = F::from_u64(packed[k * (N / PACK) + i / PACK] >> (6 * (i % PACK)));
+            }
         }
     }
     let mut padded = [0u8; 7 * RATE];
@@ -146,14 +154,15 @@ fn trace_signer(
     for s in 0..7 {
         let t = (s * 24usize).saturating_sub(1);
         let r = Row::get_mut(&mut data[t * WIDTH..(t + 1) * WIDTH]);
-        for i in 0..BITS + 12 {
-            if let Some(bit) = (s * BITS + i).checked_sub(6).filter(|&b| b < 7 * BITS) {
+        for i in 0..BITS + 2 * HALO {
+            if let Some(bit) = (s * BITS + i).checked_sub(HALO).filter(|&b| b < 7 * BITS) {
                 r.message[i] = F::from_i64(unpack(&padded, bit, 1));
             }
         }
         if s > 0 {
+            let next = Row::get_mut(&mut data[(t + 1) * WIDTH..(t + 2) * WIDTH]);
             for i in 0..BITS {
-                r.previous[i] = F::from_u64((state[i / 64] >> (i % 64)) & 1);
+                next.message[i] = F::from_u64((state[i / 64] >> (i % 64)) & 1);
             }
         }
         for j in 0..RATE {
@@ -172,27 +181,32 @@ fn trace_signer(
     inputs.push(sample);
     KeccakF.permute_mut(&mut sample);
     inputs.push(sample);
-    inputs.resize(inputs.len() + 7, [0; 25]);
+    debug_assert_eq!(inputs.len(), 9);
+    inputs.resize(PERMUTATIONS, [0; 25]);
     Ok(())
 }
 
 pub fn build(air: &QcAir) -> Result<RowMajorMatrix<F>, String> {
     let mut data = F::zero_vec(WIDTH * air.rows());
-    let mut inputs = Vec::new();
-    for (s, (key, sig)) in air.signers.iter().zip(&air.signatures).enumerate() {
-        trace_signer(
-            key,
-            sig,
-            &mut data[s * STRIDE * WIDTH..(s + 1) * STRIDE * WIDTH],
-            &mut inputs,
-        )?;
+    // Each signer writes to disjoint rows. Indexed collect keeps Keccak
+    // inputs in signer order, including both padding permutations.
+    let lanes = data[..air.signers.len() * STRIDE * WIDTH]
+        .par_chunks_exact_mut(STRIDE * WIDTH)
+        .enumerate()
+        .map(|(s, lane)| {
+            let mut inputs = Vec::with_capacity(PERMUTATIONS);
+            trace_signer(&air.signers[s], &air.signatures[s], lane, &mut inputs)?;
+            Ok::<_, String>(inputs)
+        })
+        .collect::<Vec<_>>();
+    let mut inputs = Vec::with_capacity(air.signers.len() * PERMUTATIONS);
+    for lane in lanes {
+        inputs.extend(lane?);
     }
     let keccak = generate_trace_rows::<F>(inputs, 0);
-    for (dst, src) in data
-        .chunks_exact_mut(WIDTH)
-        .zip(keccak.values.chunks_exact(keccak.width))
-    {
-        Row::get_mut(dst).keccak.copy_from_slice(src);
-    }
+    assert_eq!(keccak.values.len(), air.rows() * keccak.width);
+    data.par_chunks_exact_mut(WIDTH)
+        .zip(keccak.values.par_chunks_exact(keccak.width))
+        .for_each(|(dst, src)| Row::get_mut(dst).keccak.copy_from_slice(src));
     Ok(RowMajorMatrix::new(data, WIDTH))
 }

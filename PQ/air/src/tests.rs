@@ -135,12 +135,17 @@ fn trace_mutations() {
     }
     fault!(0, choice[0]);
     fault!(3, ball[17]);
-    fault!(23, message[7]);
-    fault!(47, previous[5]);
+    fault!(23, message[HALO + 7]);
+    fault!(48, message[5]);
     fault!(143, coeff[0].lower[1]);
     fault!(157, coeff[3].quotient[8]);
     fault!(160, coeff[1].hint);
-    fault!(167, seed[1]);
+    for i in [0, 7, 8, 255] {
+        fault!(FIRST_COEFF + i, pending[1]);
+    }
+    fault!(FIRST_COEFF, ring[V + 247]);
+    fault!(DRAWS, ring[V + 8]);
+    fault!(STRIDE + FIRST_COEFF, pending[3]);
     fault!(191, bytes[31]);
     fault!(215, bytes[192]);
     fault!(256, ring[V + 120]);
@@ -236,15 +241,15 @@ fn invalid_trace_proof_is_rejected() {
     let (public, sigs) = fixture();
     let air = QcAir::new(&public, &sigs).unwrap();
     let mut trace = witness::build(&air).unwrap();
-    // Alter the challenge for one whole signing lane, so all of its
-    // register-copy constraints still hold and SHAKE has to catch it.
+    // Change the same packed register throughout a lane. The copy
+    // constraints still hold but its hash and ring anchors must fail.
     for row in trace
         .values
         .chunks_exact_mut(WIDTH)
         .skip(2 * STRIDE)
         .take(STRIDE)
     {
-        Row::get_mut(row).seed[3] += F::ONE;
+        Row::get_mut(row).words[34] += F::ONE;
     }
     let (pp, vk) =
         setup_preprocessed::<Config, _>(&config(StdRng::from_seed([0; 32])), &air, air.log_rows())
@@ -253,4 +258,96 @@ fn invalid_trace_proof_is_rejected() {
     let cfg = config(rand::make_rng());
     let proof = prove_with_preprocessed(&cfg, &air, trace, &air.binding, Some(&pp)).unwrap();
     assert!(verify_with_preprocessed(&cfg, &air, &proof, &air.binding, Some(&vk)).is_err());
+}
+
+#[test]
+fn alignment_and_sizes() {
+    assert_eq!(WIDTH, 6597);
+    assert_eq!((STRIDE, FIRST_COEFF, OVERLAP), (264, 8, 248));
+    for (count, rows) in [
+        (3, 1024),
+        (4, 2048),
+        (5, 2048),
+        (14, 4096),
+        (15, 4096),
+        (21, 8192),
+    ] {
+        assert_eq!((STRIDE * count).next_power_of_two(), rows);
+    }
+    for t in 0..N {
+        let mut ring: Vec<i32> = (1..=N as i32).collect();
+        for _ in 0..OVERLAP {
+            ring.rotate_left(1);
+            ring[N - 1] *= -1;
+        }
+        let v = ring[(t + N - OVERLAP) % N];
+        assert_eq!(if t < OVERLAP { -v } else { v }, (t + 1) as i32);
+    }
+}
+
+#[test]
+fn rate_boundaries_are_bound_on_both_sides() {
+    let (public, sigs) = fixture();
+    let air = QcAir::new(&public, &sigs).unwrap();
+    let mut trace = witness::build(&air).unwrap();
+    let mut boundaries = vec![];
+    for g in 0..GROUPS {
+        let bit = 512 + g * PACK_BITS;
+        let s = bit / BITS;
+        if s == (bit + PACK_BITS - 1) / BITS {
+            continue;
+        }
+        boundaries.push(g);
+        // Flip a boolean outside each rate block. Only the binding of
+        // the complete packed word can detect these changes.
+        for (row, pos) in [
+            ((s * 24usize).saturating_sub(1), HALO + BITS),
+            ((s + 1) * 24 - 1, HALO - 1),
+        ] {
+            let a = row * WIDTH;
+            let flip = |data: &mut [F]| {
+                let x = &mut Row::get_mut(&mut data[a..a + WIDTH]).message[pos];
+                *x = F::ONE - *x;
+            };
+            flip(&mut trace.values);
+            assert!(
+                !check_all_constraints(&air, &trace, &air.binding, Some(1)).is_ok(),
+                "group {g}, row {row}"
+            );
+            flip(&mut trace.values);
+        }
+    }
+    assert_eq!(boundaries, [34, 57, 102, 125]);
+    assert!(check_all_constraints(&air, &trace, &air.binding, Some(1)).is_ok());
+}
+
+#[test]
+fn parallel_trace_is_deterministic() {
+    let (public, sigs) = fixture();
+    let air = QcAir::new(&public, &sigs).unwrap();
+    let one = witness::build(&air).unwrap();
+    let two = witness::build(&air).unwrap();
+    assert!(one.values == two.values);
+}
+
+#[test]
+fn relocated_rate_bits_are_bound() {
+    let (public, sigs) = fixture();
+    let air = QcAir::new(&public, &sigs).unwrap();
+    let mut trace = witness::build(&air).unwrap();
+    for block in 1..7 {
+        let start = block * 24 * WIDTH;
+        for pos in [0, BITS - 1] {
+            let flip = |data: &mut [F]| {
+                let x = &mut Row::get_mut(&mut data[start..start + WIDTH]).message[pos];
+                *x = F::ONE - *x;
+            };
+            flip(&mut trace.values);
+            assert!(
+                !check_all_constraints(&air, &trace, &air.binding, Some(1)).is_ok(),
+                "unbound bit {pos} at block {block}"
+            );
+            flip(&mut trace.values);
+        }
+    }
 }

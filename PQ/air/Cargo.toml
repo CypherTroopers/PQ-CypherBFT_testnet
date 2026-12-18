@@ -5,6 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+p3-maybe-rayon = { version = "=0.8.0", features = ["parallel"] }
 p3-air = "=0.8.0"
 p3-challenger = "=0.8.0"
 p3-commit = "=0.8.0"

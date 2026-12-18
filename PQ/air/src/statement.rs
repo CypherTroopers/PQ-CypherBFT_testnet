@@ -44,16 +44,29 @@ pub fn unpack(bytes: &[u8], i: usize, bits: usize) -> i64 {
         .sum()
 }
 
+// The inverse NTT uses the same public twiddle factors for every key.
+const fn inverse_twiddles() -> [i64; N] {
+    let mut table = [1; N];
+    let mut i = 1;
+    while i < N {
+        let mut j = (i as u8).reverse_bits();
+        while j != 0 {
+            table[i] = table[i] * 1753 % Q;
+            j -= 1;
+        }
+        i += 1;
+    }
+    table
+}
+const INV_TWIDDLES: [i64; N] = inverse_twiddles();
+
 fn inverse_ntt(a: &mut [i64; N]) {
     let mut m = 256u16;
     for s in 0..8 {
         let n = 1 << s;
         for start in (0..N).step_by(2 * n) {
             m -= 1;
-            let mut zeta = 1;
-            for _ in 0..(m as u8).reverse_bits() {
-                zeta = zeta * 1753 % Q;
-            }
+            let zeta = INV_TWIDDLES[m as usize];
             for j in start..start + n {
                 let (x, y) = (a[j], a[j + n]);
                 a[j] = (x + y) % Q;
@@ -200,7 +213,7 @@ impl QcAir {
             .collect::<Result<Vec<_>, _>>()?;
         let mut digest = [0; 64];
         shake256(
-            &[b"Cypherium/CypherBFT/Plonky3/PrepareQC/v1", statement, sigs],
+            &[b"Cypherium/CypherBFT/Plonky3/PrepareQC/v2", statement, sigs],
             &mut digest,
         );
         let binding = std::array::from_fn(|i| {
