@@ -129,7 +129,7 @@ func (a *Audit) Prove(ctx context.Context) ([]byte, error) {
 }
 
 func (a *Audit) Verify(ctx context.Context, proof []byte) error {
-	const verified = "CypherBFT/Plonky3/v1/verified\n"
+	const verified = "CypherBFT/Plonky3/v2/verified\n"
 	if len(proof) == 0 || len(proof) > MaxAuditProof {
 		return errors.New("invalid QC proof length")
 	}

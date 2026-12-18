@@ -65,18 +65,17 @@ fn hash<B: AirBuilder<F = F>>(
 ) {
     let a: &KeccakCols<B::Var> = r.keccak.as_slice().borrow();
     let next: &KeccakCols<B::Var> = n.keccak.as_slice().borrow();
-    for &x in r.message.iter().chain(&r.previous) {
+    for &x in &r.message {
         b.assert_bool(x);
     }
-    // A six-bit word can straddle two rate blocks. In that case bind
-    // both complete decompositions to the same word. Six extra bits on
-    // either end are sufficient; binary decomposition here is unique.
-    for i in 0..V {
-        let start = 512 + 6 * i;
-        for s in start / BITS..=(start + 5) / BITS {
-            let at = start + 6 - s * BITS;
+    // Every 48-bit group is smaller than the field modulus. Bind a group
+    // crossing a rate boundary in both blocks, including the overlap.
+    for i in 0..GROUPS {
+        let start = 512 + PACK_BITS * i;
+        for s in start / BITS..=(start + PACK_BITS - 1) / BITS {
+            let at = start + HALO - s * BITS;
             b.when(p.constants.absorb[s])
-                .assert_eq(r.words[i], pack::<B>(&r.message[at..at + 6]));
+                .assert_eq(r.words[i], pack::<B>(&r.message[at..at + PACK_BITS]));
         }
     }
     for limb in 0..100 {
@@ -86,8 +85,10 @@ fn hash<B: AirBuilder<F = F>>(
         let after = next.preimage[y][x][k];
         if limb < 68 {
             let from = 16 * limb;
-            let block = &r.message[6 + from..6 + from + 16];
-            let prev = &r.previous[from..from + 16];
+            let block = &r.message[HALO + from..HALO + from + 16];
+            // A chain row is always followed by a non-absorb row. Its
+            // message bits have the same boolean constraints on every row.
+            let prev = &n.message[from..from + 16];
             let word = pack::<B>(block);
             if limb < 32 {
                 b.when(p.flags.first).assert_eq(input, p.constants.mu[limb]);
@@ -134,10 +135,10 @@ fn hash<B: AirBuilder<F = F>>(
         // Re-hash exactly the 32 challenge bytes under SHAKE256 to
         // obtain SampleInBall's sign and rejection stream.
         if limb < 16 {
-            b.when(p.constants.challenge).assert_eq(out, r.seed[limb]);
             b.when(p.constants.challenge)
-                .assert_eq(r.seed[limb], p.constants.seed[limb]);
-            b.when(p.constants.challenge).assert_eq(after, r.seed[limb]);
+                .assert_eq(out, p.constants.seed[limb]);
+            b.when(p.constants.challenge)
+                .assert_eq(after, p.constants.seed[limb]);
         } else {
             let pad = match limb {
                 16 => 31,
@@ -258,6 +259,22 @@ impl QcAir {
             }
             b.when(p.flags.rotate).assert_zero(dst[N - 1] + src[0]);
         }
+        // The schedule selects offsets 0 and 7 of each packed group.
+        let group_first: B::Expr = p
+            .constants
+            .index
+            .iter()
+            .step_by(PACK)
+            .map(|&v| B::Expr::from(v))
+            .sum();
+        let group_last: B::Expr = p
+            .constants
+            .index
+            .iter()
+            .skip(PACK - 1)
+            .step_by(PACK)
+            .map(|&v| B::Expr::from(v))
+            .sum();
         let mut weight: B::Expr = r.weight.into();
         for (k, col) in r.coeff.iter().enumerate() {
             let z = r.ring[k * N];
@@ -320,9 +337,21 @@ impl QcAir {
                 high + col.hint * dir,
                 w.clone() + col.wrap * F::from_u32(44),
             );
+            // Anchor the entire group and consume one six-bit digit per
+            // row. The last digit is independent of the following group.
+            let selected: B::Expr = p
+                .constants
+                .index
+                .iter()
+                .step_by(PACK)
+                .zip(&r.words[k * (N / PACK)..(k + 1) * (N / PACK)])
+                .map(|(&index, &packed)| index * packed)
+                .sum();
+            b.when(p.flags.calculate)
+                .assert_eq(group_first.clone() * r.pending[k], selected);
             b.when(p.flags.calculate).assert_eq(
-                w,
-                dot::<B>(&p.constants.index, &r.words[k * N..(k + 1) * N]),
+                r.pending[k],
+                w + (B::Expr::ONE - group_last.clone()) * n.pending[k] * F::from_u32(64),
             );
             weight += col.hint;
         }
@@ -350,7 +379,6 @@ impl<B: AirBuilder<F = F>> Air<B> for QcAir {
             (r.words.as_slice(), n.words.as_slice()),
             (&r.signs, &n.signs),
             (&r.bytes, &n.bytes),
-            (&r.seed, &n.seed),
         ] {
             for (&a, &c) in x.iter().zip(y) {
                 b.when(p.flags.same).assert_eq(a, c);

@@ -4,7 +4,17 @@ use p3_keccak_air::NUM_KECCAK_COLS;
 use p3_matrix::dense::RowMajorMatrix;
 use std::mem::size_of;
 
-pub const STRIDE: usize = 384;
+// Each signer needs seven absorb permutations and two SampleInBall
+// permutations. Reserve all draws and their terminal row in whole rounds.
+pub const PERMUTATIONS: usize = (DRAWS + 1).div_ceil(p3_keccak_air::NUM_ROUNDS);
+pub const STRIDE: usize = PERMUTATIONS * p3_keccak_air::NUM_ROUNDS;
+pub const PACK: usize = 8;
+pub const PACK_BITS: usize = PACK * 6;
+pub const GROUPS: usize = V / PACK;
+// A 48-bit group splits at 16 or 32 bits across 1088-bit rate blocks.
+pub const HALO: usize = 32;
+const _: () = assert!(STRIDE == 264 && STRIDE > DRAWS && STRIDE <= DRAWS + N);
+const _: () = assert!(N % PACK == 0 && PACK_BITS == 48 && BITS == 1088);
 pub const FIRST_COEFF: usize = STRIDE - N;
 // Table 3 of FIPS 204 requires an XOF limit of at least 221 bytes.
 // Use 8 sign bytes + 256 draws, spanning two SHAKE256 rate blocks.
@@ -56,10 +66,11 @@ pub struct Coeff<T> {
 #[repr(C)]
 pub struct Row<T> {
     pub keccak: [T; NUM_KECCAK_COLS],
-    pub message: [T; BITS + 12],
-    pub previous: [T; BITS],
-    pub words: [T; V],
-    pub seed: [T; 16],
+    // At a chain transition the next row holds the old rate bits.
+    pub message: [T; BITS + 2 * HALO],
+    pub words: [T; GROUPS],
+    // One unconsumed suffix per polynomial at the current coefficient.
+    pub pending: [T; 4],
     pub signs: [T; 64],
     pub bytes: [T; DRAWS],
     pub cursor: [T; 40],

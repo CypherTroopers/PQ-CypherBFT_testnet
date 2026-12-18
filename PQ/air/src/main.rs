@@ -39,7 +39,7 @@ type Extension = BinomialExtensionField<F, 2>;
 type Challenger = SerializingChallenger64<F, HashChallenger<u8, Keccak256Hash, 32>>;
 type Pcs = HidingFriPcs<F, Radix2DitParallel<F>, Mmcs, ExtensionMmcs<F, Extension, Mmcs>, StdRng>;
 type Config = StarkConfig<Pcs, Extension, Challenger>;
-const VERIFIED: &[u8] = b"CypherBFT/Plonky3/v1/verified\n";
+const VERIFIED: &[u8] = b"CypherBFT/Plonky3/v2/verified\n";
 
 fn config(salts: StdRng) -> Config {
     let h = Hash::new(KeccakF);
