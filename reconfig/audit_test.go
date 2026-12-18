@@ -4,21 +4,26 @@ import (
 	"bytes"
 	"context"
 	"crypto/mldsa"
+	"crypto/sha3"
 	"errors"
 	"fmt"
 	"math/big"
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/cypherium/cypher/PQ"
 	"github.com/cypherium/cypher/common"
+	"github.com/cypherium/cypher/consensus/ethash"
 	"github.com/cypherium/cypher/core"
 	"github.com/cypherium/cypher/core/rawdb"
 	"github.com/cypherium/cypher/core/types"
+	"github.com/cypherium/cypher/core/vm"
 	"github.com/cypherium/cypher/crypto"
 	"github.com/cypherium/cypher/internal/ethapi"
 	"github.com/cypherium/cypher/p2p"
@@ -258,6 +263,11 @@ func exerciseAuditQUIC(t *testing.T, b *ReconfigBackend, keys map[string]*mldsa.
 	// The issuer disappears. Two members miss the proof. Only the first
 	// should need to regenerate it, using the original timeout schedule.
 	leader.StartStop(false)
+	// Simulate two peers that missed the first proof. Their fresh report
+	// stores must contain only the result of verifying the backup proof.
+	for _, peer := range peers[1:3] {
+		peer.audit.reports = newAuditReports(peer, rawdb.NewMemoryDatabase(), peer.audit.reports.signer)
+	}
 	start = time.Now()
 	run(1)
 	run(2)
@@ -287,6 +297,19 @@ func exerciseAuditQUIC(t *testing.T, b *ReconfigBackend, keys map[string]*mldsa.
 		t.Fatal("missing proof not recovered", backup, other)
 	}
 	t.Logf("invalid proof rejected, backup generation and verification by a second peer took %v including the delay", time.Since(start))
+	// A late observer learns the regenerating seats first. Duplicate reports
+	// from the original distribution must not count those seats twice.
+	mixed := newAuditReports(leader, rawdb.NewMemoryDatabase(), nil)
+	for _, peer := range peers[1:3] {
+		connectReportPeers(t, peer.audit.reports, mixed)
+	}
+	awaitReports(t, mixed, key.NumberU64(), 2)
+	connectReportPeers(t, observer, mixed)
+	awaitReports(t, mixed, key.NumberU64(), len(peers))
+	if got := mixed.summary(key); got["state"] != "verified" || got["distinctProofs"] != 2 || got["statement"] != backup.Statement {
+		t.Fatal("regenerated and original proof reports did not agree on the statement", got)
+	}
+	t.Logf("%d unique seats verified the same statement with two independent Plonky3 proofs", len(peers))
 }
 
 func hasQCWorker(t *testing.T) bool {
@@ -332,6 +355,346 @@ func auditDuringTransfer(t *testing.T, s *Service) (func(), func()) {
 		t.Logf("first native transaction finalized with QC audit state=%s", want)
 		stop()
 	}, stop
+}
+
+// Build an in-memory history of real retirements, ending in a signed QC.
+// No live mining sessions, operator keys or historical databases are used.
+func TestExCommitteeQCAudit(t *testing.T) {
+	for _, test := range [][2]int{{4, 1}, {4, 4}, {7, 8}, {21, 21}} {
+		size, retired := test[0], test[1]
+		t.Run(fmt.Sprintf("%d+%d", size, retired), func(t *testing.T) {
+			exerciseStandbyAudit(t, size, retired)
+		})
+	}
+}
+
+func exerciseStandbyAudit(t *testing.T, size, retired int) {
+	cfg := params.MainnetChainConfig.WithTestnetFork(&params.TestnetFork{})
+	start := cfg.PQActivationKeyHeight.Uint64()
+	cfg.Testnet.ExCommittee = &params.ExCommitteeConfig{StartKey: start, Policy: params.ExOldest}
+	cfg.GenCommittee = make(params.GenesisCommittee)
+	keys := make(map[string]*mldsa.PrivateKey)
+	sockets := make(map[string]*net.UDPConn)
+	nodes := make([]*common.Cnode, size+retired)
+	for i := range nodes {
+		key, err := mldsa.GenerateKey(mldsa.MLDSA44())
+		if err != nil {
+			t.Fatal(err)
+		}
+		pub := common.HexString(key.PublicKey().Bytes())
+		keys[pub] = key
+		addr := fmt.Sprintf("127.0.0.1:%d", 9000+i)
+		if size == 4 && retired == 4 && hasQCWorker(t) {
+			socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer socket.Close()
+			sockets[pub] = socket
+			addr = fmt.Sprintf("127.0.0.1:%d", socket.LocalAddr().(*net.UDPAddr).Port-params.RNetQUICPortOffset)
+		}
+		// All miners share a payout. Only the PQ identity determines the role.
+		nodes[i] = &common.Cnode{Public: pub, Address: addr, CoinBase: common.Address{1}.Hex()}
+		if i < size {
+			cfg.GenCommittee[i] = *nodes[i]
+		}
+	}
+	db := rawdb.NewMemoryDatabase()
+	defer db.Close()
+	bftview.SetCommitteeConfig(db, nil, nil)
+	defer bftview.SetCommitteeConfig(nil, nil, nil)
+	(&core.GenesisKey{Config: cfg, Difficulty: common.Big1}).MustCommit(db)
+	kc, err := core.NewKeyBlockChain(&ReconfigBackend{}, db, nil, cfg, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kc.Stop()
+	bftview.SetCommitteeConfig(db, kc, nil)
+	genesis := (&core.Genesis{Config: cfg, Difficulty: common.Big1, GasLimit: 8000000}).MustCommit(db)
+	bc, err := core.NewBlockChain(db, &core.CacheConfig{TrieDirtyDisabled: true}, cfg, ethash.NewFaker(), vm.Config{}, nil, nil, kc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bc.Stop()
+	n := &netService{bc: bc, kbc: kc, audit: newQCAuditor()}
+	n.ex = &exService{s: &Service{kbc: kc, netService: n}, config: cfg.Testnet.ExCommittee}
+	cm := &bftview.Committee{List: slices.Clone(nodes[:size])}
+	var key *types.KeyBlock
+	var voters *bftview.Committee
+	for i := 0; i <= retired; i++ {
+		h := &types.KeyBlockHeader{Number: new(big.Int).SetUint64(start + uint64(i)), Time: uint64(i + 1),
+			T_Number: params.TestnetForkBlock + uint64(i), Difficulty: common.Big1, BlockType: types.TimeReconfig}
+		var out common.Cnode
+		if key != nil {
+			h.ParentHash, h.BlockType = key.Hash(), types.PowReconfig
+			voters, cm = cm, cm.Copy()
+			out = *kc.RotatePoW(key.NumberU64(), cm, nodes[size+i-1], 1, "")
+		}
+		h.CommitteeHash = cm.RlpHash()
+		key = types.NewKeyBlock(h).WithBody(cm.In().Public, cm.In().CoinBase, out.Public, out.CoinBase, cm.Leader().Public, cm.Leader().CoinBase)
+		rawdb.WriteKeyBlock(db, key)
+		rawdb.WriteKeyBlockHash(db, key.Hash(), key.NumberU64())
+		if !cm.StoreWithoutCallback(key) {
+			t.Fatal("missing audit roster")
+		}
+	}
+	kc.CurrentBlockStore(key)
+	prev := types.NewBlockWithHeader(&types.Header{Number: new(big.Int).SetUint64(key.T_Number()), Difficulty: common.Big1,
+		Root: genesis.Root(), KeyHash: key.ParentHash(), BlockType: types.Normal_Block})
+	rawdb.WriteBlock(db, prev)
+	block := types.NewBlockWithHeader(&types.Header{Number: new(big.Int).SetUint64(key.T_Number() + 1), Difficulty: common.Big1,
+		Root: genesis.Root(), ParentHash: prev.Hash(), KeyHash: key.ParentHash(), BlockType: types.Key_Block, KeyInfo: key.EncodeToBytes()})
+	signPQBlock(t, bc, block, voters, keys)
+	if retired > size {
+		parent := kc.GetBlockByNumber(key.NumberU64() - 1)
+		old, err := kc.ExCommitteeAt(parent)
+		if err != nil || !old.Protected() {
+			t.Fatal("expected a protected parent", err)
+		}
+		custody, err := old.Voters(cfg, prev.NumberU64(), prev.Hash(), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw := crypto.Keccak256(block.CopyOrg().EncodeToBytes())
+		sigs := make([][]byte, custody.Size())
+		for i, m := range old.Standby.List[:old.Quorum()] {
+			_, sigs[i], err = custody.Sign(keys[m.Public], m.Address, pq.Prepare, raw, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		evidence, mask, err := custody.Pack(sigs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert, err := (core.ExCertificate{Prepare: block.SignInfo().Signature, Evidence: evidence, Mask: mask}).Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		block.SetSignature(cert, block.SignInfo().Exceptions)
+	}
+	rawdb.WriteBlock(db, block)
+	rawdb.WriteCanonicalHash(db, block.Hash(), block.NumberU64())
+	if err := bc.FastSyncCommitHead(block.Hash()); err != nil {
+		t.Fatal(err)
+	}
+	x, err := kc.ExCommitteeAt(key)
+	if err != nil || len(x.Standby.List) != retired {
+		t.Fatal("failed to reconstruct standby roster", err)
+	}
+	job, err := n.auditAt(key.NumberU64())
+	if err != nil {
+		t.Fatal("invalid audit input", err)
+	}
+	f := job.frame
+	f.Proof = []byte("report fixture")
+	id := func(m *common.Cnode) network.QUICIdentity {
+		return network.QUICIdentity{Public: m.Public, Address: m.Address}
+	}
+	active, ex := id(cm.Leader()), id(x.Standby.List[0])
+	spoof := ex
+	spoof.Address = active.Address
+	// Exercise the live frame policy in both directions, including after a
+	// change of roster on a previously authenticated connection.
+	defer bftview.SetServerInfo(bftview.GetServerAddress(), bftview.GetServerInfo(bftview.PublicKey))
+	bftview.SetServerInfo(active.Address, active.Public)
+	n.serverAddress = active.Address
+	stale := f
+	stale.KeyHash = key.ParentHash()
+	if !n.allowQUIC(ex, &f, true) || n.allowQUIC(ex, &f, false) ||
+		n.allowQUIC(spoof, &f, true) || n.allowQUIC(ex, &stale, true) {
+		t.Fatal("active seat sent or accepted a proof on an invalid route")
+	}
+	bftview.SetServerInfo(ex.Address, ex.Public)
+	n.serverAddress = ex.Address
+	if !n.allowQUIC(active, &f, false) || n.allowQUIC(active, &f, true) ||
+		n.allowQUIC(ex, &f, true) || n.allowQUIC(active, &stale, false) {
+		t.Fatal("standby must only receive proofs from current active members")
+	}
+	// A missed proof cannot make a former standby generate a proof.
+	kc.CurrentBlockStore(kc.GetBlockByNumber(key.NumberU64() - 1))
+	proof, source, err := n.auditProof(t.Context(), job, 0, 0, true)
+	kc.CurrentBlockStore(key)
+	if err != nil || proof != nil || source != "peer" {
+		t.Fatal("standby took over proof generation for an old head", source, err)
+	}
+	// Offline RPC nodes authenticate the same reports without an Ex session.
+	observer := &netService{bc: bc, kbc: kc}
+	reports := newAuditReports(observer, rawdb.NewMemoryDatabase(), new(Service))
+	for i, m := range x.Standby.List {
+		reports.signer.pqKey = keys[m.Public]
+		reports.publish(f, i, f.Proof, reportDomain)
+		reports.publish(f, size+i, f.Proof, reportDomain)
+		if i == 0 && reports.summary(key) != nil {
+			t.Fatal("standby signed for an active seat or used the wrong signing domain")
+		}
+		reports.publish(f, size+i, f.Proof, standbyReportDomain)
+		reports.publish(f, size+i, []byte("second proof"), standbyReportDomain)
+	}
+	got := reports.summary(key)
+	if got["reports"] != 0 || got["state"] != "reported" || got["proofHash"] != nil || got["distinctProofs"] != 0 {
+		t.Fatal("standby votes affected the active tally", got)
+	}
+	checkStandbyReports(t, got, retired, sha3.Sum256(f.Proof))
+	for i, m := range cm.List {
+		reports.signer.pqKey = keys[m.Public]
+		reports.publish(f, i, f.Proof, reportDomain)
+		if got := reports.summary(key); got["reports"] != i+1 || got["state"] != auditState(i+1, hotstuff.CalcThreshold(size)) {
+			t.Fatal("unexpected committee quorum", got)
+		}
+	}
+	reopened := newAuditReports(observer, reports.db, nil)
+	if !reflect.DeepEqual(reopened.summary(key), reports.summary(key)) {
+		t.Fatal("lost signed reports on restart")
+	}
+	checkReportRPC(t, reopened, f, size, false)
+	if err := reports.db.Put(standbyReportKey(key.Hash()), []byte{0xff}); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := newAuditReports(observer, reports.db, nil).summary(key)
+	if reloaded["state"] != "verified" || reloaded["reports"] != size || reloaded["exCommittee"].(map[string]any)["reports"] != 0 {
+		t.Fatal("corrupt standby data affected active reports", reloaded)
+	}
+	if size == 4 && retired == 4 {
+		t.Run("Plonky3", func(t *testing.T) {
+			if len(sockets) == 0 {
+				t.Skip("build the test executable beside qc for the standby QUIC test")
+			}
+			checkStandbyQUIC(t, n, x, keys, sockets, job.frame)
+		})
+	}
+}
+
+func checkStandbyReports(t *testing.T, data map[string]any, size int, hash common.Hash) {
+	t.Helper()
+	ex, ok := data["exCommittee"].(map[string]any)
+	if !ok || ex["size"] != size || ex["reports"] != size {
+		t.Fatalf("standby reports missing: %v", ex)
+	}
+	proofs := ex["proofs"].([]auditProofSummary)
+	if len(proofs) != 1 || proofs[0].State != "reported" || proofs[0].Reports != size || proofs[0].ProofHash != hash ||
+		!slices.Equal(proofs[0].Seats, ex["seats"].([]int)) || len(proofs[0].Seats) != size {
+		t.Fatal("invalid standby proof breakdown", proofs)
+	}
+	for i, seat := range proofs[0].Seats {
+		if seat != i {
+			t.Fatal("standby seats must be relative to the standby roster")
+		}
+	}
+}
+
+func checkStandbyQUIC(t *testing.T, n *netService, x *core.ExCommittee, keys map[string]*mldsa.PrivateKey, sockets map[string]*net.UDPConn, f qcAuditFrame) {
+	network.RegisterMessage(&qcAuditFrame{})
+	cfg := n.kbc.Config()
+	domain, err := rlp.EncodeToBytes([]any{cfg.ChainID, n.kbc.Genesis().Hash(), cfg.RNetQUICKeyHeight})
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := len(x.Active.List)
+	all := slices.Concat(x.Active.List, x.Standby.List)
+	peers := make([]*netService, len(all))
+	ids := make([]network.QUICIdentity, len(all))
+	for i, m := range all {
+		local := network.QUICIdentity{Public: m.Public, Address: m.Address}
+		ids[i] = local
+		p := &netService{kbc: n.kbc, bc: n.bc, ex: n.ex, serverAddress: m.Address, audit: newQCAuditor()}
+		p.audit.reports = newAuditReports(p, rawdb.NewMemoryDatabase(), &Service{pqKey: keys[m.Public]})
+		peers[i] = p
+		p.quic, err = network.NewQUIC(sockets[m.Public], network.QUICPolicy{
+			Network: domain, CommitteeSize: size, Local: func() network.QUICIdentity { return local },
+			Sign: func(_ network.QUICIdentity, digest []byte) ([]byte, error) {
+				return keys[m.Public].Sign(nil, digest, &mldsa.Options{Context: quicPQDomain})
+			},
+			Verify: p.verifyQUIC, Member: p.quicMember, Lane: quicLane, Deliver: p.deliverQUIC,
+			Allow: func(remote network.QUICIdentity, msg network.Message, out bool) bool {
+				frame, ok := msg.(*qcAuditFrame)
+				return ok && p.allowAudit(x.Key, x.Active, local, remote, frame, out)
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.quic.Close()
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	var wg sync.WaitGroup
+	defer func() { cancel(); wg.Wait(); peers[0].workers.Wait() }()
+	for i, peer := range peers {
+		if i > 0 {
+			wg.Go(func() {
+				if err := peer.auditKey(ctx, x.Key, ids[i]); err != nil {
+					t.Errorf("auditor %d: %v", i, err)
+				}
+			})
+		}
+	}
+	for _, peer := range peers[1:] {
+		for peer.audit.snapshot() == nil {
+			if ctx.Err() != nil {
+				t.Fatal(ctx.Err())
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	bad := f
+	bad.Proof = []byte("invalid")
+	if err := peers[1].sendQUIC(ctx, ids[size].Address, &bad); err != nil {
+		t.Fatal(err)
+	}
+	for peers[size].audit.snapshot().Rejected == 0 {
+		if ctx.Err() != nil {
+			t.Fatal("standby did not reject invalid proof")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if peers[size].audit.reports.summary(x.Key) != nil {
+		t.Fatal("standby reported an invalid proof")
+	}
+	if err := peers[0].auditKey(ctx, x.Key, ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+	peers[0].workers.Wait()
+	observer := newAuditReports(&netService{kbc: n.kbc, bc: n.bc}, rawdb.NewMemoryDatabase(), nil)
+	for i, peer := range peers {
+		s := peer.audit.snapshot()
+		if s.State != "verified" || s.Statement != f.Statement || (i != 0 && s.Source != "peer") {
+			t.Fatalf("unexpected audit for seat %d: %+v", i, s)
+		}
+		connectReportPeers(t, peer.audit.reports, observer)
+	}
+	awaitReports(t, observer, f.Height, size)
+	// A late node already holding every active report must still request
+	// any missing standby seats via the same auxiliary peer capability.
+	commonNode := newAuditReports(observer.net, rawdb.NewMemoryDatabase(), nil)
+	stored, err := observer.db.Get(reportKey(f.KeyHash))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := commonNode.db.Put(reportKey(f.KeyHash), stored); err != nil {
+		t.Fatal(err)
+	}
+	if got := commonNode.summary(x.Key); got["state"] != "verified" || got["exCommittee"].(map[string]any)["reports"] != 0 {
+		t.Fatal("active-only report store was not backward compatible", got)
+	}
+	queries := commonNode.requests(new(uint64))
+	if len(queries) == 0 || queries[0].KeyHash != f.KeyHash || !slices.Equal(queries[0].Known, []byte{1<<size - 1}) {
+		t.Fatal("late observer did not request missing standby reports", queries)
+	}
+	connectReportPeers(t, observer, commonNode)
+	for {
+		got := commonNode.summary(x.Key)
+		if got["exCommittee"].(map[string]any)["reports"] == len(x.Standby.List) {
+			checkStandbyReports(t, got, len(x.Standby.List), got["proofHash"].(common.Hash))
+			checkReportRPC(t, commonNode, f, size, false)
+			t.Logf("%d active + %d standby verifications, proof %v bytes, statement %v", size, len(x.Standby.List), got["proofBytes"], f.Statement)
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal("missing standby reports", got)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func TestQCAuditQueue(t *testing.T) {
@@ -427,21 +790,46 @@ func exerciseReports(t *testing.T, n *netService, frames []qcAuditFrame, keys ma
 		proof := []byte("report transport fixture")
 		splitDB := rawdb.NewMemoryDatabase()
 		split := newAuditReports(n, splitDB, nil)
+		quorum := hotstuff.CalcThreshold(len(set.keys))
+		outsider, err := mldsa.GenerateKey(mldsa.MLDSA44())
+		if err != nil {
+			t.Fatal(err)
+		}
+		split.signer = &Service{pqKey: outsider}
+		split.publish(f, 0, proof, reportDomain)
+		if split.summary(key) != nil {
+			t.Fatal("a replacement key reported on behalf of a historical seat")
+		}
 		for i, pk := range set.keys {
 			if pk == nil {
 				t.Fatalf("no registered key for seat %d", i)
 			}
 			sender := newAuditReports(n, rawdb.NewMemoryDatabase(), &Service{pqKey: keys[common.HexString(pk.Bytes())]})
-			// A backup can produce different proof bytes for the same QC.
+			// Reproduce a 2+1+1 split for four seats. Larger committees
+			// also exercise ties between independently regenerated proofs.
 			split.signer = sender.signer
-			split.publish(f, i, []byte{byte(i % 2)})
-			sender.publish(f, i, proof)
+			wrong := f
+			wrong.Statement[0] ^= 1
+			split.publish(wrong, i, proof, reportDomain)
+			split.publish(f, i, []byte{byte(max(1, i))}, reportDomain)
+			sender.publish(f, i, proof, reportDomain)
 			r := sender.load(f.Height, f.KeyHash, false).reports[uint32(i)]
 			if r == nil {
 				t.Fatal("local report not produced", i)
 			}
+			if split.accept(r, nil) {
+				t.Fatal("one seat counted twice across different proofs")
+			}
+			got := split.summary(key)
+			expected := "reported"
+			if i+1 >= quorum {
+				expected = "verified"
+			}
+			if got["state"] != expected || got["reports"] != i+1 || got["statement"] != f.Statement || got["threshold"] != quorum {
+				t.Fatalf("statement quorum at seat %d: %v", i, got)
+			}
 			if i == 0 {
-				digest, err := sender.digest(r.Result)
+				digest, err := sender.digest(r.Result, reportDomain)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -478,9 +866,11 @@ func exerciseReports(t *testing.T, n *netService, frames []qcAuditFrame, keys ma
 				t.Fatal("one report is not a quorum")
 			}
 		}
-		if got := split.summary(key); got["state"] != "reported" || got["distinctProofs"] != 2 || got["reports"] != (len(set.keys)+1)/2 {
-			t.Fatal("different proof digests pooled into one verification", got)
+		reopened := newAuditReports(n, splitDB, nil)
+		if !reflect.DeepEqual(reopened.summary(key), split.summary(key)) {
+			t.Fatal("report grouping changed on reload")
 		}
+		checkReportRPC(t, reopened, f, len(set.keys), true)
 		// A restarted observer must authenticate even well-formed local data.
 		invalid := *split.load(f.Height, f.KeyHash, false).reports[0]
 		invalid.Signature[0] ^= 1
@@ -505,7 +895,7 @@ func exerciseReports(t *testing.T, n *netService, frames []qcAuditFrame, keys ma
 	connectReportServers(t, restarted, late)
 	for _, f := range frames {
 		awaitReports(t, late, f.Height, len(keys))
-		checkReportRPC(t, late, f, len(keys))
+		checkReportRPC(t, late, f, len(keys), false)
 	}
 }
 
@@ -560,7 +950,7 @@ func (b auditRPCBackend) KeyBlockByNumber(_ context.Context, height rpc.BlockNum
 	return b.backend.keyBlockchain.GetBlockByNumber(uint64(height)), nil
 }
 
-func checkReportRPC(t *testing.T, a *auditReports, f qcAuditFrame, count int) {
+func checkReportRPC(t *testing.T, a *auditReports, f qcAuditFrame, count int, split bool) {
 	t.Helper()
 	net := &netService{audit: newQCAuditor()}
 	net.audit.reports = a
@@ -579,6 +969,20 @@ func checkReportRPC(t *testing.T, a *auditReports, f qcAuditFrame, count int) {
 			Seats                                    []int
 			KeyHash, BlockHash, Statement, ProofHash common.Hash
 			State                                    string
+			DistinctProofs                           int
+			ProofBytes                               uint32
+			ExCommittee                              *struct {
+				Size, Reports int
+				Seats         []int
+				Proofs        []auditProofSummary
+			}
+			Proofs []struct {
+				ProofHash  common.Hash
+				ProofBytes uint32
+				State      string
+				Reports    int
+				Seats      []int
+			}
 		}
 	}
 	var number, hash, early result
@@ -599,11 +1003,54 @@ func checkReportRPC(t *testing.T, a *auditReports, f qcAuditFrame, count int) {
 	if len(list) != 1 || early.Audit != nil {
 		t.Fatal("unexpected key history or synthetic audit")
 	}
+	ex, err := a.net.kbc.ExCommitteeAt(a.net.kbc.GetBlockByNumber(f.Height))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, v := range []result{number, hash, list[0]} {
 		r := v.Audit
 		if v.Hash != f.KeyHash || r == nil || r.KeyHash != f.KeyHash || r.BlockHash != f.BlockHash || r.Statement != f.Statement || r.ProofHash == (common.Hash{}) ||
 			r.State != "verified" || r.Reports != count || len(r.Seats) != count {
 			t.Fatal("inconsistent key-block report", r)
+		}
+		if len(r.Proofs) == 0 || r.DistinctProofs != len(r.Proofs) || r.Proofs[0].ProofHash != r.ProofHash || r.Proofs[0].ProofBytes != r.ProofBytes {
+			t.Fatal("inconsistent proof selection", r)
+		}
+		if ex != nil && len(ex.Standby.List) > 0 {
+			standby := r.ExCommittee
+			if standby == nil || standby.Size != len(ex.Standby.List) || standby.Reports != standby.Size ||
+				len(standby.Seats) != standby.Size || len(standby.Proofs) != 1 || standby.Proofs[0].ProofHash != r.ProofHash {
+				t.Fatal("standby reports missing in key-block RPC", standby)
+			}
+		} else if r.ExCommittee != nil {
+			t.Fatal("synthetic Ex-Committee reports")
+		}
+		if !split {
+			if len(r.Proofs) != 1 || r.Proofs[0].State != "verified" || !slices.Equal(r.Proofs[0].Seats, r.Seats) {
+				t.Fatal("single proof quorum lost", r)
+			}
+			continue
+		}
+		if len(r.Proofs) != count-1 || !slices.Equal(r.Proofs[0].Seats, []int{0, 1}) || r.ProofHash != sha3.Sum256([]byte{1}) {
+			t.Fatal("wrong proof breakdown", r)
+		}
+		var seats []int
+		for i, p := range r.Proofs {
+			if p.State != "reported" || p.Reports != len(p.Seats) || p.ProofBytes != 1 || len(p.Seats) == 0 ||
+				p.ProofHash != sha3.Sum256([]byte{byte(max(1, p.Seats[0]))}) ||
+				(i > 1 && bytes.Compare(r.Proofs[i-1].ProofHash[:], p.ProofHash[:]) >= 0) {
+				t.Fatal("invalid per-proof status or order", p)
+			}
+			seats = append(seats, p.Seats...)
+		}
+		slices.Sort(seats)
+		if !slices.Equal(seats, r.Seats) {
+			t.Fatal("statement and proof signers disagree", r)
+		}
+		for i, seat := range seats {
+			if i != seat {
+				t.Fatal("missing or repeated reporting seat", seats)
+			}
 		}
 	}
 }

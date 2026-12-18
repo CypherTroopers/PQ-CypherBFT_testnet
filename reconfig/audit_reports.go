@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -26,9 +27,12 @@ import (
 )
 
 // A report is an attestation of successful verification, never a vote or a
-// substitute for a proof. The reporter belongs to the confirmed new committee.
-// The QC it audited was signed by the voters of the preceding view.
-const reportDomain = "Cypherium/key-QC-audit/verified/ML-DSA-44/v1"
+// substitute for a proof. The QC was signed by the preceding view. Check
+// reporters against the two disjoint rosters of the confirmed new key.
+const (
+	reportDomain        = "Cypherium/key-QC-audit/verified/ML-DSA-44/v1"
+	standbyReportDomain = "Cypherium/key-QC-audit/ex-committee/verified/ML-DSA-44/v1"
+)
 
 type auditResult struct {
 	Height     uint64
@@ -46,8 +50,11 @@ type signedAudit struct {
 }
 
 type reportSet struct {
-	frame   qcAuditFrame
-	qc      common.Hash
+	frame qcAuditFrame
+	qc    common.Hash
+	// The first active seats retain their v1 indices. Appended standby
+	// indices are out of range for older relays and never affect a quorum.
+	active  int
 	keys    []*mldsa.PublicKey
 	reports map[uint32]*signedAudit
 }
@@ -83,9 +90,13 @@ func reportKey(hash common.Hash) []byte {
 	return append([]byte("cypher-audit-v1/"), hash[:]...)
 }
 
-func (a *auditReports) digest(r auditResult) ([]byte, error) {
+func standbyReportKey(hash common.Hash) []byte {
+	return append([]byte("cypher-audit-ex-v1/"), hash[:]...)
+}
+
+func (a *auditReports) digest(r auditResult, domain string) ([]byte, error) {
 	chain := a.net.kbc
-	data, err := rlp.EncodeToBytes([]any{reportDomain, chain.Config().ChainID, chain.Genesis().Hash(), r})
+	data, err := rlp.EncodeToBytes([]any{domain, chain.Config().ChainID, chain.Genesis().Hash(), r})
 	if err != nil {
 		return nil, err
 	}
@@ -101,8 +112,12 @@ func (a *auditReports) valid(set *reportSet, report *signedAudit) bool {
 		uint64(r.Seat) >= uint64(len(set.keys)) || set.keys[r.Seat] == nil {
 		return false
 	}
-	digest, err := a.digest(r)
-	return err == nil && mldsa.Verify(set.keys[r.Seat], digest, report.Signature[:], &mldsa.Options{Context: reportDomain}) == nil
+	domain := reportDomain
+	if int(r.Seat) >= set.active {
+		domain = standbyReportDomain
+	}
+	digest, err := a.digest(r, domain)
+	return err == nil && mldsa.Verify(set.keys[r.Seat], digest, report.Signature[:], &mldsa.Options{Context: domain}) == nil
 }
 
 // Reconstruct the public inputs independently, also when reloading from disk.
@@ -116,17 +131,27 @@ func (a *auditReports) load(height uint64, hash common.Hash, create bool) *repor
 		return nil
 	}
 	cached, ok := a.cache.Get(hash)
-	var stored []byte
+	var stored, standby []byte
 	if !ok {
-		exists, err := a.db.Has(reportKey(hash))
-		if err != nil || (!create && !exists) {
+		// Keep the v1 records readable by an older binary and isolate damage
+		// to one set of reports from the other.
+		read := func(key []byte) ([]byte, error) {
+			if exists, err := a.db.Has(key); err != nil || !exists {
+				return nil, err
+			}
+			return a.db.Get(key)
+		}
+		var err error
+		if stored, err = read(reportKey(hash)); err != nil {
 			return nil
 		}
-		if exists {
-			stored, err = a.db.Get(reportKey(hash))
-			if err != nil {
+		if a.net.kbc.Config().ExActive(height) {
+			if standby, err = read(standbyReportKey(hash)); err != nil {
 				return nil
 			}
+		}
+		if !create && len(stored) == 0 && len(standby) == 0 {
+			return nil
 		}
 	}
 	heightTx := key.T_Number() + 1
@@ -162,9 +187,19 @@ func (a *auditReports) load(height uint64, hash common.Hash, create bool) *repor
 			return nil
 		}
 	}
-	set := &reportSet{frame: job.frame, qc: qc, keys: make([]*mldsa.PublicKey, len(cm.List)), reports: make(map[uint32]*signedAudit)}
+	// RPC-only nodes have no live Ex-Committee session. Resolve the roster
+	// from this exact branch and height even after the reporter has rotated.
+	members := cm.List
+	if a.net.kbc.Config().ExActive(height) {
+		x, err := a.net.kbc.ExCommitteeAt(key)
+		if err != nil || x == nil {
+			return nil
+		}
+		members = slices.Concat(cm.List, x.Standby.List)
+	}
+	set := &reportSet{frame: job.frame, qc: qc, active: len(cm.List), keys: make([]*mldsa.PublicKey, len(members)), reports: make(map[uint32]*signedAudit)}
 	seen := make(map[string]bool)
-	for i, m := range cm.List {
+	for i, m := range members {
 		if m == nil {
 			return nil
 		}
@@ -193,27 +228,29 @@ func (a *auditReports) load(height uint64, hash common.Hash, create bool) *repor
 	if cm.RlpHash() != key.CommitteeHash() {
 		return nil
 	}
-	if len(stored) > 0 {
+	restore := func(data []byte, start, end int) {
 		var reports []*signedAudit
-		if err := rlp.DecodeBytes(stored, &reports); err == nil && len(reports) <= len(set.keys) {
+		if len(data) > 0 && rlp.DecodeBytes(data, &reports) == nil && len(reports) <= end-start {
 			for _, r := range reports {
-				if r != nil && a.valid(set, r) {
+				if r != nil && int(r.Result.Seat) >= start && int(r.Result.Seat) < end && a.valid(set, r) {
 					set.reports[r.Result.Seat] = r
 				}
 			}
 		}
 	}
+	restore(stored, 0, set.active)
+	restore(standby, set.active, len(set.keys))
 	a.cache.Add(hash, set)
 	return set
 }
 
-func (a *auditReports) publish(frame qcAuditFrame, seat int, proof []byte) {
+func (a *auditReports) publish(frame qcAuditFrame, seat int, proof []byte, domain string) {
 	if a.signer == nil || seat < 0 || len(proof) == 0 || len(proof) > pq.MaxAuditProof {
 		return
 	}
 	r := &signedAudit{Result: auditResult{Height: frame.Height, KeyHash: frame.KeyHash, BlockHash: frame.BlockHash,
 		Statement: frame.Statement, ProofHash: sha3.Sum256(proof), ProofBytes: uint32(len(proof)), Seat: uint32(seat)}}
-	digest, err := a.digest(r.Result)
+	digest, err := a.digest(r.Result, domain)
 	if err != nil {
 		return
 	}
@@ -223,7 +260,7 @@ func (a *auditReports) publish(frame qcAuditFrame, seat int, proof []byte) {
 	if key == nil {
 		return
 	}
-	sig, err := key.Sign(nil, digest, &mldsa.Options{Context: reportDomain})
+	sig, err := key.Sign(nil, digest, &mldsa.Options{Context: domain})
 	if err != nil {
 		return
 	}
@@ -244,15 +281,22 @@ func (a *auditReports) accept(report *signedAudit, from *auditPeer) bool {
 	if set == nil || set.reports[r.Seat] != nil || !a.valid(set, report) {
 		return false
 	}
+	key := reportKey(r.KeyHash)
+	standby := int(r.Seat) >= set.active
+	if standby {
+		key = standbyReportKey(r.KeyHash)
+	}
 	reports := make([]*signedAudit, 0, len(set.reports)+1)
-	for _, v := range set.reports {
-		reports = append(reports, v)
+	for seat, v := range set.reports {
+		if (int(seat) >= set.active) == standby {
+			reports = append(reports, v)
+		}
 	}
 	data, err := rlp.EncodeToBytes(append(reports, report))
 	if err != nil {
 		return false
 	}
-	if err = a.db.Put(reportKey(r.KeyHash), data); err != nil {
+	if err = a.db.Put(key, data); err != nil {
 		log.Warn("Could not save signed audit report", "height", r.Height, "err", err)
 		return false
 	}
@@ -265,8 +309,8 @@ func (a *auditReports) accept(report *signedAudit, from *auditPeer) bool {
 	return true
 }
 
-// KeyAuditReports is called by the key-block RPC only. Never count the same
-// seat twice, or pool different proof digests to display a verified result.
+// KeyAuditReports is called by the key-block RPC only. A statement quorum
+// does not imply a quorum for any particular proof of that statement.
 func (b *ReconfigBackend) KeyAuditReports(key *types.KeyBlock) map[string]any {
 	if b.service == nil || b.service.netService == nil {
 		return nil
@@ -278,6 +322,14 @@ func (b *ReconfigBackend) KeyAuditReports(key *types.KeyBlock) map[string]any {
 	return audit.reports.summary(key)
 }
 
+type auditProofSummary struct {
+	ProofHash  common.Hash `json:"proofHash"`
+	ProofBytes uint32      `json:"proofBytes"`
+	State      string      `json:"state"`
+	Reports    int         `json:"reports"`
+	Seats      []int       `json:"seats"`
+}
+
 func (a *auditReports) summary(key *types.KeyBlock) map[string]any {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -285,35 +337,73 @@ func (a *auditReports) summary(key *types.KeyBlock) map[string]any {
 	if set == nil || len(set.reports) == 0 {
 		return nil
 	}
+	threshold := hotstuff.CalcThreshold(set.active)
+	seats, proofs := set.breakdown(0, set.active, threshold)
+	summary := map[string]any{
+		"keyHeight": set.frame.Height, "keyHash": set.frame.KeyHash, "blockHash": set.frame.BlockHash,
+		"statement": set.frame.Statement, "state": auditState(len(seats), threshold), "source": "committee",
+		"reports": len(seats), "seats": seats, "committeeSize": set.active, "threshold": threshold,
+		"distinctProofs": len(proofs), "proofs": proofs,
+	}
+	// A standby report may arrive first. Never present its proof as the
+	// representative proof of the active committee.
+	if len(proofs) != 0 {
+		summary["proofHash"], summary["proofBytes"] = proofs[0].ProofHash, proofs[0].ProofBytes
+	}
+	if size := len(set.keys) - set.active; size > 0 {
+		seats, proofs := set.breakdown(set.active, size, 0)
+		summary["exCommittee"] = map[string]any{
+			"size": size, "reports": len(seats), "seats": seats, "proofs": proofs,
+		}
+	}
+	return summary
+}
+
+func auditState(count, threshold int) string {
+	if threshold > 0 && count >= threshold {
+		return "verified"
+	}
+	return "reported"
+}
+
+// RPC seats are zero based within their own roster. A threshold of zero
+// denotes observations only, with no power to verify a quorum.
+func (set *reportSet) breakdown(offset, size, threshold int) ([]int, []auditProofSummary) {
 	type proofID struct {
 		hash common.Hash
 		size uint32
 	}
+	// load and accept authenticate the exact canonical frame and its historical
+	// roster. Traverse it once in seat order, including after a cold reload.
+	seats := make([]int, 0, len(set.reports))
 	groups := make(map[proofID][]int)
-	var best proofID
-	for seat, msg := range set.reports {
-		id := proofID{msg.Result.ProofHash, msg.Result.ProofBytes}
-		groups[id] = append(groups[id], int(seat))
-		// Choose a deterministic group even if independent backups generated
-		// different proofs from the same signed statement.
-		tieBreak := bytes.Compare(id.hash[:], best.hash[:]) < 0 || (id.hash == best.hash && id.size < best.size)
-		if len(groups[id]) > len(groups[best]) || (len(groups[id]) == len(groups[best]) && tieBreak) {
-			best = id
+	for seat := range size {
+		msg := set.reports[uint32(offset+seat)]
+		if msg == nil {
+			continue
 		}
+		seats = append(seats, seat)
+		id := proofID{msg.Result.ProofHash, msg.Result.ProofBytes}
+		groups[id] = append(groups[id], seat)
 	}
-	seats := groups[best]
-	sort.Ints(seats)
-	threshold := hotstuff.CalcThreshold(len(set.keys))
-	state := "reported"
-	if len(seats) >= threshold {
-		state = "verified"
+	proofs := make([]auditProofSummary, 0, len(groups))
+	for id, members := range groups {
+		proofs = append(proofs, auditProofSummary{
+			ProofHash: id.hash, ProofBytes: id.size, State: auditState(len(members), threshold), Reports: len(members), Seats: members,
+		})
 	}
-	return map[string]any{
-		"keyHeight": set.frame.Height, "keyHash": set.frame.KeyHash, "blockHash": set.frame.BlockHash,
-		"statement": set.frame.Statement, "state": state, "source": "committee",
-		"proofHash": best.hash, "proofBytes": best.size, "reports": len(seats), "seats": seats,
-		"committeeSize": len(set.keys), "threshold": threshold, "distinctProofs": len(groups),
-	}
+	// Retain the previous deterministic choice of representative hash and size.
+	sort.Slice(proofs, func(i, j int) bool {
+		x, y := proofs[i], proofs[j]
+		if x.Reports != y.Reports {
+			return x.Reports > y.Reports
+		}
+		if x.ProofHash != y.ProofHash {
+			return bytes.Compare(x.ProofHash[:], y.ProofHash[:]) < 0
+		}
+		return x.ProofBytes < y.ProofBytes
+	})
+	return seats, proofs
 }
 
 // A separate devp2p capability leaves ETH/69 and the committee's QUIC

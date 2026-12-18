@@ -15,8 +15,8 @@ import (
 	"github.com/cypherium/cypher/rnet/network"
 )
 
-// The proof travels only over committee QUIC. All identifiers must match
-// the receiver's confirmed history before the verifier can be invoked.
+// Only an active member may send a proof over QUIC. Both active and standby
+// recipients must match every identifier against their own confirmed history.
 type qcAuditFrame struct {
 	Height    uint64
 	KeyHash   common.Hash
@@ -28,6 +28,33 @@ type qcAuditFrame struct {
 type auditJob struct {
 	frame qcAuditFrame
 	audit *pq.Audit
+}
+
+// Routing is live, but eligibility is fixed by the confirmed key. A missing
+// route must never turn a candidate or a previous committee into a recipient.
+func (n *netService) auditStandby(key *types.KeyBlock) *bftview.Committee {
+	if n.ex == nil || !n.kbc.Config().ExActive(key.NumberU64()) {
+		return nil
+	}
+	x, err := n.ex.group(key)
+	if err != nil || x == nil {
+		return nil
+	}
+	return x.Standby
+}
+
+func (n *netService) allowAudit(key *types.KeyBlock, cm *bftview.Committee, local, peer network.QUICIdentity, f *qcAuditFrame, outbound bool) bool {
+	if n.audit == nil || local.Public == peer.Public || f == nil || f.Height != key.NumberU64() ||
+		f.KeyHash != key.Hash() || len(f.Proof) == 0 || len(f.Proof) > pq.MaxAuditProof ||
+		!n.kbc.Config().RNetQUICActive(f.Height) || !n.kbc.Config().PQConsensusActive(f.Height, false) {
+		return false
+	}
+	from, to := peer, local
+	if outbound {
+		from, to = local, peer
+	}
+	return from.Address != "" && to.Address != "" && inRoster(cm, from, false) &&
+		(inRoster(cm, to, false) || inRoster(n.auditStandby(key), to, false))
 }
 
 func (n *netService) auditAt(height uint64) (*auditJob, error) {
@@ -105,6 +132,10 @@ type qcAuditor struct {
 	status QCAuditStatus
 	inbox  chan []byte
 	seen   map[string]bool
+
+	// Only the audit loop schedules standby sends. Cancel the previous
+	// fan-out before beginning a new job, even if an endpoint is offline.
+	stopStandby context.CancelFunc
 }
 
 func newQCAuditor() *qcAuditor {
@@ -150,6 +181,10 @@ func (a *qcAuditor) offer(sender string, f *qcAuditFrame) bool {
 }
 
 func (a *qcAuditor) begin(f qcAuditFrame) {
+	if a.stopStandby != nil {
+		a.stopStandby()
+		a.stopStandby = nil
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.status = QCAuditStatus{Height: f.Height, KeyHash: f.KeyHash, BlockHash: f.BlockHash, Statement: f.Statement, State: "waiting"}
@@ -197,21 +232,22 @@ func auditDelay(seat, size int) time.Duration {
 	}
 }
 
-// Proof delivery and its timeout are independent of every consensus timer.
-func (n *netService) auditProof(ctx context.Context, job *auditJob, seat int, delay time.Duration) ([]byte, string, error) {
+// A standby waits only for a peer proof of the current key. Only an active
+// member has a deadline for taking over proof generation.
+func (n *netService) auditProof(ctx context.Context, job *auditJob, seat int, delay time.Duration, standby bool) ([]byte, string, error) {
 	a := n.audit
-	if delay > 0 {
-		wait, cancel := context.WithTimeout(ctx, delay)
-		defer cancel()
-		for wait.Err() == nil {
+	if standby || delay > 0 {
+		wait := ctx
+		if !standby {
+			var cancel context.CancelFunc
+			wait, cancel = context.WithTimeout(ctx, delay)
+			defer cancel()
+		}
+		for wait.Err() == nil && n.kbc.CurrentBlock().Hash() == job.frame.KeyHash {
 			select {
 			case <-wait.Done():
 			case <-a.wake:
-				// A burst of key blocks can overtake a missing proof.
-				// Reconstruct it locally and continue from the cursor.
-				if n.kbc.CurrentBlock().Hash() != job.frame.KeyHash {
-					cancel()
-				}
+				// Recheck the head. Route refreshes can wake the same job.
 			case proof := <-a.inbox:
 				if err := job.audit.Verify(ctx, proof); err == nil {
 					return proof, "peer", nil
@@ -220,6 +256,9 @@ func (n *netService) auditProof(ctx context.Context, job *auditJob, seat int, de
 				a.status.Rejected++
 				a.mu.Unlock()
 			}
+		}
+		if standby {
+			return nil, "peer", ctx.Err()
 		}
 	}
 	source := "leader"
@@ -248,6 +287,10 @@ func (n *netService) distributeAudit(ctx context.Context, cm *bftview.Committee,
 		if i == seat || pq.Inactive(m.Public) {
 			continue
 		}
+		if m.Address == "" {
+			failed.Add(1)
+			continue
+		}
 		addr := m.Address
 		wg.Go(func() {
 			if err := n.sendQUIC(ctx, addr, f); err != nil {
@@ -260,6 +303,26 @@ func (n *netService) distributeAudit(ctx context.Context, cm *bftview.Committee,
 	}
 	wg.Wait()
 	return int(sent.Load()), int(failed.Load())
+}
+
+// Give the active roster priority on the shared bulk limiter. A slow
+// standby must never hold up publication or the next audit. StartStop
+// cancels and joins these sends along with the other mining workers.
+func (n *netService) distributeStandby(ctx context.Context, key *types.KeyBlock, frame qcAuditFrame) {
+	if n.quic == nil || n.kbc.CurrentBlock().Hash() != frame.KeyHash {
+		return
+	}
+	cm := n.auditStandby(key)
+	if cm == nil || len(cm.List) == 0 {
+		return
+	}
+	send, cancel := context.WithCancel(ctx)
+	n.audit.stopStandby = cancel
+	n.workers.Go(func() {
+		defer cancel()
+		sent, failed := n.distributeAudit(send, cm, -1, &frame)
+		log.Debug("Ex-Committee audit distribution", "height", frame.Height, "sent", sent, "failed", failed)
+	})
 }
 
 func (n *netService) auditKey(ctx context.Context, key *types.KeyBlock, local network.QUICIdentity) error {
@@ -276,9 +339,23 @@ func (n *netService) auditKey(ctx context.Context, key *types.KeyBlock, local ne
 	if cm.RlpHash() != key.CommitteeHash() {
 		return types.ErrInvalidCommittee
 	}
+	if local.Public == "" || pq.Inactive(local.Public) {
+		return nil
+	}
 	member, seat := cm.Get(local.Public, bftview.PublicKey)
-	if member == nil || local.Public == "" || pq.Inactive(local.Public) {
-		return nil // candidates and former members are not auditors
+	standby := member == nil
+	if standby {
+		if n.quic == nil || n.kbc.CurrentBlock().Hash() != hash {
+			return nil
+		}
+		ex := n.auditStandby(key)
+		if ex == nil {
+			return nil
+		}
+		member, seat = ex.Get(local.Public, bftview.PublicKey)
+		if member == nil {
+			return nil
+		}
 	}
 	if member.Address == "" || member.Address != local.Address {
 		// During synchronization the authenticated keys can arrive before
@@ -293,24 +370,27 @@ func (n *netService) auditKey(ctx context.Context, key *types.KeyBlock, local ne
 		return types.ErrUnknownAncestor
 	}
 	n.audit.begin(job.frame)
-	delay := auditDelay(seat, len(cm.List))
-	if n.quic == nil || n.kbc.CurrentBlock().Hash() != hash {
-		// No QUIC distribution for a historical key or KCP-only deployment.
-		delay = 0
+	var delay time.Duration
+	if !standby && n.quic != nil && n.kbc.CurrentBlock().Hash() == hash {
+		delay = auditDelay(seat, len(cm.List))
 	}
 	started := time.Now()
-	proof, source, err := n.auditProof(ctx, job, seat, delay)
+	proof, source, err := n.auditProof(ctx, job, seat, delay, standby)
 	if err != nil {
 		return err
+	}
+	if standby && proof == nil {
+		n.audit.finish("missed", source, 0, 0, 0)
+		return nil
 	}
 	if !n.canonicalAudit(job) {
 		return types.ErrUnknownAncestor
 	}
 	n.audit.finish("verified", source, len(proof), 0, 0)
-	log.Info("Verified zkSTARK QC", "height", h, "source", source, "bytes", len(proof), "elapsed", time.Since(started))
+	log.Info("Verified zkSTARK QC", "height", h, "source", source, "standby", standby, "bytes", len(proof), "elapsed", time.Since(started))
+	frame := job.frame
+	frame.Proof = proof
 	if source != "peer" {
-		frame := job.frame
-		frame.Proof = proof
 		sent, failed := n.distributeAudit(ctx, cm, seat, &frame)
 		n.audit.finish("verified", source, len(proof), sent, failed)
 		if sent > 0 {
@@ -319,7 +399,14 @@ func (n *netService) auditKey(ctx context.Context, key *types.KeyBlock, local ne
 	}
 	// Report persistence and relaying must not delay the committee's proof.
 	if reports := n.audit.reports; reports != nil && ctx.Err() == nil {
-		reports.publish(job.frame, seat, proof)
+		if standby {
+			reports.publish(job.frame, len(cm.List)+seat, proof, standbyReportDomain)
+		} else {
+			reports.publish(job.frame, seat, proof, reportDomain)
+		}
+	}
+	if source != "peer" && ctx.Err() == nil {
+		n.distributeStandby(ctx, key, frame)
 	}
 	return nil
 }

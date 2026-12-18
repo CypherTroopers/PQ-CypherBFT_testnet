@@ -1327,8 +1327,7 @@ func (s *netService) allowQUIC(id network.QUICIdentity, message network.Message,
 		return active && s.ex != nil && s.ex.allowed(head, local, id, f, outbound)
 	}
 	if f, ok := message.(*qcAuditFrame); ok {
-		return active && current && s.audit != nil && id.Public != local.Public && cfg.PQConsensusActive(h, false) &&
-			f.Height == h && f.KeyHash == head.Hash() && len(f.Proof) > 0 && len(f.Proof) <= pq.MaxAuditProof
+		return s.allowAudit(head, cm, local, id, f, outbound)
 	}
 	if _, heartbeat := message.(*heartBeatMsg); heartbeat {
 		return active && current
