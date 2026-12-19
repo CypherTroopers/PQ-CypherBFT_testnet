@@ -75,6 +75,7 @@ func (n *netService) canonicalAudit(j *auditJob) bool {
 // QCAuditStatus is local progress. It is never consumed by the pacemaker,
 // the voter, the importer or the committee selection code.
 type QCAuditStatus struct {
+	Audited   *int        `json:"audited,omitempty"`
 	Height    uint64      `json:"keyHeight"`
 	KeyHash   common.Hash `json:"keyHash"`
 	BlockHash common.Hash `json:"blockHash"`
@@ -174,6 +175,50 @@ func (a *qcAuditor) finish(state, source string, size, sent, failed int) {
 	a.inbox, a.seen = nil, nil
 }
 
+// A late proof may arrive while the next backup is already proving. Keep
+// the same bounded inbox and per-sender limit. Stop redundant work only
+// after local verification succeeds, and always join the child process.
+func (a *qcAuditor) proveBackup(ctx context.Context, audit *pq.Audit) ([]byte, string, error) {
+	a.mu.Lock()
+	a.status.State, a.status.Source = "proving", "backup"
+	inbox := a.inbox
+	a.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	var local []byte
+	var err error
+	wg.Go(func() {
+		local, err = audit.Prove(ctx)
+		cancel() // Interrupt any slower peer verification.
+	})
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+		case proof := <-inbox:
+			if a.verifyPeer(ctx, audit, proof) {
+				cancel()
+				wg.Wait()
+				return proof, "peer", nil
+			}
+		}
+	}
+	wg.Wait()
+	return local, "backup", err
+}
+
+func (a *qcAuditor) verifyPeer(ctx context.Context, audit *pq.Audit, proof []byte) bool {
+	if audit.Verify(ctx, proof) == nil {
+		return true
+	}
+	if ctx.Err() == nil {
+		a.mu.Lock()
+		a.status.Rejected++
+		a.mu.Unlock()
+	}
+	return false
+}
+
 // Start with the leader of the confirmed rotation. If no valid proof
 // arrives, give the next two members separate opportunities before
 // staggering the rest. No unavailable member can block a later one.
@@ -206,12 +251,9 @@ func (n *netService) auditProof(ctx context.Context, job *auditJob, seat int, de
 					cancel()
 				}
 			case proof := <-a.inbox:
-				if err := job.audit.Verify(ctx, proof); err == nil {
+				if a.verifyPeer(ctx, job.audit, proof) {
 					return proof, "peer", nil
 				}
-				a.mu.Lock()
-				a.status.Rejected++
-				a.mu.Unlock()
 			}
 		}
 	}
@@ -221,6 +263,9 @@ func (n *netService) auditProof(ctx context.Context, job *auditJob, seat int, de
 	}
 	if ctx.Err() != nil {
 		return nil, source, ctx.Err()
+	}
+	if delay > 0 && n.kbc.CurrentBlock().Hash() == job.frame.KeyHash {
+		return a.proveBackup(ctx, job.audit)
 	}
 	a.finish("proving", source, 0, 0, 0)
 	proof, err := job.audit.Prove(ctx)

@@ -8,13 +8,15 @@ pub const ALPHA: i64 = 190464;
 pub const ZMAX: i64 = (1 << 17) - 78 - 1;
 pub const N: usize = 256;
 pub const V: usize = 4 * N;
-// Public input: member count, signed Prepare digest, canonical QC commitment,
-// little-endian signer bitmap, and all ML-DSA-44 keys in committee order.
+// Public input, in order (see PQ/audit.go): committee size, Prepare digest,
+// SHA3-256 of the ML-DSA signatures, quorum, SHA3-256 of the entire Prepare
+// certificate, little-endian signer bitmap, and all ML-DSA-44 public keys.
+// The full hash also pins the directly checked BLS components in dual mode.
 // Inactive seats have a zero key and still count in the denominator.
 pub const PK: usize = 1312;
 pub const SIG: usize = 2420;
 pub const MAX_PROOF: usize = 10 << 20;
-pub const HEADER: usize = 4 + 64 + 32;
+pub const HEADER: usize = 4 + 64 + 32 + 4 + 32;
 pub const CONTEXT: &[u8] = b"Cypherium/CypherBFT/ML-DSA-44/vote/v1";
 
 pub fn member_count(input: &[u8]) -> Result<usize, String> {
@@ -129,8 +131,8 @@ impl Signer {
         }
     }
 }
-// This chain already stores the constituent signatures. Both processes
-// decode those exact bytes locally and commit to the same public schedule.
+// Native decoding is a witness-construction convenience only. The AIR also
+// enforces canonical encoding, ranges and the SHA3-256 certificate digest.
 #[derive(Clone)]
 pub struct Signature {
     pub challenge: [u8; 32],
@@ -172,15 +174,19 @@ impl Signature {
 }
 
 pub struct QcAir {
-    pub signatures: Vec<Signature>,
     pub signers: Vec<Signer>,
-    pub binding: [F; 32],
+    pub binding: [F; 48],
 }
 impl QcAir {
-    pub fn new(statement: &[u8], sigs: &[u8]) -> Result<Self, String> {
+    pub fn new(statement: &[u8]) -> Result<Self, String> {
         let members = member_count(statement)?;
         if statement.len() != public_len(members)? {
             return Err("invalid statement length".into());
+        }
+        let required = u32::from_be_bytes(statement[100..104].try_into().unwrap()) as usize;
+        // The authenticated historical roster may require a higher recovery quorum.
+        if required < (members + 1) * 2 / 3 || required > members {
+            return Err("invalid Prepare quorum".into());
         }
         let (mask, keys) = statement[HEADER..].split_at(members.div_ceil(8));
         if members % 8 != 0 && mask[mask.len() - 1] >> (members % 8) != 0 {
@@ -200,29 +206,28 @@ impl QcAir {
                 signers.push(Signer::new(pk, &statement[4..68], CONTEXT));
             }
         }
-        // Match hotstuff.CalcThreshold. Every selected vote gets its own lane.
-        if signers.len() < (members + 1) * 2 / 3 {
+        if signers.len() < required {
             return Err("insufficient signers".into());
         }
-        if sigs.len() != signers.len() * SIG {
-            return Err("wrong signature count".into());
-        }
-        let signatures = sigs
-            .chunks_exact(SIG)
-            .map(Signature::decode)
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut digest = [0; 64];
-        shake256(
-            &[b"Cypherium/CypherBFT/Plonky3/PrepareQC/v2", statement, sigs],
-            &mut digest,
-        );
-        let binding = std::array::from_fn(|i| {
-            F::from_u16(u16::from_le_bytes([digest[2 * i], digest[2 * i + 1]]))
-        });
-        Ok(Self {
-            signers,
-            signatures,
-            binding,
-        })
+        let binding = public_binding(statement);
+        Ok(Self { signers, binding })
     }
+}
+
+// Bind all public bytes into the transcript, plus 16 explicit u16 limbs
+// against the output of the certificate hash computed inside the AIR.
+pub fn public_binding(statement: &[u8]) -> [F; 48] {
+    let mut digest = [0; 64];
+    shake256(
+        &[b"Cypherium/CypherBFT/Plonky3/PrepareQC/v3", statement],
+        &mut digest,
+    );
+    std::array::from_fn(|i| {
+        let v = if i < 32 {
+            &digest[2 * i..]
+        } else {
+            &statement[68 + 2 * (i - 32)..]
+        };
+        F::from_u16(u16::from_le_bytes([v[0], v[1]]))
+    })
 }

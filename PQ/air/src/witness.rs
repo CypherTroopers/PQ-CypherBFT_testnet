@@ -186,7 +186,14 @@ fn trace_signer(
     Ok(())
 }
 
-pub fn build(air: &QcAir) -> Result<RowMajorMatrix<F>, String> {
+pub fn build(air: &QcAir, sigs: &[u8]) -> Result<RowMajorMatrix<F>, String> {
+    if sigs.len() != air.signers.len() * SIG {
+        return Err("wrong signature count".into());
+    }
+    let signatures = sigs
+        .chunks_exact(SIG)
+        .map(Signature::decode)
+        .collect::<Result<Vec<_>, _>>()?;
     let mut data = F::zero_vec(WIDTH * air.rows());
     // Each signer writes to disjoint rows. Indexed collect keeps Keccak
     // inputs in signer order, including both padding permutations.
@@ -195,7 +202,7 @@ pub fn build(air: &QcAir) -> Result<RowMajorMatrix<F>, String> {
         .enumerate()
         .map(|(s, lane)| {
             let mut inputs = Vec::with_capacity(PERMUTATIONS);
-            trace_signer(&air.signers[s], &air.signatures[s], lane, &mut inputs)?;
+            trace_signer(&air.signers[s], &signatures[s], lane, &mut inputs)?;
             Ok::<_, String>(inputs)
         })
         .collect::<Vec<_>>();
@@ -208,5 +215,6 @@ pub fn build(air: &QcAir) -> Result<RowMajorMatrix<F>, String> {
     data.par_chunks_exact_mut(WIDTH)
         .zip(keccak.values.par_chunks_exact(keccak.width))
         .for_each(|(dst, src)| Row::get_mut(dst).keccak.copy_from_slice(src));
+    certificate::populate(air, sigs, &signatures, &mut data)?;
     Ok(RowMajorMatrix::new(data, WIDTH))
 }

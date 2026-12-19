@@ -336,6 +336,7 @@ type RNetStatus struct {
 }
 
 type PQStatus struct {
+	Audited               *int           `json:"audited,omitempty"`
 	Transport             *RNetStatus    `json:"transport,omitempty"`
 	Audit                 *QCAuditStatus `json:"audit,omitempty"`
 	KeyHeight             uint64         `json:"keyHeight"`
@@ -434,7 +435,7 @@ func (api *pqEnrollmentAPI) pqStatusAt(head *types.KeyBlock) (*PQStatus, error) 
 		}
 	}
 	if s := api.backend.service; s != nil && s.netService != nil && s.netService.audit != nil {
-		status.Audit = s.netService.audit.snapshot()
+		status.Audit, status.Audited = s.netService.audit.statusAt(head)
 	}
 	status.Unregistered = status.CommitteeSize - status.Registered
 	status.RegistrationsComplete = status.Unregistered == 0

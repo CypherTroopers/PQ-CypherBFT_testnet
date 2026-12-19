@@ -28,7 +28,7 @@ import (
 // A report is an attestation of successful verification, never a vote or a
 // substitute for a proof. The reporter belongs to the confirmed new committee.
 // The QC it audited was signed by the voters of the preceding view.
-const reportDomain = "Cypherium/key-QC-audit/verified/ML-DSA-44/v1"
+const reportDomain = "Cypherium/key-QC-audit/verified/ML-DSA-44/v3"
 
 type auditResult struct {
 	Height     uint64
@@ -80,7 +80,7 @@ func (a *auditReports) close() {
 }
 
 func reportKey(hash common.Hash) []byte {
-	return append([]byte("cypher-audit-v1/"), hash[:]...)
+	return append([]byte("cypher-audit-v3/"), hash[:]...)
 }
 
 func (a *auditReports) digest(r auditResult) ([]byte, error) {
@@ -265,8 +265,8 @@ func (a *auditReports) accept(report *signedAudit, from *auditPeer) bool {
 	return true
 }
 
-// KeyAuditReports is called by the key-block RPC only. Never count the same
-// seat twice, or pool different proof digests to display a verified result.
+// KeyAuditReports is called by the key-block RPC only. A statement quorum
+// does not imply a quorum for any particular proof of that statement.
 func (b *ReconfigBackend) KeyAuditReports(key *types.KeyBlock) map[string]any {
 	if b.service == nil || b.service.netService == nil {
 		return nil
@@ -276,6 +276,37 @@ func (b *ReconfigBackend) KeyAuditReports(key *types.KeyBlock) map[string]any {
 		return nil
 	}
 	return audit.reports.summary(key)
+}
+
+type auditProofSummary struct {
+	ProofHash  common.Hash `json:"proofHash"`
+	ProofBytes uint32      `json:"proofBytes"`
+	State      string      `json:"state"`
+	Reports    int         `json:"reports"`
+	Seats      []int       `json:"seats"`
+}
+
+// statusAt keeps local prover progress separate from the signed audit count.
+// A Common node can receive reports without ever running a local prover.
+// Missing observations do not imply that nobody checked the statement.
+func (a *qcAuditor) statusAt(key *types.KeyBlock) (*QCAuditStatus, *int) {
+	local := a.snapshot()
+	reports := a.reports
+	if reports == nil || key == nil {
+		return local, nil
+	}
+	reports.mu.Lock()
+	defer reports.mu.Unlock()
+	set := reports.load(key.NumberU64(), key.Hash(), false)
+	if set == nil || len(set.reports) == 0 {
+		return local, nil
+	}
+	count := len(set.reports)
+	if local != nil && local.Height == set.frame.Height && local.KeyHash == set.frame.KeyHash &&
+		local.BlockHash == set.frame.BlockHash && local.Statement == set.frame.Statement {
+		local.Audited = &count
+	}
+	return local, &count
 }
 
 func (a *auditReports) summary(key *types.KeyBlock) map[string]any {
@@ -289,30 +320,51 @@ func (a *auditReports) summary(key *types.KeyBlock) map[string]any {
 		hash common.Hash
 		size uint32
 	}
+	// load and accept authenticate the exact canonical frame and its historical
+	// roster. Traverse it once in seat order, including after a cold reload.
+	seats := make([]int, 0, len(set.reports))
 	groups := make(map[proofID][]int)
-	var best proofID
-	for seat, msg := range set.reports {
-		id := proofID{msg.Result.ProofHash, msg.Result.ProofBytes}
-		groups[id] = append(groups[id], int(seat))
-		// Choose a deterministic group even if independent backups generated
-		// different proofs from the same signed statement.
-		tieBreak := bytes.Compare(id.hash[:], best.hash[:]) < 0 || (id.hash == best.hash && id.size < best.size)
-		if len(groups[id]) > len(groups[best]) || (len(groups[id]) == len(groups[best]) && tieBreak) {
-			best = id
+	for seat := range set.keys {
+		msg := set.reports[uint32(seat)]
+		if msg == nil {
+			continue
 		}
+		seats = append(seats, seat)
+		id := proofID{msg.Result.ProofHash, msg.Result.ProofBytes}
+		groups[id] = append(groups[id], seat)
 	}
-	seats := groups[best]
-	sort.Ints(seats)
 	threshold := hotstuff.CalcThreshold(len(set.keys))
-	state := "reported"
-	if len(seats) >= threshold {
-		state = "verified"
+	state := func(n int) string {
+		if n >= threshold {
+			return "verified"
+		}
+		return "reported"
 	}
+	proofs := make([]auditProofSummary, 0, len(groups))
+	for id, members := range groups {
+		proofs = append(proofs, auditProofSummary{
+			ProofHash: id.hash, ProofBytes: id.size, State: state(len(members)), Reports: len(members), Seats: members,
+		})
+	}
+	// Retain the previous deterministic choice of representative hash and size.
+	sort.Slice(proofs, func(i, j int) bool {
+		x, y := proofs[i], proofs[j]
+		if x.Reports != y.Reports {
+			return x.Reports > y.Reports
+		}
+		if x.ProofHash != y.ProofHash {
+			return bytes.Compare(x.ProofHash[:], y.ProofHash[:]) < 0
+		}
+		return x.ProofBytes < y.ProofBytes
+	})
 	return map[string]any{
+		// One authenticated seat per statement, even across different proofs.
+		// State and threshold remain available to older RPC consumers.
+		"audited":   len(set.reports),
 		"keyHeight": set.frame.Height, "keyHash": set.frame.KeyHash, "blockHash": set.frame.BlockHash,
-		"statement": set.frame.Statement, "state": state, "source": "committee",
-		"proofHash": best.hash, "proofBytes": best.size, "reports": len(seats), "seats": seats,
-		"committeeSize": len(set.keys), "threshold": threshold, "distinctProofs": len(groups),
+		"statement": set.frame.Statement, "state": state(len(seats)), "source": "committee",
+		"reports": len(seats), "seats": seats, "committeeSize": len(set.keys), "threshold": threshold,
+		"proofHash": proofs[0].ProofHash, "proofBytes": proofs[0].ProofBytes, "distinctProofs": len(proofs), "proofs": proofs,
 	}
 }
 
@@ -343,7 +395,7 @@ func (p *auditPeer) enqueue(r *signedAudit) {
 }
 
 func (a *auditReports) protocol(existing []p2p.Protocol) p2p.Protocol {
-	return p2p.Protocol{Name: "cyaudit", Version: 1, Length: 2, Run: func(peer *p2p.Peer, rw p2p.MsgReadWriter) error {
+	return p2p.Protocol{Name: "cyaudit", Version: 3, Length: 2, Run: func(peer *p2p.Peer, rw p2p.MsgReadWriter) error {
 		// Negotiating the auxiliary capability must not admit a peer that
 		// cannot also perform the regular chain handshake.
 		for _, cap := range peer.Caps() {

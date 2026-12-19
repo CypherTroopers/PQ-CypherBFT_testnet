@@ -6,21 +6,21 @@ use std::borrow::Borrow;
 // Give the upstream Keccak AIR exactly its own columns, with the same
 // transitions and constraint accumulator as the rest of the machine.
 #[derive(Clone)]
-struct Head<W>(W);
-impl<T, W: WindowAccess<T>> WindowAccess<T> for Head<W> {
+struct Head<W, const I: usize>(W);
+impl<T, W: WindowAccess<T>, const I: usize> WindowAccess<T> for Head<W, I> {
     fn current_slice(&self) -> &[T] {
-        &self.0.current_slice()[..NUM_KECCAK_COLS]
+        &self.0.current_slice()[I * NUM_KECCAK_COLS..(I + 1) * NUM_KECCAK_COLS]
     }
     fn next_slice(&self) -> &[T] {
-        &self.0.next_slice()[..NUM_KECCAK_COLS]
+        &self.0.next_slice()[I * NUM_KECCAK_COLS..(I + 1) * NUM_KECCAK_COLS]
     }
 }
-struct KeccakBuilder<'a, B>(&'a mut B);
-impl<B: AirBuilder> AirBuilder for KeccakBuilder<'_, B> {
+struct KeccakBuilder<'a, B, const I: usize>(&'a mut B);
+impl<B: AirBuilder, const I: usize> AirBuilder for KeccakBuilder<'_, B, I> {
     type F = B::F;
     type Var = B::Var;
     type Expr = B::Expr;
-    type MainWindow = Head<B::MainWindow>;
+    type MainWindow = Head<B::MainWindow, I>;
     type PreprocessedWindow = B::PreprocessedWindow;
     type PublicVar = B::PublicVar;
     type PeriodicVar = B::PeriodicVar;
@@ -39,12 +39,12 @@ impl<B: AirBuilder> AirBuilder for KeccakBuilder<'_, B> {
     fn is_transition(&self) -> Self::Expr {
         self.0.is_transition()
     }
-    fn assert_zero<I: Into<Self::Expr>>(&mut self, x: I) {
+    fn assert_zero<X: Into<Self::Expr>>(&mut self, x: X) {
         self.0.assert_zero(x)
     }
 }
 
-fn pack<B: AirBuilder<F = F>>(x: &[B::Var]) -> B::Expr {
+pub(crate) fn pack<B: AirBuilder<F = F>>(x: &[B::Var]) -> B::Expr {
     x.iter().rev().fold(B::Expr::ZERO, |a, &v| a.double() + v)
 }
 fn binary<B: AirBuilder<F = F>>(b: &mut B, x: &[B::Var]) -> B::Expr {
@@ -53,7 +53,7 @@ fn binary<B: AirBuilder<F = F>>(b: &mut B, x: &[B::Var]) -> B::Expr {
     }
     pack::<B>(x)
 }
-fn dot<B: AirBuilder<F = F>>(a: &[B::Var], x: &[B::Var]) -> B::Expr {
+pub(crate) fn dot<B: AirBuilder<F = F>>(a: &[B::Var], x: &[B::Var]) -> B::Expr {
     a.iter().zip(x).map(|(&l, &r)| l * r).sum()
 }
 
@@ -135,10 +135,12 @@ fn hash<B: AirBuilder<F = F>>(
         // Re-hash exactly the 32 challenge bytes under SHAKE256 to
         // obtain SampleInBall's sign and rejection stream.
         if limb < 16 {
-            b.when(p.constants.challenge)
-                .assert_eq(out, p.constants.seed[limb]);
-            b.when(p.constants.challenge)
-                .assert_eq(after, p.constants.seed[limb]);
+            b.when(p.constants.challenge).assert_eq(after, out);
+            if limb % 2 == 0 {
+                let hi = a.a_prime_prime_prime(y, x, k + 1);
+                b.when(p.constants.challenge)
+                    .assert_eq(out + hi * F::from_u32(65536), r.encoded[limb / 2]);
+            }
         } else {
             let pad = match limb {
                 16 => 31,
@@ -278,9 +280,7 @@ impl QcAir {
         let mut weight: B::Expr = r.weight.into();
         for (k, col) in r.coeff.iter().enumerate() {
             let z = r.ring[k * N];
-            b.when(p.flags.calculate).assert_eq(z, p.constants.z[k]);
-            b.when(p.flags.calculate)
-                .assert_eq(col.hint, p.constants.hints[k]);
+            // certificate::encoding links the checked ring and hint to the exact QC bytes.
             let lo = binary::<B>(b, &col.lower);
             let hi = binary::<B>(b, &col.upper);
             b.when(p.flags.calculate)
@@ -365,7 +365,9 @@ impl QcAir {
 
 impl<B: AirBuilder<F = F>> Air<B> for QcAir {
     fn eval(&self, b: &mut B) {
-        KeccakAir {}.eval(&mut KeccakBuilder(b));
+        KeccakAir {}.eval(&mut KeccakBuilder::<_, 0>(b));
+        KeccakAir {}.eval(&mut KeccakBuilder::<_, 1>(b));
+        KeccakAir {}.eval(&mut KeccakBuilder::<_, 2>(b));
         let main = b.main();
         let prep = b.preprocessed().clone();
         let p = &self.schedule(prep.current_slice());
@@ -384,6 +386,8 @@ impl<B: AirBuilder<F = F>> Air<B> for QcAir {
                 b.when(p.flags.same).assert_eq(a, c);
             }
         }
+        certificate::encoding(b, p, r, n);
+        certificate::sponge(b, p, r, n);
         hash::<B>(b, p, r, n);
         sample::<B>(b, p, r, n);
         self.ring::<B>(b, p, r, n);

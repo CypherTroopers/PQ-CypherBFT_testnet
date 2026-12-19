@@ -9,10 +9,11 @@ fn statement(n: usize, signers: usize) -> Vec<u8> {
     let mut public = vec![0; public_len(n).unwrap()];
     public[..4].copy_from_slice(&(n as u32).to_be_bytes());
     public[4..68].fill(7);
+    public[100..104].copy_from_slice(&(((n + 1) * 2 / 3) as u32).to_be_bytes());
     for i in n - signers..n {
-        public[100 + i / 8] |= 1 << (i % 8);
+        public[HEADER + i / 8] |= 1 << (i % 8);
     }
-    for (i, key) in public[100 + n.div_ceil(8)..]
+    for (i, key) in public[HEADER + n.div_ceil(8)..]
         .chunks_exact_mut(PK)
         .enumerate()
     {
@@ -26,38 +27,41 @@ fn dynamic_committee_lengths() {
     for members in [2, 3, 4, 7, 8, 10, 16, 21, 32, 33, 40] {
         let q = (members + 1) * 2 / 3;
         let public = statement(members, q);
-        // Encode z=0 with an empty hint for shape checks only.
-        let mut sig = [0u8; SIG];
-        for i in 0..V {
-            let at = i * 18 + 17;
-            sig[32 + at / 8] |= 1 << (at % 8);
-        }
-        let air = QcAir::new(&public, &sig.repeat(q)).unwrap();
+        let air = QcAir::new(&public).unwrap();
         assert_eq!(air.signers.len(), q);
         assert_eq!(air.rows(), (q * STRIDE).next_power_of_two());
-        assert!(QcAir::new(&statement(members, q - 1), &sig.repeat(q - 1)).is_err());
+        assert!(QcAir::new(&statement(members, q - 1)).is_err());
         assert_eq!(
-            QcAir::new(&statement(members, members), &sig.repeat(members))
+            QcAir::new(&statement(members, members))
                 .unwrap()
                 .signers
                 .len(),
             members
         );
     }
-    assert!(QcAir::new(&[], &[]).is_err());
+    // A strict recovery quorum can exceed the normal Prepare threshold.
+    let mut public = statement(21, 14);
+    for bad in [0u32, 13, 15, 22] {
+        public[100..104].copy_from_slice(&bad.to_be_bytes());
+        assert!(QcAir::new(&public).is_err());
+    }
+    let mut public = statement(21, 15);
+    public[100..104].copy_from_slice(&15u32.to_be_bytes());
+    assert_eq!(QcAir::new(&public).unwrap().signers.len(), 15);
+    assert!(QcAir::new(&[]).is_err());
     assert!(public_len(1).is_err());
     assert!(public_len(u32::MAX as usize).is_err());
 }
 
 fn fixture() -> (Vec<u8>, Vec<u8>) {
     let mut public = statement(MEMBERS, QUORUM);
-    let mut sigs = vec![];
+    let mut sigs = Vec::new();
     for i in 0..MEMBERS {
         let seed = [42 + i as u8; 32];
         let key = SigningKey::<MlDsa44>::from_seed(&seed.into());
-        let off = 101 + i * PK;
+        let off = HEADER + 1 + i * PK;
         public[off..off + PK].copy_from_slice(&key.verifying_key().encode());
-        if public[100] & (1 << i) != 0 {
+        if public[HEADER] & (1 << i) != 0 {
             let sig = key
                 .expanded_key()
                 .sign_deterministic(&public[4..68], CONTEXT)
@@ -65,6 +69,8 @@ fn fixture() -> (Vec<u8>, Vec<u8>) {
             sigs.extend_from_slice(&sig.encode());
         }
     }
+    public[68..100].copy_from_slice(&certificate::hash(&sigs));
+    public.copy_within(68..100, 104);
     (public, sigs)
 }
 
@@ -72,40 +78,40 @@ fn fixture() -> (Vec<u8>, Vec<u8>) {
 fn rejects_malformed_inputs() {
     let (mut public, mut sigs) = fixture();
     let canonical = sigs.clone();
-    assert!(QcAir::new(&public, &sigs[1..]).is_err());
+    assert!(witness::build(&QcAir::new(&public).unwrap(), &sigs[1..]).is_err());
     sigs[0] ^= 1;
-    assert!(QcAir::new(&public, &sigs)
-        .and_then(|air| witness::build(&air))
+    assert!(QcAir::new(&public)
+        .and_then(|air| witness::build(&air, &sigs))
         .is_err());
     sigs[0] ^= 1;
     sigs[2336..].fill(0);
     sigs[2336 + 79] = 1;
-    assert!(QcAir::new(&public, &sigs)
-        .and_then(|air| witness::build(&air))
+    assert!(QcAir::new(&public)
+        .and_then(|air| witness::build(&air, &sigs))
         .is_err());
     sigs[2336 + 79] = 0;
     sigs[2336 + 80..SIG].fill(2);
-    assert!(QcAir::new(&public, &sigs)
-        .and_then(|air| witness::build(&air))
+    assert!(QcAir::new(&public)
+        .and_then(|air| witness::build(&air, &sigs))
         .is_err());
-    sigs = canonical;
-    let original = public[100];
-    public[100] |= 0x80;
-    assert!(QcAir::new(&public, &sigs).is_err());
-    public[100] = original;
-    public.copy_within(101..101 + PK, 101 + PK);
-    assert!(QcAir::new(&public, &sigs).is_err());
-    public[101..101 + 2 * PK].fill(0);
-    assert!(QcAir::new(&public, &sigs).is_ok());
-    public[101 + 2 * PK..101 + 3 * PK].fill(0);
-    assert!(QcAir::new(&public, &sigs).is_err());
+    assert!(witness::build(&QcAir::new(&public).unwrap(), &canonical).is_ok());
+    let original = public[HEADER];
+    public[HEADER] |= 0x80;
+    assert!(QcAir::new(&public).is_err());
+    public[HEADER] = original;
+    public.copy_within(HEADER + 1..HEADER + 1 + PK, HEADER + 1 + PK);
+    assert!(QcAir::new(&public).is_err());
+    public[HEADER + 1..HEADER + 1 + 2 * PK].fill(0);
+    assert!(QcAir::new(&public).is_ok());
+    public[HEADER + 1 + 2 * PK..HEADER + 1 + 3 * PK].fill(0);
+    assert!(QcAir::new(&public).is_err());
 }
 
 #[test]
 fn trace_mutations() {
     let (public, sigs) = fixture();
-    let mut air = QcAir::new(&public, &sigs).unwrap();
-    let mut trace = witness::build(&air).unwrap();
+    let air = QcAir::new(&public).unwrap();
+    let mut trace = witness::build(&air, &sigs).unwrap();
     let report = check_all_constraints(&air, &trace, &air.binding, Some(1));
     assert!(report.is_ok(), "{:?}", report.failures);
     println!(
@@ -113,17 +119,11 @@ fn trace_mutations() {
         air.rows(),
         report.total_constraints_per_row
     );
-    // Change only the expected signature in the verifier's preprocessed
-    // columns, leaving the valid trace and transcript binding untouched.
-    air.signatures[0].z[19] += 1;
-    assert!(!check_all_constraints(&air, &trace, &air.binding, Some(1)).is_ok());
-    air.signatures[0].z[19] -= 1;
-    air.signatures[0].hints[1] ^= true;
-    assert!(!check_all_constraints(&air, &trace, &air.binding, Some(1)).is_ok());
-    air.signatures[0].hints[1] ^= true;
-    air.signatures[0].challenge[31] ^= 1;
-    assert!(!check_all_constraints(&air, &trace, &air.binding, Some(1)).is_ok());
-    air.signatures[0].challenge[31] ^= 1;
+    // Supply a different commitment with the same keys, digest and mask.
+    let mut other = public.clone();
+    other[99] ^= 1;
+    let wrong = QcAir::new(&other).unwrap();
+    assert!(!check_all_constraints(&wrong, &trace, &wrong.binding, Some(1)).is_ok());
     // Mutate the already-constructed trace, bypassing native witness checks.
     macro_rules! fault {
         ($t:expr, $($field:tt)+) => {{
@@ -134,6 +134,21 @@ fn trace_mutations() {
         }}
     }
     fault!(0, choice[0]);
+    fault!(STRIDE - 1, state[0][65]);
+    fault!(STRIDE - 1, state[1][79]);
+    fault!(STRIDE, tail[33]);
+    fault!(STRIDE + 2, message[1]);
+    fault!(STRIDE + 3, message[998]);
+    fault!(STRIDE + 5, message[81]);
+    fault!(STRIDE + 6, message[88]);
+    fault!(STRIDE + 10, midway[94]);
+    fault!(FIRST_COEFF, hint_cursor[0][0]);
+    fault!(FIRST_COEFF + 125, hint_cursor[1][72]);
+    fault!(Z_PHASE, message[0]);
+    fault!(Z_PHASE + 240, message[1151]);
+    fault!(QUORUM * STRIDE - 1, state[1][15]);
+    fault!(STRIDE * 2 - 1, hint_bytes[83]);
+    fault!(STRIDE * 2 - 1, encoded[604]);
     fault!(3, ball[17]);
     fault!(23, message[HALO + 7]);
     fault!(48, message[5]);
@@ -210,13 +225,15 @@ fn nist_sigver() {
             };
             // A vector describes a single signature. Replicate the same
             // operation across the five lanes only in this unit test.
-            let accepted = Signature::decode(&sig).is_ok_and(|signature| {
+            let accepted = Signature::decode(&sig).is_ok_and(|_| {
+                let sigs = sig.repeat(QUORUM);
+                let mut public = statement(MEMBERS, QUORUM);
+                public[68..100].copy_from_slice(&certificate::hash(&sigs));
                 let air = QcAir {
                     signers: std::iter::repeat_with(make_key).take(QUORUM).collect(),
-                    signatures: vec![signature; QUORUM],
-                    binding: [F::ZERO; 32],
+                    binding: public_binding(&public),
                 };
-                witness::build(&air).is_ok_and(|trace| {
+                witness::build(&air, &sigs).is_ok_and(|trace| {
                     check_all_constraints(&air, &trace, &air.binding, Some(1)).is_ok()
                 })
             });
@@ -239,8 +256,8 @@ fn nist_sigver() {
 #[ignore = "generates a real proof and requires several GiB of RAM"]
 fn invalid_trace_proof_is_rejected() {
     let (public, sigs) = fixture();
-    let air = QcAir::new(&public, &sigs).unwrap();
-    let mut trace = witness::build(&air).unwrap();
+    let air = QcAir::new(&public).unwrap();
+    let mut trace = witness::build(&air, &sigs).unwrap();
     // Change the same packed register throughout a lane. The copy
     // constraints still hold but its hash and ring anchors must fail.
     for row in trace
@@ -251,18 +268,12 @@ fn invalid_trace_proof_is_rejected() {
     {
         Row::get_mut(row).words[34] += F::ONE;
     }
-    let (pp, vk) =
-        setup_preprocessed::<Config, _>(&config(StdRng::from_seed([0; 32])), &air, air.log_rows())
-            .unwrap()
-            .unwrap();
-    let cfg = config(rand::make_rng());
-    let proof = prove_with_preprocessed(&cfg, &air, trace, &air.binding, Some(&pp)).unwrap();
-    assert!(verify_with_preprocessed(&cfg, &air, &proof, &air.binding, Some(&vk)).is_err());
+    require_bad_proof_rejected(&air, trace);
 }
 
 #[test]
 fn alignment_and_sizes() {
-    assert_eq!(WIDTH, 6597);
+    assert_eq!(WIDTH, 13210);
     assert_eq!((STRIDE, FIRST_COEFF, OVERLAP), (264, 8, 248));
     for (count, rows) in [
         (3, 1024),
@@ -288,8 +299,8 @@ fn alignment_and_sizes() {
 #[test]
 fn rate_boundaries_are_bound_on_both_sides() {
     let (public, sigs) = fixture();
-    let air = QcAir::new(&public, &sigs).unwrap();
-    let mut trace = witness::build(&air).unwrap();
+    let air = QcAir::new(&public).unwrap();
+    let mut trace = witness::build(&air, &sigs).unwrap();
     let mut boundaries = vec![];
     for g in 0..GROUPS {
         let bit = 512 + g * PACK_BITS;
@@ -324,17 +335,17 @@ fn rate_boundaries_are_bound_on_both_sides() {
 #[test]
 fn parallel_trace_is_deterministic() {
     let (public, sigs) = fixture();
-    let air = QcAir::new(&public, &sigs).unwrap();
-    let one = witness::build(&air).unwrap();
-    let two = witness::build(&air).unwrap();
+    let air = QcAir::new(&public).unwrap();
+    let one = witness::build(&air, &sigs).unwrap();
+    let two = witness::build(&air, &sigs).unwrap();
     assert!(one.values == two.values);
 }
 
 #[test]
 fn relocated_rate_bits_are_bound() {
     let (public, sigs) = fixture();
-    let air = QcAir::new(&public, &sigs).unwrap();
-    let mut trace = witness::build(&air).unwrap();
+    let air = QcAir::new(&public).unwrap();
+    let mut trace = witness::build(&air, &sigs).unwrap();
     for block in 1..7 {
         let start = block * 24 * WIDTH;
         for pos in [0, BITS - 1] {
@@ -350,4 +361,187 @@ fn relocated_rate_bits_are_bound() {
             flip(&mut trace.values);
         }
     }
+}
+
+// Consume real prover work on a trace built outside the usual validation path.
+// Recompute the public binding first, so a transcript mismatch alone cannot
+// cause rejection. A native decoder refusing bad bytes is insufficient.
+#[cfg(not(debug_assertions))]
+fn require_bad_proof_rejected(air: &QcAir, trace: p3_matrix::dense::RowMajorMatrix<F>) {
+    let (pp, vk) =
+        setup_preprocessed::<Config, _>(&config(StdRng::from_seed([0; 32])), air, air.log_rows())
+            .unwrap()
+            .unwrap();
+    let cfg = config(rand::make_rng());
+    let proof = prove_with_preprocessed(&cfg, air, trace, &air.binding, Some(&pp)).unwrap();
+    assert!(verify_with_preprocessed(&cfg, air, &proof, &air.binding, Some(&vk)).is_err());
+}
+
+#[test]
+#[cfg(not(debug_assertions))]
+#[ignore = "generates a real proof and requires several GiB of RAM"]
+fn reject_wrong_commitment_even_with_rebound_transcript() {
+    let (mut public, sigs) = fixture();
+    let air = QcAir::new(&public).unwrap();
+    let trace = witness::build(&air, &sigs).unwrap();
+    public[68 + 14] ^= 4;
+    let wrong = QcAir::new(&public).unwrap();
+    assert!(!check_all_constraints(&wrong, &trace, &wrong.binding, Some(1)).is_ok());
+    require_bad_proof_rejected(&wrong, trace);
+}
+
+#[test]
+#[cfg(not(debug_assertions))]
+#[ignore = "generates a real proof and requires several GiB of RAM"]
+fn reject_rehashed_noncanonical_hint() {
+    let (mut public, mut sigs) = fixture();
+    let air = QcAir::new(&public).unwrap();
+    let mut trace = witness::build(&air, &sigs).unwrap();
+    let decoded: Vec<_> = sigs
+        .chunks_exact(SIG)
+        .map(|s| Signature::decode(s).unwrap())
+        .collect();
+    let i = sigs.chunks_exact(SIG).position(|s| s[2419] < 80).unwrap();
+    sigs[i * SIG + 2336 + 79] = 0x7f;
+    public[68..100].copy_from_slice(&certificate::hash(&sigs));
+    let wrong = QcAir::new(&public).unwrap();
+    assert!(Signature::decode(&sigs[i * SIG..(i + 1) * SIG]).is_err());
+    // Prove with deliberately malformed wire padding, fully recomputed
+    // SHA3-256 rows and an otherwise valid ML-DSA verification trace.
+    certificate::populate(&wrong, &sigs, &decoded, &mut trace.values).unwrap();
+    assert!(!check_all_constraints(&wrong, &trace, &wrong.binding, Some(1)).is_ok());
+    require_bad_proof_rejected(&wrong, trace);
+}
+
+#[test]
+fn check_reencoded_witness_regions() {
+    let (public, sigs) = fixture();
+    let air = QcAir::new(&public).unwrap();
+    let mut trace = witness::build(&air, &sigs).unwrap();
+    let decoded: Vec<_> = sigs
+        .chunks_exact(SIG)
+        .map(|s| Signature::decode(s).unwrap())
+        .collect();
+    let mut changed = 0;
+    for pos in [
+        0,
+        31,
+        32,
+        33,
+        135,
+        136,
+        607,
+        608,
+        1184,
+        1760,
+        2335,
+        2336,
+        2415,
+        2416,
+        SIG - 1,
+        SIG,
+        SIG + 32,
+        QUORUM * SIG - 85,
+        QUORUM * SIG - 5,
+    ] {
+        let mut bad = sigs.clone();
+        bad[pos] ^= 1;
+        let mut modified = public.clone();
+        modified[68..100].copy_from_slice(&certificate::hash(&bad));
+        let other = QcAir::new(&modified).unwrap();
+        // Keep the valid ring and its hints, but update the serialization
+        // and every downstream hash. Use the original cursor trajectory.
+        if (pos % SIG) >= 2416 {
+            // Endpoints are tested against the original counters below.
+            for row in trace.values.chunks_exact_mut(WIDTH) {
+                Row::get_mut(row).hint_cursor = [[F::ZERO; 81]; 4];
+            }
+        }
+        certificate::populate(&other, &bad, &decoded, &mut trace.values).unwrap();
+        assert!(
+            !check_all_constraints(&other, &trace, &other.binding, Some(1)).is_ok(),
+            "position {pos}"
+        );
+        changed += 1;
+        if (pos % SIG) >= 2416 {
+            for row in trace.values.chunks_exact_mut(WIDTH) {
+                Row::get_mut(row).hint_cursor = [[F::ZERO; 81]; 4];
+            }
+            certificate::populate(&air, &sigs, &decoded, &mut trace.values).unwrap();
+        }
+    }
+    certificate::populate(&air, &sigs, &decoded, &mut trace.values).unwrap();
+    assert!(check_all_constraints(&air, &trace, &air.binding, Some(1)).is_ok());
+    eprintln!("recomputed SHA3-256 for {changed} altered encodings, all rejected");
+}
+
+#[test]
+fn public_schedule_covers_all_offsets_and_padding() {
+    let mut offsets = std::collections::BTreeSet::new();
+    for count in 1..=68 {
+        // Independent, position-labelled words. Check every position exactly
+        // once, including tail carry, 19th slot and the extra padding block.
+        let mut all = vec![];
+        for s in 0..count {
+            let mut selected = 0;
+            let mut advances = [0; 2];
+            for t in 0..STRIDE {
+                let mut row = vec![F::ZERO; Constants::<F>::WIDTH];
+                let p = Constants::get_mut(&mut row);
+                certificate::schedule(p, s, t, count);
+                for k in 0..2 {
+                    if p.advance[k] == F::ONE {
+                        advances[k] += 1;
+                    }
+                }
+                let Some(slot) = p.slot.iter().position(|&x| x == F::ONE) else {
+                    continue;
+                };
+                let d = p.shift.iter().position(|&x| x == F::ONE).unwrap();
+                offsets.insert(d);
+                let mut chunk = [F::ZERO; RATE_WORDS];
+                for k in 0..RATE_WORDS {
+                    let rel = slot * RATE_WORDS + k;
+                    let rel = if k + d >= RATE_WORDS {
+                        rel as isize - RATE_WORDS as isize
+                    } else {
+                        rel as isize
+                    };
+                    let value = if rel >= SIG_WORDS as isize {
+                        F::ZERO
+                    } else {
+                        F::from_usize((s as isize * SIG_WORDS as isize + rel + 1) as usize)
+                    };
+                    chunk[(d + k) % RATE_WORDS] = value + p.padding[k];
+                }
+                let dest = (s * SIG_WORDS / RATE_WORDS + slot) * RATE_WORDS;
+                all.resize(all.len().max(dest + RATE_WORDS), F::ZERO);
+                all[dest..dest + RATE_WORDS].copy_from_slice(&chunk);
+                selected += 1;
+            }
+            assert_eq!(selected, advances[0] + advances[1]);
+            assert_eq!(advances[0], BANK_SPLIT);
+            assert!(advances[1] < PERMUTATIONS);
+        }
+        let mut target: Vec<_> = (1..=count * SIG_WORDS).map(F::from_usize).collect();
+        target.push(F::from_u32(6));
+        target.resize(target.len().div_ceil(RATE_WORDS) * RATE_WORDS, F::ZERO);
+        *target.last_mut().unwrap() += F::from_u32(1 << 31);
+        assert!(all == target, "bad framing for {count} signatures");
+    }
+    assert_eq!(offsets.len(), 34);
+}
+
+#[test]
+fn symbolic_bound() {
+    use p3_air::symbolic::{get_max_constraint_degree, AirLayout};
+    let (public, _sigs) = fixture();
+    let air = QcAir::new(&public).unwrap();
+    let layout = AirLayout::from_air(&air);
+    let bound = get_max_constraint_degree::<F, _>(&air, layout, air.rows());
+    println!(
+        "symbolic max degree={bound}, public inputs={}, preprocessed columns={}, main columns={}",
+        layout.num_public_values, layout.preprocessed_width, layout.main_width
+    );
+    assert!(bound <= 8);
 }

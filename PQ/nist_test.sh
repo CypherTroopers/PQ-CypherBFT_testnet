@@ -382,9 +382,9 @@ def render(done):
         "The release-only `tests::invalid_trace_proof_is_rejected` creates a proof from a corrupted trace and "
         "checks rejection. Separately, `Audit.Prove` runs the compiled Plonky3 worker and a mandatory self-check. "
         "`Audit.Verify` runs in a fresh process. The mutation test flips one bit without changing the proof length, "
-        "requires worker rejection and verifies the unchanged proof again. Audit input includes the original signatures. "
+        "requires worker rejection and verifies the unchanged proof again. Only the prover receives the ML-DSA signatures. The independent v3 verifier receives public inputs and the proof. "
         "The binding test submits the same proof with a second valid QC over the same message and signer set. "
-        "Changing one randomized signature must invalidate the proof.",
+        "A different randomized signature or signer bitmap must invalidate the proof.",
         compare(PROOF),
         "## Performance observations",
         "Timings do not affect conformance. Go averages cover 100 operations each on disposable data. "
@@ -421,8 +421,12 @@ try:
         download()
         direct_vectors()
         standard_tests()
-        for test in ("dynamic_committee_lengths","rejects_malformed_inputs","trace_mutations","nist_sigver","invalid_trace_proof_is_rejected"):
-            rust_test(test,ignored=test in ("nist_sigver","invalid_trace_proof_is_rejected"))
+        for test in ("dynamic_committee_lengths","rejects_malformed_inputs","trace_mutations",
+                     "check_reencoded_witness_regions","public_schedule_covers_all_offsets_and_padding"):
+            rust_test(test)
+        for test in ("nist_sigver","invalid_trace_proof_is_rejected",
+                     "reject_wrong_commitment_even_with_rebound_transcript","reject_rehashed_noncanonical_hint"):
+            rust_test(test,ignored=True)
         integration()
     finished = True
 except (Exception,KeyboardInterrupt) as exc:

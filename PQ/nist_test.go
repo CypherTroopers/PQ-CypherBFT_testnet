@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"crypto/mldsa"
 	"crypto/rand"
+	"crypto/sha3"
 	"errors"
 	"fmt"
 	"math/big"
@@ -336,10 +337,27 @@ func checkCommittee(t *testing.T, n, q int) {
 	copy(second, fresh)
 	otherAudit, err := voters.PrepareAudit(msg, second, mask, q)
 	requireOK(t, err)
-	checkProof(t, audit, otherAudit)
+	commitment := sha3.Sum256(cert)
+	public, err := voters.PreparePublicAudit(msg, commitment, mask, q)
+	requireOK(t, err)
+	if len(public.witness) != 0 || !bytes.Equal(public.statement, audit.statement) ||
+		len(public.statement) != 4+64+32+4+32+len(mask)+n*mldsa.MLDSA44PublicKeySize || public.ID() != audit.ID() {
+		t.Fatal("detached verifier input differs from canonical public data")
+	}
+	for _, m := range [][]byte{fewer, padding, mask[:len(mask)-1], append(bytes.Clone(mask), 0)} {
+		if _, err := voters.PreparePublicAudit(msg, commitment, m, q); err == nil {
+			t.Fatal("malformed or insufficient detached signer mask accepted")
+		}
+	}
+	if _, err := voters.PreparePublicAudit(msg, commitment, mask, q-1); err == nil {
+		t.Fatal("detached quorum downgrade accepted")
+	}
+	wrong, err := voters.PreparePublicAudit(msg, commitment, wrongSeat, q)
+	requireOK(t, err)
+	checkProof(t, audit, public, otherAudit, wrong)
 }
 
-func checkProof(t *testing.T, audit, other *Audit) {
+func checkProof(t *testing.T, audit, public, other, wrong *Audit) {
 	var proof []byte
 	if !t.Run("proof_generate", func(t *testing.T) {
 		// Read the worker duration before the mandatory self-check. No
@@ -370,7 +388,7 @@ func checkProof(t *testing.T, audit, other *Audit) {
 	}
 	if !t.Run("proof_verify", func(t *testing.T) {
 		started := time.Now()
-		requireOK(t, audit.Verify(t.Context(), proof))
+		requireOK(t, public.Verify(t.Context(), proof))
 		t.Logf("MEASURE proof_verify_ns %d", time.Since(started).Nanoseconds())
 	}) {
 		return
@@ -383,7 +401,7 @@ func checkProof(t *testing.T, audit, other *Audit) {
 			t.Fatalf("expected verifier rejection (exit 1), got %v", err)
 		}
 		// Timeouts, missing workers and crashes must never pass as rejections.
-		requireOK(t, audit.Verify(t.Context(), proof))
+		requireOK(t, public.Verify(t.Context(), proof))
 	}
 	t.Run("proof_tamper", func(t *testing.T) {
 		reject(t, audit, corrupt(proof))
@@ -393,5 +411,6 @@ func checkProof(t *testing.T, audit, other *Audit) {
 			t.Fatal("two distinct certificates produced the same audit ID")
 		}
 		reject(t, other, proof)
+		reject(t, wrong, proof)
 	})
 }

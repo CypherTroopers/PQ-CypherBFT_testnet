@@ -15,6 +15,16 @@ pub const GROUPS: usize = V / PACK;
 pub const HALO: usize = 32;
 const _: () = assert!(STRIDE == 264 && STRIDE > DRAWS && STRIDE <= DRAWS + N);
 const _: () = assert!(N % PACK == 0 && PACK_BITS == 48 && BITS == 1088);
+// The two extra Keccak banks process one continuous SHA3-256 stream,
+// including blocks that straddle two signatures. No per-signature padding.
+pub const RATE_WORDS: usize = RATE / 4;
+pub const SIG_WORDS: usize = SIG / 4;
+pub const HASH_SLOTS: usize = 19;
+pub const BANK_SPLIT: usize = 9;
+pub const Z_PHASE: usize = FIRST_COEFF + 1;
+pub const LOAD_PHASES: [usize; 2] = [2, 5];
+const _: () = assert!(SIG_WORDS == 605 && RATE_WORDS == 34 && SIG % 4 == 0);
+const _: () = assert!(HASH_SLOTS - BANK_SPLIT < PERMUTATIONS && BANK_SPLIT < PERMUTATIONS);
 pub const FIRST_COEFF: usize = STRIDE - N;
 // Table 3 of FIPS 204 requires an XOF limit of at least 221 bytes.
 // Use 8 sign bytes + 256 draws, spanning two SHAKE256 rate blocks.
@@ -43,9 +53,14 @@ pub struct Constants<T> {
     pub challenge: T,
     pub sample: T,
     pub mu: [T; 32],
-    pub seed: [T; 16],
-    pub z: [T; 4],
-    pub hints: [T; 4],
+    pub z_groups: [T; 16],
+    pub load: [T; 2],
+    pub advance: [T; 2],
+    pub slot: [T; HASH_SLOTS],
+    pub shift: [T; RATE_WORDS],
+    pub padding: [T; RATE_WORDS],
+    pub more: T,
+    pub done: T,
 }
 #[repr(C)]
 pub struct Coeff<T> {
@@ -66,6 +81,13 @@ pub struct Coeff<T> {
 #[repr(C)]
 pub struct Row<T> {
     pub keccak: [T; NUM_KECCAK_COLS],
+    pub cert_keccak: [[T; NUM_KECCAK_COLS]; 2],
+    pub state: [[T; 100]; 2],
+    pub midway: [T; 100],
+    pub tail: [T; RATE_WORDS],
+    pub encoded: [T; SIG_WORDS],
+    pub hint_bytes: [T; 84],
+    pub hint_cursor: [[T; 81]; 4],
     // At a chain transition the next row holds the old rate bits.
     pub message: [T; BITS + 2 * HALO],
     pub words: [T; GROUPS],
@@ -183,21 +205,7 @@ impl BaseAir<F> for QcAir {
                     p.absorb[t / 24 + 1] = F::ONE;
                     p.chain = F::ONE;
                 }
-                // The verifier reconstructs all three signature components
-                // from the exact selected entries in the finalized QC.
-                let sig = &self.signatures[s];
-                if t == 167 {
-                    for (dst, b) in p.seed.iter_mut().zip(sig.challenge.chunks_exact(2)) {
-                        *dst = F::from_u16(u16::from_le_bytes(b.try_into().unwrap()));
-                    }
-                }
-                if t >= FIRST_COEFF {
-                    for k in 0..4 {
-                        let j = k * N + t - FIRST_COEFF;
-                        p.z[k] = F::from_i64(sig.z[j]);
-                        p.hints[k] = F::from_bool(sig.hints[j]);
-                    }
-                }
+                certificate::schedule(p, s, t, self.signers.len());
                 p.challenge = F::from_bool(t == 167);
                 p.sample = F::from_bool(t == 191);
             }

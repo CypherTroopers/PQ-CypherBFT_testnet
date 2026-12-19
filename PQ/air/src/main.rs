@@ -1,3 +1,4 @@
+mod certificate;
 mod constraints;
 mod layout;
 mod statement;
@@ -39,7 +40,7 @@ type Extension = BinomialExtensionField<F, 2>;
 type Challenger = SerializingChallenger64<F, HashChallenger<u8, Keccak256Hash, 32>>;
 type Pcs = HidingFriPcs<F, Radix2DitParallel<F>, Mmcs, ExtensionMmcs<F, Extension, Mmcs>, StdRng>;
 type Config = StarkConfig<Pcs, Extension, Challenger>;
-const VERIFIED: &[u8] = b"CypherBFT/Plonky3/v2/verified\n";
+const VERIFIED: &[u8] = b"CypherBFT/Plonky3/v3/verified\n";
 
 fn config(salts: StdRng) -> Config {
     let h = Hash::new(KeccakF);
@@ -62,29 +63,27 @@ fn run() -> Result<(), String> {
     if !matches!(mode.as_str(), "prove" | "verify") || std::env::args().len() != 2 {
         return Err("unknown operation".into());
     }
-    // The local caller reconstructs the statement from the canonical block.
+    // The caller supplies an authenticated public statement.
     // The worker has no signing, wallet, network or file access interface.
     let mut input = vec![];
     std::io::stdin()
         .lock()
-        .take((3 * MAX_PROOF + 1) as u64)
+        .take((public_len(MAX_PROOF / PK)? + MAX_PROOF + 1) as u64)
         .read_to_end(&mut input)
         .map_err(|e| e.to_string())?;
     let members = member_count(&input)?;
     let size = public_len(members)?;
     let (public, rest) = input.split_at_checked(size).ok_or("short QC statement")?;
-    let count: usize = public[HEADER..HEADER + members.div_ceil(8)]
-        .iter()
-        .map(|b| b.count_ones() as usize)
-        .sum();
-    let (sigs, body) = rest
-        .split_at_checked(count * SIG)
-        .ok_or("short certificate")?;
-    if sigs.len() > MAX_PROOF || body.len() > MAX_PROOF || (mode == "prove") != body.is_empty() {
+    // The ML-DSA signature stream is accepted only by the prover. The verifier parses
+    // public data followed immediately by one canonical proof.
+    if rest.is_empty() || rest.len() > MAX_PROOF {
         return Err("invalid length".into());
     }
     let start = Instant::now();
-    let air = QcAir::new(public, sigs)?;
+    let air = QcAir::new(public)?;
+    if mode == "prove" && rest.len() != air.signers.len() * SIG {
+        return Err("wrong signature count".into());
+    }
     // Only the verifier-reconstructed public schedule uses reproducible
     // Merkle salts. Never pass this configuration to the private prover.
     let (pp, vk) =
@@ -94,7 +93,7 @@ fn run() -> Result<(), String> {
     let cfg = config(rand::make_rng());
     match mode.as_str() {
         "prove" => {
-            let trace = witness::build(&air)?;
+            let trace = witness::build(&air, rest)?;
             let prepared = start.elapsed();
             let proof = prove_with_preprocessed(&cfg, &air, trace, &air.binding, Some(&pp))
                 .map_err(|e| format!("prover failed: {e:?}"))?;
@@ -114,6 +113,7 @@ fn run() -> Result<(), String> {
             );
         }
         "verify" => {
+            let body = rest;
             let (proof, remaining) =
                 postcard::take_from_bytes::<Proof<Config>>(body).map_err(|e| e.to_string())?;
             let fri = &proof.opening_proof.1;
