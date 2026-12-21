@@ -294,7 +294,7 @@ func TestEthSignedChainSync(t *testing.T) {
 	if err := bls.Init(bls.CurveFp254BNb); err != nil {
 		t.Fatal(err)
 	}
-	cfg := *params.MainnetChainConfig
+	cfg := *params.LegacyMainnetChainConfig
 	cfg.GenCommittee = make(params.GenesisCommittee)
 	var keys [4]bls.SecretKey
 	for i := range keys {

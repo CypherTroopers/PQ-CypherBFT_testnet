@@ -1,6 +1,24 @@
 {
   "config": {
-    "chainId": 16166,
+    "chainId": 1616666,
+    "homesteadBlock": 0,
+    "eip150Block": 0,
+    "eip155Block": 0,
+    "eip158Block": 0,
+    "byzantiumBlock": 0,
+    "constantinopleBlock": 0,
+    "petersburgBlock": 0,
+    "istanbulBlock": 0,
+    "muirGlacierBlock": 0,
+    "eip2565Block": 0,
+    "fixedTransferBlock": 0,
+    "berlinBlock": 0,
+    "londonBlock": 0,
+    "shanghaiBlock": 0,
+    "cancunBlock": 0,
+    "pragueBlock": 0,
+    "osakaBlock": 0,
+    "ethash": {},
     "committee":{
       "0": {
         "coinbase": "7cb40ba4a764d646100c5a9c058791b26ffbf96e",

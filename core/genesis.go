@@ -36,6 +36,8 @@ import (
 	"github.com/cypherium/cypher/params"
 	"github.com/cypherium/cypher/rlp"
 	"github.com/cypherium/cypher/trie"
+
+	ethparams "github.com/ethereum/go-ethereum/params"
 )
 
 //go:generate gencodec -type Genesis -field-override genesisSpecMarshaling -out gen_genesis.go
@@ -183,12 +185,13 @@ func SetupGenesisBlock(db ethdb.Database, genesis *Genesis) (*params.ChainConfig
 	}
 	// Get the existing chain configuration.
 	storedcfg := rawdb.ReadChainConfig(db, stored)
-	if storedcfg == nil && genesis == nil && stored == params.MainnetGenesisHash {
-		return params.MainnetChainConfig, stored, errors.New("missing stored chain ID for Cypherium genesis")
-	}
+	known := stored == params.MainnetGenesisHash || stored == params.LegacyMainnetGenesisHash
 	newcfg := genesis.configOrDefault(stored)
+	if storedcfg == nil && genesis == nil && known {
+		return newcfg, stored, errors.New("missing stored chain ID for Cypherium genesis")
+	}
 	if genesis == nil && storedcfg != nil {
-		if params.IsCypheriumMainnet(storedcfg, stored) {
+		if known && storedcfg.ChainID != nil && storedcfg.ChainID.Cmp(newcfg.ChainID) == 0 {
 			newcfg.GenCommittee = storedcfg.GenCommittee
 			newcfg.TransactionSizeLimit = storedcfg.TransactionSizeLimit
 		} else {
@@ -250,11 +253,16 @@ func SetupGenesisBlock(db ethdb.Database, genesis *Genesis) (*params.ChainConfig
 
 func (g *Genesis) configOrDefault(ghash common.Hash) *params.ChainConfig {
 	switch {
-	case ghash == params.MainnetGenesisHash && (g == nil || params.IsCypheriumMainnet(g.Config, ghash)):
-		// The distributed genesis contains the committee but no fork blocks.
-		// Use the same execution schedule at init and on subsequent starts.
+	case ghash == params.MainnetGenesisHash || ghash == params.LegacyMainnetGenesisHash:
+		// Apply the built-in schedule only to the matching genesis and ID.
 		cfg := *params.MainnetChainConfig
+		if ghash == params.LegacyMainnetGenesisHash {
+			cfg = *params.LegacyMainnetChainConfig
+		}
 		if g != nil {
+			if g.Config == nil || g.Config.ChainID == nil || g.Config.ChainID.Cmp(cfg.ChainID) != 0 {
+				return g.Config
+			}
 			cfg.GenCommittee = g.Config.GenCommittee
 			cfg.TransactionSizeLimit = g.Config.TransactionSizeLimit
 		}
@@ -289,6 +297,12 @@ func (g *Genesis) ToBlock(db ethdb.Database) *types.Block {
 			statedb.SetState(addr, key, value)
 		}
 	}
+	// A fork at zero has no transition block to install the EIP-2935 contract.
+	if g.Config != nil && g.Config.IsPrague(new(big.Int)) {
+		addr := common.Address(ethparams.HistoryStorageAddress)
+		statedb.SetNonce(addr, 1)
+		statedb.SetCode(addr, ethparams.HistoryStorageCode)
+	}
 	root := statedb.IntermediateRoot(false)
 	head := &types.Header{
 		Number:     new(big.Int).SetUint64(g.Number),
@@ -302,6 +316,9 @@ func (g *Genesis) ToBlock(db ethdb.Database) *types.Block {
 		MixDigest:  g.Mixhash,
 		Coinbase:   g.Coinbase,
 		Root:       root,
+	}
+	if g.Config != nil && g.Config.IsLondon(head.Number) {
+		head.BaseFee = big.NewInt(ethparams.InitialBaseFee)
 	}
 	if g.GasLimit == 0 {
 		head.GasLimit = params.GenesisGasLimit

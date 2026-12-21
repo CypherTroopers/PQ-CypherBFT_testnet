@@ -8,13 +8,13 @@ import (
 )
 
 func TestMainnetForkHistory(t *testing.T) {
-	if MainnetChainConfig.ChainID.Cmp(big.NewInt(16166)) != 0 {
-		t.Fatalf("chain ID mismatch: have %s, want 16166", MainnetChainConfig.ChainID)
+	if LegacyMainnetChainConfig.ChainID.Cmp(big.NewInt(16166)) != 0 {
+		t.Fatalf("chain ID mismatch: have %s, want 16166", LegacyMainnetChainConfig.ChainID)
 	}
-	if MainnetChainConfig.DAOForkBlock != nil || MainnetChainConfig.DAOForkSupport {
-		t.Fatalf("DAO fork must remain disabled: block=%v support=%t", MainnetChainConfig.DAOForkBlock, MainnetChainConfig.DAOForkSupport)
+	if LegacyMainnetChainConfig.DAOForkBlock != nil || LegacyMainnetChainConfig.DAOForkSupport {
+		t.Fatalf("DAO fork must remain disabled: block=%v support=%t", LegacyMainnetChainConfig.DAOForkBlock, LegacyMainnetChainConfig.DAOForkSupport)
 	}
-	if err := MainnetChainConfig.CheckConfigForkOrder(); err != nil {
+	if err := LegacyMainnetChainConfig.CheckConfigForkOrder(); err != nil {
 		t.Fatalf("invalid fork order: %v", err)
 	}
 	for _, test := range []struct {
@@ -27,46 +27,46 @@ func TestMainnetForkHistory(t *testing.T) {
 	} {
 		number := big.NewInt(test.block)
 		checks := map[string]bool{
-			"Homestead":      MainnetChainConfig.IsHomestead(number),
-			"EIP150":         MainnetChainConfig.IsEIP150(number),
-			"EIP155":         MainnetChainConfig.IsEIP155(number),
-			"EIP158":         MainnetChainConfig.IsEIP158(number),
-			"Byzantium":      MainnetChainConfig.IsByzantium(number),
-			"Constantinople": MainnetChainConfig.IsConstantinople(number),
-			"Petersburg":     MainnetChainConfig.IsPetersburg(number),
-			"Istanbul":       MainnetChainConfig.IsIstanbul(number),
-			"MuirGlacier":    MainnetChainConfig.IsMuirGlacier(number),
+			"Homestead":      LegacyMainnetChainConfig.IsHomestead(number),
+			"EIP150":         LegacyMainnetChainConfig.IsEIP150(number),
+			"EIP155":         LegacyMainnetChainConfig.IsEIP155(number),
+			"EIP158":         LegacyMainnetChainConfig.IsEIP158(number),
+			"Byzantium":      LegacyMainnetChainConfig.IsByzantium(number),
+			"Constantinople": LegacyMainnetChainConfig.IsConstantinople(number),
+			"Petersburg":     LegacyMainnetChainConfig.IsPetersburg(number),
+			"Istanbul":       LegacyMainnetChainConfig.IsIstanbul(number),
+			"MuirGlacier":    LegacyMainnetChainConfig.IsMuirGlacier(number),
 		}
 		for fork, active := range checks {
 			if active != test.active {
 				t.Errorf("%s at block %d: have %t, want %t", fork, test.block, active, test.active)
 			}
 		}
-		if MainnetChainConfig.IsDAOFork(number) {
+		if LegacyMainnetChainConfig.IsDAOFork(number) {
 			t.Errorf("DAO fork unexpectedly active at block %d", test.block)
 		}
 	}
 	wantEIP150Hash := common.HexToHash("0x37865ef3c30acc4149e8dd8d0668451c675dd8426039eeec0d7398f26861708e")
-	if MainnetChainConfig.EIP150Hash != wantEIP150Hash {
-		t.Fatalf("EIP150 hash mismatch: have %s, want %s", MainnetChainConfig.EIP150Hash, wantEIP150Hash)
+	if LegacyMainnetChainConfig.EIP150Hash != wantEIP150Hash {
+		t.Fatalf("EIP150 hash mismatch: have %s, want %s", LegacyMainnetChainConfig.EIP150Hash, wantEIP150Hash)
 	}
 }
 
 func TestIsCypheriumMainnet(t *testing.T) {
-	if !IsCypheriumMainnet(MainnetChainConfig, MainnetGenesisHash) {
+	if !IsCypheriumMainnet(LegacyMainnetChainConfig, LegacyMainnetGenesisHash) {
 		t.Fatal("mainnet identity rejected")
 	}
-	otherConfig := *MainnetChainConfig
+	otherConfig := *LegacyMainnetChainConfig
 	otherConfig.ChainID = big.NewInt(1)
-	if IsCypheriumMainnet(&otherConfig, MainnetGenesisHash) {
+	if IsCypheriumMainnet(&otherConfig, LegacyMainnetGenesisHash) {
 		t.Fatal("mainnet rule leaked to another chain ID")
 	}
-	otherGenesis := MainnetGenesisHash
+	otherGenesis := LegacyMainnetGenesisHash
 	otherGenesis[31] ^= 1
-	if IsCypheriumMainnet(MainnetChainConfig, otherGenesis) {
+	if IsCypheriumMainnet(LegacyMainnetChainConfig, otherGenesis) {
 		t.Fatal("mainnet rule leaked to another genesis")
 	}
-	if IsCypheriumMainnet(nil, MainnetGenesisHash) {
+	if IsCypheriumMainnet(nil, LegacyMainnetGenesisHash) {
 		t.Fatal("nil config identified as mainnet")
 	}
 }

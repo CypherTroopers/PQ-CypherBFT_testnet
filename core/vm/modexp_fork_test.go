@@ -46,7 +46,7 @@ func TestModExpForkVectors(t *testing.T) {
 				{399999, costs[0]}, {400000, costs[1]}, {400001, costs[1]},
 				{182530, costs[0]}, // Re-check the historical rules after running the new ones.
 			} {
-				env := NewEVM(Context{BlockNumber: big.NewInt(tc.height)}, nil, params.MainnetChainConfig, Config{})
+				env := NewEVM(Context{BlockNumber: big.NewInt(tc.height)}, nil, params.LegacyMainnetChainConfig, Config{})
 				p, ok := env.precompile(common.HexToAddress("0x05"))
 				if !ok || p.RequiredGas(input) != tc.cost {
 					t.Fatalf("incorrect MODEXP price at height %d, want %d", tc.height, tc.cost)

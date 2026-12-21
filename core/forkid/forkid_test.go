@@ -28,7 +28,7 @@ import (
 )
 
 // The inherited EIP-2124 vectors below describe Ethereum mainnet, not the
-// Cypherium chain exposed as params.MainnetChainConfig by this repository.
+// Cypherium chain exposed as params.LegacyMainnetChainConfig by this repository.
 // Keep the reference network explicit so Cypherium mainnet can evolve without
 // invalidating the upstream protocol vectors.
 var ethereumMainnetConfig = &params.ChainConfig{
@@ -292,7 +292,7 @@ func TestEncoding(t *testing.T) {
 }
 
 func TestCypheriumMainnetLegacyWireID(t *testing.T) {
-	legacyConfig := *params.MainnetChainConfig
+	legacyConfig := *params.LegacyMainnetChainConfig
 	legacyConfig.EIP2565Block = nil
 	legacyConfig.FixedTransferBlock = nil
 	legacyConfig.BerlinBlock = nil
@@ -305,15 +305,15 @@ func TestCypheriumMainnetLegacyWireID(t *testing.T) {
 
 	want := ID{Hash: checksumToBytes(0x5705bf8f), Next: 0}
 	for _, head := range []uint64{0, 182529, 182530, 341814} {
-		if have := newIDForChain(&legacyConfig, params.MainnetGenesisHash, head); have != want {
+		if have := newIDForChain(&legacyConfig, params.LegacyMainnetGenesisHash, head); have != want {
 			t.Fatalf("head %d: fork ID mismatch: have %x, want %x", head, have, want)
 		}
 	}
-	filter := newFilterForChain(&legacyConfig, params.MainnetGenesisHash, func() uint64 { return 341814 })
+	filter := newFilterForChain(&legacyConfig, params.LegacyMainnetGenesisHash, func() uint64 { return 341814 })
 	if err := filter(want); err != nil {
 		t.Fatalf("legacy mainnet fork ID rejected: %v", err)
 	}
-	real := newID(&legacyConfig, params.MainnetGenesisHash, 341814)
+	real := newID(&legacyConfig, params.LegacyMainnetGenesisHash, 341814)
 	wantReal := ID{Hash: checksumToBytes(0x14482c7b), Next: 0}
 	if real != wantReal {
 		t.Fatalf("reconstructed mainnet fork ID mismatch: have %x, want %x", real, wantReal)
@@ -325,22 +325,22 @@ func TestCypheriumMainnetLegacyWireID(t *testing.T) {
 		t.Fatal("unrelated fork ID accepted")
 	}
 
-	otherGenesis := params.MainnetGenesisHash
+	otherGenesis := params.LegacyMainnetGenesisHash
 	otherGenesis[31] ^= 1
-	if have := newIDForChain(params.MainnetChainConfig, otherGenesis, 0); have.Next != 182530 {
+	if have := newIDForChain(params.LegacyMainnetChainConfig, otherGenesis, 0); have.Next != 182530 {
 		t.Fatalf("legacy override leaked to another genesis: next fork have %d, want 182530", have.Next)
 	}
 	// This is an in-memory negative test only: prove the 16166 compatibility
 	// rule cannot leak to a different chain ID. No node is started with 16167.
-	otherChain := *params.MainnetChainConfig
+	otherChain := *params.LegacyMainnetChainConfig
 	otherChain.ChainID = big.NewInt(16167)
-	if have := newIDForChain(&otherChain, params.MainnetGenesisHash, 0); have.Next != 182530 {
+	if have := newIDForChain(&otherChain, params.LegacyMainnetGenesisHash, 0); have.Next != 182530 {
 		t.Fatalf("legacy override leaked to another chain ID: next fork have %d, want 182530", have.Next)
 	}
 }
 
 func TestCypheriumEIP2565WireID(t *testing.T) {
-	cfg, genesis := params.MainnetChainConfig, params.MainnetGenesisHash
+	cfg, genesis := params.LegacyMainnetChainConfig, params.LegacyMainnetGenesisHash
 	legacy := *cfg
 	legacy.EIP2565Block = nil
 	legacy.FixedTransferBlock = nil
@@ -378,7 +378,7 @@ func TestCypheriumEIP2565WireID(t *testing.T) {
 }
 
 func TestCypheriumForkIDsThroughOsaka(t *testing.T) {
-	cfg, genesis := params.MainnetChainConfig, params.MainnetGenesisHash
+	cfg, genesis := params.LegacyMainnetChainConfig, params.LegacyMainnetGenesisHash
 	head := uint64(400099)
 	filter := newFilterForChain(cfg, genesis, func() uint64 { return head })
 	previous := ID{Hash: checksumToBytes(0xb376bd4d), Next: 420000}

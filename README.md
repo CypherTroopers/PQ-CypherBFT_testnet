@@ -12,7 +12,7 @@ The module requires [Go 1.27.5](https://go.dev/dl/) or newer. With
 `GOTOOLCHAIN=auto`, run `go version` in the repository to select the required
 toolchain before building. By default, the node advertises eth/66–69 and
 negotiates the highest version shared with each peer on connection. Restart all
-nodes with the updated binary. Keep `--networkid 16166` for this network.
+nodes with the updated binary. Use `--networkid 1616666` for Newchain.
 Old eth/63–64 peers cannot connect to the default configuration.
 
 Discovery v4 and v5 share the P2P UDP port by default. Allow inbound
@@ -22,13 +22,12 @@ each. Check the advertised IP and port with `admin.nodeInfo.enode`.
 The `cypher` flags `--discovery.v4=false` and `--discovery.v5=false`
 disable individual discovery protocols. `--nodiscover` disables both.
 
-On chain 16166, EIP-2565 and fixed-price transfers start at transaction block
-400000. The EVM then upgrades every 100 transaction blocks through Berlin
-(400100), London (400200), Shanghai (400300), Cancun (400400), Prague (400500)
-and Osaka (400600). Blob transactions and Amsterdam remain disabled.
-Update all nodes before block 400000. A database using the previous schedule
-with Berlin at 420000 can adopt this schedule through head 400099. From 400100
-onward, the client rejects that schedule change to protect imported history.
+Newchain uses chain ID 1616666. Initialize a fresh data directory with the
+bundled `genesis.json`. All scheduled execution upgrades through Osaka,
+including EIP-2565 and fixed-price transfers, are active at block 0.
+Genesis includes the London base fee and the Prague history contract.
+Blob transactions and Amsterdam remain disabled. The old 16166 database
+and its checkpoints belong to a different chain.
 
 CypherBFT validator builds
 --
@@ -126,7 +125,7 @@ Download repository
     ```
  #### 2. Open the terminal and clone repository:
  ```
-  git clone --branch save16166 --single-branch https://github.com/CypherTroopers/PQ-CypherBFT_testnet.git cypher
+  git clone --branch Newchain --single-branch https://github.com/CypherTroopers/PQ-CypherBFT_testnet.git cypher
   cd cypher
   ls
   make cypher
@@ -142,7 +141,7 @@ Tips:according to you system,please copy `./crypto/bls/lib/yoursystem/*` to `./c
  ```
  #### run node
  ```
-./build/bin/cypher --datadir chaindbname --networkid 16166 --syncmode full
+./build/bin/cypher --datadir chaindbname --networkid 1616666 --syncmode full
  ```
  #### start up parameters help
     
@@ -168,7 +167,7 @@ Tips:according to you system,please copy `./crypto/bls/lib/yoursystem/*` to `./c
    * `--rnetport` Committee consensus port(default: `7100`)
    * `--verbosity` Output log level,max value is 6(default: `4`)
    * `--datadir` Data directory for the databases and keystore
-   * `--networkid` Network identifier (16166 for mainnet)
+   * `--networkid` Network identifier (1616666 for Newchain)
    * `--datadir` Blockchain garbage collection mode ("full", "archive") (default: "full")
    * `--bootnodes`  The first time a node connects to the network it uses one of the predefined bootnodes. Through these bootnodes a node can join the network and find other nodes.
    * `--mine`  Enable mining	

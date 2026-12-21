@@ -397,7 +397,7 @@ func checkLeaderTimeouts(t *testing.T, s *Service) {
 }
 
 func exerciseEnrollment(t *testing.T, n int) {
-	cfg := *params.MainnetChainConfig
+	cfg := *params.LegacyMainnetChainConfig
 	lateRegistration := n == 4 || n == 21
 	if lateRegistration {
 		// Also exercise modern ECDSA transactions and status receipts.

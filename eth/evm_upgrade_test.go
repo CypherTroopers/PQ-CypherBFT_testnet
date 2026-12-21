@@ -24,7 +24,7 @@ import (
 )
 
 func TestPendingExecutionAtEIP2565(t *testing.T) {
-	cfg := params.MainnetChainConfig
+	cfg := params.LegacyMainnetChainConfig
 	for _, height := range []int64{399998, 399999, 400000} {
 		parent := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(height)})
 		header := pendingExecutionHeader(parent, cfg)
@@ -54,17 +54,17 @@ func (b *forkEstimateBackend) StateAndHeaderByNumberOrHash(_ context.Context, re
 	}
 	st.AddBalance(common.Address{}, big.NewInt(1e18))
 	if n, ok := ref.Number(); ok && n == rpc.PendingBlockNumber {
-		return st, pendingExecutionHeader(b.parent, params.MainnetChainConfig), nil
+		return st, pendingExecutionHeader(b.parent, params.LegacyMainnetChainConfig), nil
 	}
 	return st, b.parent.Header(), nil
 }
 
-func (b *forkEstimateBackend) ChainConfig() *params.ChainConfig { return params.MainnetChainConfig }
+func (b *forkEstimateBackend) ChainConfig() *params.ChainConfig { return params.LegacyMainnetChainConfig }
 func (b *forkEstimateBackend) CurrentBlock() *types.Block       { return b.parent }
 
 func (b *forkEstimateBackend) GetEVM(_ context.Context, msg core.Message, st *state.StateDB, h *types.Header) (*vm.EVM, func() error, error) {
 	ctx := core.NewEVMContext(msg, h, nil, &h.Coinbase)
-	return vm.NewEVM(ctx, st, params.MainnetChainConfig, vm.Config{}), func() error { return nil }, nil
+	return vm.NewEVM(ctx, st, params.LegacyMainnetChainConfig, vm.Config{}), func() error { return nil }, nil
 }
 
 func TestPendingExecutionGasEstimate(t *testing.T) {

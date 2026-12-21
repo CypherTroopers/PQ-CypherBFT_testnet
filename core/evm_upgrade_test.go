@@ -20,6 +20,7 @@ import (
 	"github.com/cypherium/cypher/core/vm"
 	"github.com/cypherium/cypher/crypto"
 	"github.com/cypherium/cypher/params"
+	"github.com/cypherium/cypher/reconfig/bftview"
 	"github.com/cypherium/cypher/rlp"
 	"github.com/cypherium/cypher/trie"
 
@@ -38,13 +39,92 @@ func TestMainnetEVMUpgradeConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	var g Genesis
+	var key GenesisKey
 	if err := json.Unmarshal(data, &g); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &key); err != nil {
 		t.Fatal(err)
 	}
 	db := rawdb.NewMemoryDatabase()
 	defer db.Close()
+	defer bftview.SetCommitteeConfig(nil, nil, nil)
+	check := func(c *params.ChainConfig) {
+		t.Helper()
+		if c == nil || c.ChainID == nil || c.ChainID.Cmp(big.NewInt(1616666)) != 0 || c.Ethash == nil ||
+			c.BlobBlock != nil || c.AmsterdamBlock != nil || c.DAOForkBlock != nil || c.CheckConfigForkOrder() != nil {
+			t.Fatalf("unexpected Newchain config %v", c)
+		}
+		for _, fork := range []*big.Int{c.HomesteadBlock, c.EIP150Block, c.EIP155Block, c.EIP158Block,
+			c.ByzantiumBlock, c.ConstantinopleBlock, c.PetersburgBlock, c.IstanbulBlock, c.MuirGlacierBlock,
+			c.EIP2565Block, c.FixedTransferBlock, c.BerlinBlock, c.LondonBlock, c.ShanghaiBlock,
+			c.CancunBlock, c.PragueBlock, c.OsakaBlock} {
+			if fork == nil || fork.Sign() != 0 {
+				t.Fatalf("expected all scheduled upgrades at genesis, got %v", c)
+			}
+		}
+	}
+	check(params.MainnetChainConfig)
+	for _, spec := range []*Genesis{&g, &g, nil} {
+		var keySpec *GenesisKey
+		if spec != nil {
+			keySpec = &key
+		}
+		kcfg, _, err := SetupGenesisKeyBlock(db, keySpec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(kcfg)
+		cfg, hash, err := SetupGenesisBlock(db, spec)
+		if err != nil || hash != params.MainnetGenesisHash || params.IsCypheriumMainnet(cfg, hash) || params.TrustedCheckpoints[hash] != nil {
+			t.Fatalf("unexpected genesis %s, err %v", hash.Hex(), err)
+		}
+		check(cfg)
+		check(rawdb.ReadChainConfig(db, hash))
+	}
+	key.Config.ChainID = big.NewInt(16166)
+	if _, _, err := SetupGenesisKeyBlock(db, &key); err == nil {
+		t.Fatal("re-initialization changed the key chain ID")
+	}
+	check(rawdb.ReadChainConfig(db, rawdb.ReadKeyBlockHash(db, 0)))
+	parent := rawdb.ReadHeader(db, params.MainnetGenesisHash, 0)
+	if parent == nil || parent.BaseFee == nil || parent.BaseFee.Uint64() != ethparams.InitialBaseFee {
+		t.Fatal("missing London genesis fee")
+	}
+	st, err := state.New(parent.Root, state.NewDatabase(db), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := common.Address(ethparams.HistoryStorageAddress)
+	if st.GetNonce(addr) != 1 || !bytes.Equal(st.GetCode(addr), ethparams.HistoryStorageCode) {
+		t.Fatal("missing Prague history contract")
+	}
+	child := &types.Header{Number: big.NewInt(1), ParentHash: parent.Hash(), Time: parent.Time + 1, GasLimit: parent.GasLimit, Difficulty: parent.Difficulty}
+	child.SetExecutionFees(g.Config, parent)
+	if err := child.VerifyExecutionFees(g.Config, parent); err != nil {
+		t.Fatal(err)
+	}
+	PrepareExecutionState(g.Config, child, st)
+	if st.GetState(addr, common.Hash{}) != parent.Hash() {
+		t.Fatal("first block did not record the genesis hash")
+	}
+}
+
+func TestLegacyMainnetEVMUpgradeConfig(t *testing.T) {
+	data, err := os.ReadFile("../genesis.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var g Genesis
+	if err := json.Unmarshal(data, &g); err != nil {
+		t.Fatal(err)
+	}
+	// The original 16166 JSON carried just the ID and committee.
+	g.Config = &params.ChainConfig{ChainID: big.NewInt(16166), GenCommittee: g.Config.GenCommittee}
+	db := rawdb.NewMemoryDatabase()
+	defer db.Close()
 	cfg, hash, err := SetupGenesisBlock(db, &g)
-	if err != nil || hash != params.MainnetGenesisHash || !params.IsCypheriumMainnet(cfg, hash) {
+	if err != nil || hash != params.LegacyMainnetGenesisHash || !params.IsCypheriumMainnet(cfg, hash) {
 		t.Fatalf("init: %v, %v", hash, err)
 	}
 	check := func(c *params.ChainConfig) {
@@ -65,7 +145,7 @@ func TestMainnetEVMUpgradeConfig(t *testing.T) {
 	check(cfg)
 	check(rawdb.ReadChainConfig(db, hash))
 	// Simulate a database from a node built before the upgrade.
-	old := *params.MainnetChainConfig
+	old := *params.LegacyMainnetChainConfig
 	old.EIP2565Block, old.FixedTransferBlock = nil, nil
 	old.BerlinBlock, old.LondonBlock, old.ShanghaiBlock = nil, nil, nil
 	old.CancunBlock, old.PragueBlock, old.OsakaBlock = nil, nil, nil
@@ -130,7 +210,7 @@ func TestMainnetEVMUpgradeConfig(t *testing.T) {
 }
 
 func TestMainnetEVMUpgradeBlockExecution(t *testing.T) {
-	cfg := params.MainnetChainConfig
+	cfg := params.LegacyMainnetChainConfig
 	engine := ethash.NewNormal()
 	defer engine.Close()
 	bc := &BlockChain{chainConfig: cfg, engine: engine}
@@ -280,7 +360,7 @@ func TestExecutionOpcodeBoundaries(t *testing.T) {
 				st.Finalise(true)
 				msg := types.NewMessage(common.Address{}, &addr, 0, new(big.Int), 100000, new(big.Int), nil, false)
 				ctx := NewEVMContext(msg, h, nil, &h.Coinbase)
-				m := vm.NewEVM(ctx, st, params.MainnetChainConfig, vm.Config{})
+				m := vm.NewEVM(ctx, st, params.LegacyMainnetChainConfig, vm.Config{})
 				r, err := ApplyMessage(m, msg, new(GasPool).AddGas(h.GasLimit))
 				if err != nil {
 					t.Fatal(height, err)
@@ -298,7 +378,7 @@ func TestExecutionOpcodeBoundaries(t *testing.T) {
 }
 
 func TestContractCreationReceiptRecovery(t *testing.T) {
-	cfg := params.MainnetChainConfig
+	cfg := params.LegacyMainnetChainConfig
 	key, err := crypto.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
@@ -364,7 +444,7 @@ func TestTypedExecution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := params.MainnetChainConfig
+	cfg := params.LegacyMainnetChainConfig
 	from := crypto.PubkeyToAddress(key.PublicKey)
 	to := ethcommon.HexToAddress("0x1234")
 	id := uint256.MustFromBig(cfg.ChainID)
@@ -506,7 +586,7 @@ func TestTypedExecution(t *testing.T) {
 }
 
 func TestExecutionRevertsAndGas(t *testing.T) {
-	cfg := params.MainnetChainConfig
+	cfg := params.LegacyMainnetChainConfig
 	contract := common.HexToAddress("0x7000")
 	run := func(st *state.StateDB, n int64, code string, data []byte, gas uint64) (*ExecutionResult, error) {
 		st.SetCode(contract, common.FromHex(code))
@@ -562,7 +642,7 @@ func TestExecutionRevertsAndGas(t *testing.T) {
 }
 
 func TestExecutionConsensusLimits(t *testing.T) {
-	cfg := params.MainnetChainConfig
+	cfg := params.LegacyMainnetChainConfig
 	if cfg.AmsterdamBlock != nil || cfg.IsAmsterdam(big.NewInt(1<<50)) || cfg.ExecutionConfig(big.NewInt(1<<50)).AmsterdamTime != nil {
 		t.Fatal("Amsterdam must be disabled")
 	}
@@ -675,7 +755,7 @@ func TestExecutionPrecompilesAndTrace(t *testing.T) {
 		st := executionState(t)
 		h := executionHeader(n)
 		trace := vm.NewStructLogger(nil)
-		env := vm.NewEVM(vm.Context{BlockNumber: h.Number, GasPrice: new(big.Int), Difficulty: h.Difficulty}, st, params.MainnetChainConfig, vm.Config{Tracer: trace, Debug: true})
+		env := vm.NewEVM(vm.Context{BlockNumber: h.Number, GasPrice: new(big.Int), Difficulty: h.Difficulty}, st, params.LegacyMainnetChainConfig, vm.Config{Tracer: trace, Debug: true})
 		call := func(to string, in []byte) ([]byte, error) {
 			out, _, err := env.Call(vm.AccountRef(common.Address{}), common.HexToAddress(to), in, 1000000, new(big.Int))
 			return out, err
@@ -729,7 +809,7 @@ func TestExecutionForksKeepPoW(t *testing.T) {
 }
 
 func TestExecutionEmptyKeyBlocks(t *testing.T) {
-	cfg := params.MainnetChainConfig
+	cfg := params.LegacyMainnetChainConfig
 	engine := ethash.NewNormal()
 	bc := &BlockChain{chainConfig: cfg, engine: engine}
 	builder, verifier := executionState(t), executionState(t)
@@ -782,7 +862,7 @@ func TestExecutionEmptyKeyBlocks(t *testing.T) {
 // vm/instructions/__init__.py. 0xfe is deliberately invalid. The PoW meaning
 // of 0x44 and the new instructions' return values are tested separately.
 func TestExecutionOpcodeSpace(t *testing.T) {
-	cfg := params.MainnetChainConfig
+	cfg := params.LegacyMainnetChainConfig
 	addr := common.HexToAddress("0x8001")
 	for _, height := range []int64{399999, 400000, 400099, 400100, 400199, 400200, 400299, 400300, 400399, 400400, 400499, 400500, 400599, 400600, 400601} {
 		h := executionHeader(height)
@@ -859,7 +939,7 @@ func TestExecutionOpcodeSpace(t *testing.T) {
 // Check signed price enforcement and settlement independently. A contract
 // containing only STOP also consumes 21,000 gas but keeps dynamic pricing.
 func TestExecutionTransferFeeAccounting(t *testing.T) {
-	cfg := params.MainnetChainConfig
+	cfg := params.LegacyMainnetChainConfig
 	key, err := crypto.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
@@ -965,7 +1045,7 @@ func TestExecutionTransferFeeAccounting(t *testing.T) {
 }
 
 func TestExecutionTransferActivation(t *testing.T) {
-	cfg := params.MainnetChainConfig
+	cfg := params.LegacyMainnetChainConfig
 	key, err := crypto.GenerateKey()
 	if err != nil {
 		t.Fatal(err)

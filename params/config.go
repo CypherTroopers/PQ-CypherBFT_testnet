@@ -30,11 +30,12 @@ import (
 
 // Genesis hashes to enforce below configs on.
 var (
-	MainnetGenesisHash = common.HexToHash("0xe8186a2e15328b38547348dec5d25b051bc1d17681c66b8c8ac15c06afa223c6") //Chenged
-	RopstenGenesisHash = common.HexToHash("0x1d2bc30c28ad041bc4e426dfe92327d5dff58d442d671106e32309d4e374bd85")
-	RinkebyGenesisHash = common.HexToHash("0x6341fd3daf94b748c72ced5a5b26028f2474f5f00d824504e4fa37a75767e177")
-	GoerliGenesisHash  = common.HexToHash("0xbf7e331f7f7c1dd2e05159666b3bf8bc7a8a3a9eb1d518969eab529dd9b88c1a")
-	YoloV1GenesisHash  = common.HexToHash("0xc3fd235071f24f93865b0850bd2a2119b30f7224d18a0e34c7bbf549ad7e3d36")
+	MainnetGenesisHash       = common.HexToHash("0xde869f6e75684a5d012bf5fff052d835443fc6e615eb46624b10e950d03c3523")
+	LegacyMainnetGenesisHash = common.HexToHash("0xe8186a2e15328b38547348dec5d25b051bc1d17681c66b8c8ac15c06afa223c6")
+	RopstenGenesisHash       = common.HexToHash("0x1d2bc30c28ad041bc4e426dfe92327d5dff58d442d671106e32309d4e374bd85")
+	RinkebyGenesisHash       = common.HexToHash("0x6341fd3daf94b748c72ced5a5b26028f2474f5f00d824504e4fa37a75767e177")
+	GoerliGenesisHash        = common.HexToHash("0xbf7e331f7f7c1dd2e05159666b3bf8bc7a8a3a9eb1d518969eab529dd9b88c1a")
+	YoloV1GenesisHash        = common.HexToHash("0xc3fd235071f24f93865b0850bd2a2119b30f7224d18a0e34c7bbf549ad7e3d36")
 )
 
 // IsCypheriumMainnet reports whether config and genesis identify the deployed
@@ -42,13 +43,13 @@ var (
 // values so they cannot affect another chain that reuses either one alone.
 func IsCypheriumMainnet(config *ChainConfig, genesis common.Hash) bool {
 	return config != nil && config.ChainID != nil &&
-		config.ChainID.Cmp(big.NewInt(16166)) == 0 && genesis == MainnetGenesisHash
+		config.ChainID.Cmp(big.NewInt(16166)) == 0 && genesis == LegacyMainnetGenesisHash
 }
 
 // TrustedCheckpoints associates each known checkpoint with the genesis hash of
 // the chain it belongs to.
 var TrustedCheckpoints = map[common.Hash]*TrustedCheckpoint{
-	MainnetGenesisHash: MainnetTrustedCheckpoint,
+	LegacyMainnetGenesisHash: MainnetTrustedCheckpoint,
 	//	CypheriumGenesisHash: CypheriumTrustedCheckpoint,
 	RopstenGenesisHash: RopstenTrustedCheckpoint,
 	RinkebyGenesisHash: RinkebyTrustedCheckpoint,
@@ -65,8 +66,47 @@ var CheckpointOracles = map[common.Hash]*CheckpointOracleConfig{
 }
 
 var (
-	// MainnetChainConfig is the chain parameters to run a node on the main network.
+	// MainnetChainConfig activates all scheduled Newchain execution rules at genesis.
 	MainnetChainConfig = &ChainConfig{
+		ChainID:             big.NewInt(1616666),
+		HomesteadBlock:      big.NewInt(0),
+		DAOForkBlock:        nil,
+		DAOForkSupport:      false,
+		EIP150Block:         big.NewInt(0),
+		EIP155Block:         big.NewInt(0),
+		EIP158Block:         big.NewInt(0),
+		ByzantiumBlock:      big.NewInt(0),
+		ConstantinopleBlock: big.NewInt(0),
+		PetersburgBlock:     big.NewInt(0),
+		IstanbulBlock:       big.NewInt(0),
+		MuirGlacierBlock:    big.NewInt(0),
+		EIP2565Block:        big.NewInt(0),
+		FixedTransferBlock:  big.NewInt(0),
+		BerlinBlock:         big.NewInt(0),
+		LondonBlock:         big.NewInt(0),
+		ShanghaiBlock:       big.NewInt(0),
+		CancunBlock:         big.NewInt(0),
+		BlobBlock:           nil,
+		PragueBlock:         big.NewInt(0),
+		OsakaBlock:          big.NewInt(0),
+		AmsterdamBlock:      nil,
+
+		// BLS only through end. Both signatures from end+1 until the
+		// first ML-DSA-only key. A nil activation keeps dual signing.
+		// Optional RNet cutover: start < QUIC <= end.
+		// After the start key is confirmed, check both directions with
+		// eth.pqCommitteeStatus().transport before the QUIC key is confirmed.
+		// Reserve both UDP ports (rnetport and rnetport + 10) on every host.
+		PQRegistrationStartKeyHeight: nil,
+		RNetQUICKeyHeight:            nil,
+		PQRegistrationEndKeyHeight:   nil,
+		PQActivationKeyHeight:        nil,
+
+		Ethash: new(EthashConfig),
+	}
+
+	// LegacyMainnetChainConfig preserves the deployed schedule for existing 16166 databases.
+	LegacyMainnetChainConfig = &ChainConfig{
 		ChainID:             big.NewInt(16166),
 		HomesteadBlock:      big.NewInt(182530),
 		DAOForkBlock:        nil,
@@ -90,21 +130,10 @@ var (
 		PragueBlock:         big.NewInt(400500),
 		OsakaBlock:          big.NewInt(400600),
 		AmsterdamBlock:      nil,
+		Ethash:              new(EthashConfig),
+	}
 
-		// BLS only through end. Both signatures from end+1 until the
-		// first ML-DSA-only key. A nil activation keeps dual signing.
-		// Optional RNet cutover: start < QUIC <= end.
-		// After the start key is confirmed, check both directions with
-		// eth.pqCommitteeStatus().transport before the QUIC key is confirmed.
-		// Reserve both UDP ports (rnetport and rnetport + 10) on every host.
-		PQRegistrationStartKeyHeight: nil,
-		RNetQUICKeyHeight:            nil,
-		PQRegistrationEndKeyHeight:   nil,
-		PQActivationKeyHeight:        nil,
-
-		Ethash: new(EthashConfig)}
-
-	// MainnetTrustedCheckpoint contains the light client trusted checkpoint for the main network.
+	// MainnetTrustedCheckpoint belongs only to the original 16166 genesis.
 	MainnetTrustedCheckpoint = &TrustedCheckpoint{
 		SectionIndex: 182, // Block 182,529 section index (182,529 ÷ 1000 ≈ 182)
 		SectionHead:  common.HexToHash("0x32d96527ae12d49f4cd75d4446cece1324dcc4d54d63f48ddbec7596ab7a061b"),

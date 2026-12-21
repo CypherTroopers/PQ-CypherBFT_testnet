@@ -174,9 +174,11 @@ func SetupGenesisKeyBlock(db ethdb.Database, genesis *GenesisKey) (*params.Chain
 		if keyblock.Hash() != stored {
 			return genesis.Config, hash, &KeyGenesisMismatchError{stored, hash}
 		}
-		committee0 := bftview.LoadMember(0, keyblock.Hash(), true)
-		if committee0 == nil {
-			panic("Can not found Genesis Committee!")
+		// Genesis commits to the seats and keys. Routing addresses may
+		// be learned later, so they cannot be required on a repeated init.
+		committee0 := bftview.LoadMember(0, hash, false)
+		if committee0 == nil || committee0.RlpHash() != keyblock.CommitteeHash() {
+			return genesis.Config, hash, errors.New("missing or mismatched genesis committee")
 		}
 	}
 
@@ -193,6 +195,11 @@ func SetupGenesisKeyBlock(db ethdb.Database, genesis *GenesisKey) (*params.Chain
 	// if we just continued here.
 	if genesis == nil {
 		return storeCfg, stored, nil
+	}
+	// Chain ID is not part of the key header. Refuse to overwrite another
+	// network's config before the transaction genesis is checked.
+	if storeCfg.ChainID != nil && (newCfg.ChainID == nil || storeCfg.ChainID.Cmp(newCfg.ChainID) != 0) {
+		return storeCfg, stored, fmt.Errorf("key genesis chain ID mismatch: have %v, new %v", storeCfg.ChainID, newCfg.ChainID)
 	}
 
 	// Check config compatibility and write the config. Compatibility errors

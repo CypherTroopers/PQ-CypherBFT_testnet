@@ -1723,7 +1723,7 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *eth.Config) {
 		}
 	default:
 		if cfg.NetworkId == 16166 {
-			setDNSDiscoveryDefaults(cfg, params.MainnetGenesisHash)
+			setDNSDiscoveryDefaults(cfg, params.LegacyMainnetGenesisHash)
 		}
 	}
 }
