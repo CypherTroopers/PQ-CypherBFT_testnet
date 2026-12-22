@@ -291,7 +291,7 @@ type txMetadata struct {
 
 func supportedTxType(kind byte) bool {
 	// Cypherium does not accept blob transactions.
-	return kind <= 2 || kind == 4
+	return kind <= 2 || kind == 4 || types.IsNativePQType(kind)
 }
 
 // newBlockHashesData is the network packet for the block announcements.

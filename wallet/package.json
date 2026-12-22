@@ -1,0 +1,16 @@
+{
+  "name": "cypherium-pq-testnet-wallet",
+  "private": true,
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@fontsource-variable/manrope": "5.3.2",
+    "@noble/post-quantum": "0.8.1",
+    "ethers": "6.16.0",
+    "qrcode-generator": "2.0.4"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

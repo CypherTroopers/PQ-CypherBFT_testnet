@@ -29,7 +29,8 @@ each. Check the advertised IP and port with `admin.nodeInfo.enode`.
 The `cypher` flags `--discovery.v4=false` and `--discovery.v5=false`
 disable individual discovery protocols. `--nodiscover` disables both.
 
-Newchain uses chain ID 1616666. Initialize a fresh data directory with the
+Newchain uses chain ID 1616666 and the native test currency **BFT** (18 decimals).
+One BFT equals 10^18 wei. Initialize a fresh data directory with the
 bundled [PQ genesis](#prepare-the-pq-genesis). It contains the 7 founding
 ML-DSA-44 public keys and their EVM reward addresses.
 All scheduled execution upgrades through Osaka,
@@ -45,6 +46,121 @@ traces, simulated calls and new-head notifications. Use `timestampMs` for
 the precise transaction header time. A trace `blockOverrides.time` is
 already in seconds. Use a fresh database for this genesis. Do not mix
 nodes initialized with the earlier Newchain genesis.
+
+Native PQ testnet accounts
+--
+
+Use [PQ Wallet](https://exp.funoncypherium.org/wallet/) to create a spending
+account with a single signature. MetaMask is optional. Its existing ECDSA
+accounts keep their addresses and signing flow. Each new wallet has a separate
+20-byte address, balance and nonce on the same ledger. A transaction uses
+the sender's signature. The recipient can use any supported account type.
+
+1. Choose a scheme and a new test-only password. Save the encrypted JSON
+   backup and keep its password separately. You can also choose **Reveal
+   private key** and copy your BFT testnet key. Test recovery before sending
+   funds. Never enter a MetaMask key, recovery phrase or validator password.
+2. Select **Receive** and copy the address. Send test BFT to it on network
+   1616666 from any compatible wallet. **Connect MetaMask** is a shortcut for
+   this step. No registration, bridge or second wallet signature is required.
+3. Select **Send**, check the recipient and fee, then sign locally. A plain
+   21,000 gas transfer at 1 gwei costs 0.000021 test BFT. Leave enough BFT
+   for gas. Wait for a receipt before treating a transfer as final.
+4. Under **Contracts**, deploy creation bytecode, execute a call or read the
+   return data. The sample counter starts at zero. Call it with `0x01` to
+   increment it and read it with empty data. Ordinary EVM gas rules apply.
+5. Use **Add wallet** to open another account. Choose **Close all** or reload
+   to clear the session.
+
+### Recover a testnet wallet
+
+Select **Restore from backup** and choose one of the following options.
+
+- **JSON file** opens an existing encrypted backup with its password.
+  To export the key, choose **Private key** under the account card, enter
+  the password again, then select **Reveal private key**.
+- **Private key** opens a wallet with its BFT key alone. The prefix selects
+  ML-DSA-44, SLH-DSA or LeanSPHINCS. The checksum catches copying mistakes.
+  Verify the recovered address. This tab can sign after you review and
+  confirm a transaction. Choose **Backup** to set a new password, download
+  an encrypted JSON file and require that password for signing in this tab.
+
+Anyone with the private key can spend the test BFT even after a password
+change. The key contains the original seed in a testnet-specific format.
+Keep the full string including its prefix and checksum. The display closes
+after 30 seconds or when the window loses focus. Clipboard history and
+synced devices may retain copies. Never share the key or paste it into chat.
+
+This is an experimental testnet. Browser signing relies on the code served
+by the site and the device. Generate fresh test keys only. The browser
+worker encrypts a local backup with PBKDF2-SHA256 and AES-256-GCM. A private
+key import uses a temporary non-exportable encryption key in the tab.
+The RPC receives public addresses for queries and signed transactions
+through `eth_sendRawTransaction`. It never needs a seed, password or key file.
+
+| Sender | Transaction type | Public key bytes | Signature bytes |
+| --- | --- | ---: | ---: |
+| MetaMask / ECDSA | Existing Ethereum formats | Recovered | Existing encoding |
+| ML-DSA-44 | `0x44` | 1,312 | 2,420 |
+| SLH-DSA-SHA2-128s | `0x46` | 32 | 7,856 |
+| LeanSPHINCS (experimental, leanVM v0.25.0) | `0x45` | 40 | 6,772 |
+
+The PQ wire format is `type || RLP([chainId, nonce, gasPrice, gasLimit,
+to, value, input, publicKey, signature])`. An empty destination creates a
+contract. The signature covers the typed envelope without its final field.
+See [native_pq.go](core/types/native_pq.go) for the exact signing contexts
+and address derivation. RPC transactions expose `pqPublicKey` and
+`pqSignature` with null ECDSA fields. A generic Ethereum decoder must support
+these extra types to parse raw PQ transactions. All types share each node's
+pool and the same block size and gas limits. Each block can contain any mix.
+
+Upgrade all nodes together before accepting these transactions. This build
+activates them at genesis on PQ-enabled Osaka Newchain (1616666). Keep the
+validator keys separate. Restarting from the same genesis and chain ID does
+not invalidate earlier signed transactions with a usable balance and nonce.
+
+### Build and test
+
+The node requires cgo and a platform supported by the
+[leanVM Go bindings](https://pkg.go.dev/leanvm.org/go@v0.25.0).
+On Linux use GCC and keep the linker's relaxation disabled. `make cypher`
+sets the flag and builds both `cypher` and `qc`. For direct tests on Linux use
+
+```sh
+CGO_LDFLAGS=-Wl,--no-relax go test -mod=readonly ./rlp ./core/types ./eth ./cmd/cypher -run '^Test(FullReadWithEOF|NativePQ.*|EthPooledTransactions|BFTSupply.*)$'
+```
+
+To build the static English wallet, use Rust with the WebAssembly target,
+Node.js 22.13 or newer and npm. Serve only `build/bin/pq-wallet/` over HTTPS.
+The JS, WebAssembly and fonts are bundled locally. Keep the node, chain
+data, source and key files outside the web root.
+
+```sh
+rustup target add wasm32-unknown-unknown
+make pq-wallet
+node wallet/backup.test.mjs
+```
+
+Serve the generated `signer-*.js` worker with `connect-src 'none'` and
+`script-src 'wasm-unsafe-eval'`. When the filename changes, update any
+filename-specific header rules before publishing the new wallet script.
+
+The CLI also supports a native ML-DSA-44 account. It uses a separate
+`keystore/native-pq` directory and its own encrypted `.pq` format. The web
+wallet restores browser JSON backups. Supply a password only at the terminal
+prompt. A node on the same machine is optional.
+
+```sh
+./build/bin/cypher --datadir test-wallet account newpq --native
+./build/bin/cypher --datadir test-wallet account pqpublic --native "<address>"
+./build/bin/cypher --datadir test-wallet account sendpq --endpoint https://rpc.funoncypherium.org/ "<from>" "<to>" 1
+```
+
+For deployment substitute `create` for the destination and append the
+hexadecimal creation code after the amount. For contract calls append call
+data after the amount. Review the chain, address, data and maximum fee before
+confirming. The CLI checks the chain ID and transaction genesis before signing.
+
 
 Tracing a simulated call over IPC
 --
@@ -84,8 +200,8 @@ Newchain sets `PQActivationKeyHeight` and `RNetQUICKeyHeight` to zero in
 [params/config.go](params/config.go). The registration heights are unset.
 The initial committee and miners use ML-DSA-44 immediately. RNet uses QUIC
 from genesis with no dual-signing period. The first rotation at height 1
-has the first key certificate to audit. Transaction signing and the ETH
-synchronization messages inside the protected connection are unchanged.
+has the first key certificate to audit. The same protected connection carries both ECDSA and native PQ
+transactions. Validator signatures continue to use ML-DSA-44.
 
 On **migration networks only**, register validator keys from `PQRegistrationStartKeyHeight` through
 `PQRegistrationEndKeyHeight` inclusive. The next key block requires BLS and
@@ -217,6 +333,123 @@ or create a new mining wallet locally.
 ```sh
 ./build/bin/cypher --datadir chaindbname account pqpublic "<PQ address>"
 ./build/bin/cypher --datadir chaindbname account newpq
+```
+
+#### Optional EVM co-signing key
+
+Run the first command once to create an ML-DSA-44 key for use alongside
+an ECDSA owner. Use the second command to read its public key again.
+Both commands run offline and prompt for the passphrase in the terminal.
+
+```sh
+./build/bin/cypher --datadir chaindbname account newpq --evm
+./build/bin/cypher --datadir chaindbname account pqpublic --evm "<EVM key ID>"
+```
+
+Back up the encrypted file in `chaindbname/keystore/evm-pq/` and keep the
+passphrase separately. The key ID is a local file identifier. **Never send
+BFT to the key ID.** Creating a key leaves existing account authorization,
+mining wallets and reward addresses unchanged.
+
+#### ERC-4337 smart account on Newchain
+
+This testnet wallet creates a **separate contract address**. Existing
+MetaMask accounts can continue to use ECDSA as usual. Registering an owner
+does not move any balance or change the address that receives mining rewards.
+The new account requires both signatures for each transfer or contract call.
+Receiving BFT and checking balances require no signature.
+
+The account has an immutable ECDSA owner, ML-DSA-44 key commitment and
+EntryPoint. There is no recovery key, upgrade function or single-key
+withdrawal. **Losing either key can permanently lock funds.** Back up and
+check both keys before funding the account. Use test funds only. This code
+has not undergone an independent audit.
+
+##### Build and set up
+
+Use matching binaries on every node before starting the fresh testnet.
+The verifier is active from genesis. The snapshot does not predeploy the
+wallet EntryPoint or DualAccount. Deploy them on the new chain before
+using a smart account. The separate wallet build requires Node.js and npm.
+
+```sh
+make cypher
+make dual-wallet
+```
+
+On the machine running MetaMask, serve only the generated static wallet
+directory on loopback. Keep the keystore and signed files outside it.
+
+```sh
+python3 -m http.server 8787 --bind 127.0.0.1 --directory ./build/bin/dual
+```
+
+1. Generate a dedicated key with `account newpq --evm` as described above.
+   Record its local ID and public key hash. Keep the encrypted file on your
+   signing device. Never enter a passphrase or private key in the browser.
+2. Open `http://127.0.0.1:8787/`. Connect a funded MetaMask account to
+   Newchain (chain ID 1616666) using a trusted RPC.
+3. In **Account setup**, enter the direct deployment **transaction hash**
+   of the shared [EntryPoint v0.8.0](https://github.com/eth-infinitism/account-abstraction/releases/tag/v0.8.0).
+   On a fresh network, one operator can use **Deploy EntryPoint** under
+   **Create a new account** and share that hash. The client checks the
+   creation code and receipt. The account trusts this EntryPoint, so verify
+   deployment provenance before funding any account created by other tools.
+4. Paste the 1,312-byte public key, select **Deploy smart account** and
+   compare the owner and PQ key hash against your records. Confirm deployment
+   in MetaMask. Save both deployment transaction hashes and the new address.
+   Reopen with the same owner, both hashes and **Open account**.
+5. Wait for the confirmed deployment and account checks, then send a small
+   amount of test BFT to the smart account. Leave BFT in MetaMask to cover
+   outer transaction fees. The wallet shows the account balance and the
+   EntryPoint gas deposit separately.
+
+##### Send BFT or call a contract
+
+1. Enter a destination, BFT amount and optional hex data. Leave `0x` for
+   a transfer. For a contract call the contract sees the smart account as
+   `msg.sender`. Review the operation and sign the EIP-712 message in MetaMask.
+2. Save `request.json` and keep the page open. On the signing device run
+   the following command using your local key ID and the downloaded file.
+
+   ```sh
+   ./build/bin/cypher --datadir chaindbname account signuserop "<EVM key ID>" request.json
+   ```
+
+   The offline command rebuilds the digest and checks the owner signature.
+   Verify the EntryPoint, account, owner, PQ key hash, destination, amount,
+   maximum fee, nonce and complete call data against your intended operation.
+   Approve and unlock the EVM key in the terminal. The command creates
+   `request.json.sig` and refuses to overwrite an existing signature file.
+3. Select that file and approve submission. Keep it private until then.
+   Anyone receiving the signed operation can relay it until its nonce is
+   used, even if you later dismiss the outer transaction in MetaMask.
+   The client sends one operation directly via `handleOps`. MetaMask pays
+   the outer fee and receives the EntryPoint reimbursement. Confirm this
+   second transaction in MetaMask and check the reported `UserOperationEvent`.
+   A failed inner call can still consume the nonce and gas.
+
+##### Verification and integration test
+
+The wallet uses the [ERC-4337](https://eips.ethereum.org/EIPS/eip-4337)
+v0.8 packed operation with nonce key zero, one `execute(address,uint256,bytes)`
+call, empty init code and no paymaster. It needs no public bundler endpoint.
+Both keys sign the same `userOpHash` with the chain and EntryPoint in the
+EIP-712 domain. The ML-DSA context is `Cypherium/EVM/dual/ML-DSA-44/v1`.
+
+The Newchain PQ-from-genesis Osaka rules enable `CPH_DUAL_VERIFY` at
+`0x0000000000000000000000000000000000000c44` for 25,000 gas. Its input
+concatenates the digest (32 bytes), owner (20), Keccak-256 of the public
+key (32) and operation signature (3,797). The signature contains canonical
+low-S ECDSA (65 bytes with parity 0 or 1), the ML-DSA-44 public key (1,312)
+and ML-DSA-44 signature (2,420). The verifier returns a 32-byte word equal
+to one on success and zero for invalid input.
+
+After building the wallet, run the focused tests with a temporary in-memory
+chain and generated keys.
+
+```sh
+go test -mod=readonly -tags dualaccount ./crypto ./cmd/cypher ./core ./eth -run '^TestEVMDual' -count=1
 ```
 
 #### Initialize the database
@@ -386,17 +619,32 @@ Check the recipient carefully before starting. The first candidate uses
 this recipient. `miner.setEtherbase("<EVM reward address>")` changes future
 work. Existing candidates and committee entries keep their original payouts.
 
-Each key block after genesis adds 5 CPH to the PoW reward, up to 3.2 billion
-CPH in total. Only an elected PoW miner receives the accumulated amount, at
+Each key block after genesis adds 5 BFT to the PoW reward, up to 3.2 billion
+BFT in total. Only an elected PoW miner receives the accumulated amount, at
 the EVM address in the winning candidate. A key block without a winner leaves
-its share unissued. After two such blocks, the next winner receives 15 CPH
+its share unissued. After two such blocks, the next winner receives 15 BFT
 if the remaining budget permits. Ordinary transaction blocks and uncles earn
 no issuance and add nothing to the carry. Transaction fees are unchanged.
 
-The test genesis allocates the full 1.6 billion CPH premint to
-`0xae2c79cAe1027af49795B646c3EdA1a45f615718`. The 8 billion CPH supply
-limit also reserves 3.2 billion CPH for AI training. That allocation remains
-unissued.
+The 1.6 billion BFT premint uses the state of chain 16166 at transaction
+block 393,884. The six native balance exclusions leave
+533,101,957.178163822735874293 BFT across 1,365 funded accounts.
+The remaining 1,066,898,042.821836177264125707 BFT goes to
+`0xae2c79cAe1027af49795B646c3EdA1a45f615718`. The 8 billion BFT cap
+includes the 3.2 billion BFT reserve for AI training, which remains unissued.
+
+Block zero preserves the migrated contract addresses, runtime code,
+storage and nonces. Transaction history starts at zero on chain 1616666.
+The client also installs the Prague history contract at genesis.
+Use a fresh data directory and verify these values before connecting peers.
+
+| Check | Expected value |
+| --- | --- |
+| Source block hash | `0x1be05d5201f8461d3b164255796ca606e24c4b6bf038f54579a7203f215ee7f9` |
+| Source state root | `0x192af3b028d97b0a308ee15af54147cb0cbd2affaf329734a3a77264e11890e9` |
+| Transaction genesis | `0x81051e5e7405480011901e5eb276123c9122bbc4d6b8f3ffcb8b939e906ae2b7` |
+| Key genesis | `0x380168395733cd8f00e58a9b1b326a85e4bad8289b0aeb0e8b0b15747585675c` |
+| Genesis state root | `0x78fccd1488b26fdf9eca2585ed9f5802f198e1c3ac1c62f6161645a20727ed7d` |
 
 ```javascript
 eth.miningAddress
@@ -427,7 +675,7 @@ method has the same case-sensitive spelling and takes no arguments.
 {"jsonrpc":"2.0","id":1,"method":"eth_BFTsupply","params":[]}
 ```
 
-The report uses whole CPH. `totalSupply` is cumulative issuance before
+The report uses whole BFT. `totalSupply` is cumulative issuance before
 burns (`premint + powPaid + aiPaid`). `powRemaining` includes the unpaid
 `powCarry`, which is issued only when a miner wins. The report also includes
 the supply limits, AI reserve, current block and key block, genesis hashes,

@@ -12,6 +12,7 @@ require (
 	github.com/aws/aws-sdk-go v1.25.48
 	github.com/btcsuite/btcd v0.0.0-20171128150713-2e60448ffcc6
 	github.com/cespare/cp v0.1.0
+	github.com/cloudflare/circl v1.6.3
 	github.com/cloudflare/cloudflare-go v0.114.0
 	github.com/davecgh/go-spew v1.1.1
 	github.com/deckarep/golang-set v0.0.0-20180603214616-504e848d77ea
@@ -66,6 +67,7 @@ require (
 	gopkg.in/oleiade/lane.v1 v1.0.0
 	gopkg.in/satori/go.uuid.v1 v1.2.0
 	gopkg.in/urfave/cli.v1 v1.20.0
+	leanvm.org/go v0.25.0
 	rsc.io/goversion v1.2.0
 )
 

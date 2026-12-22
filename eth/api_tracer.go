@@ -795,14 +795,15 @@ func (api *PrivateDebugAPI) traceCallState(ctx context.Context, ref rpc.BlockNum
 
 // applyTraceOverrides adapts Geth's override values to Cypherium's StateDB.
 // The precompile table is a per-call clone, never the active chain table.
-func (cfg *TraceCallConfig) applyTraceOverrides(st *state.StateDB, evm *ethvm.EVM) error {
+func (cfg *TraceCallConfig) applyTraceOverrides(st *state.StateDB, execution *vm.EVM) error {
+	evm := execution.Execution
 	if err := cfg.BlockOverrides.Apply(&evm.Context); err != nil {
 		return err
 	}
 	if cfg.StateOverrides == nil {
 		return nil
 	}
-	precompiles := ethvm.ActivePrecompiledContracts(evm.GetRules())
+	precompiles := vm.ExecutionPrecompiles(execution.ChainConfig(), evm.GetRules())
 	moved := make(map[ethcommon.Address]bool)
 	for addr, a := range *cfg.StateOverrides {
 		if a.State != nil && a.StateDiff != nil {
@@ -949,7 +950,7 @@ func (api *PrivateDebugAPI) TraceCall(ctx context.Context, args ethapi.CallArgs,
 	}
 	evm := vmenv.Execution
 	defer evm.Release()
-	if err := cfg.applyTraceOverrides(st, evm); err != nil {
+	if err := cfg.applyTraceOverrides(st, vmenv); err != nil {
 		return nil, err
 	}
 	// Cypherium calculates the effective gas price from the outer context,

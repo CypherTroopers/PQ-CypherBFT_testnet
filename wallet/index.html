@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f5f7f8">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex,nofollow">
+  <title>PQ-CypherBFT testnet · PQ Wallet</title>
+  <link rel="icon" type="image/png" href="./mark.png">
+  <link rel="preload" href="./manrope.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="./wallet.css">
+  <script defer src="./wallet.js"></script>
+</head>
+<body>
+  <header><div class="bar container">
+    <a class="brand" href="./" id="home"><img src="./mark.png" width="44" height="44" alt=""><span class="brand-name">PQ-CypherBFT <small>testnet</small></span><span class="product">PQ Wallet</span></a>
+    <nav aria-label="Network">
+      <a class="external" href="https://exp.funoncypherium.org/" target="_blank" rel="noopener noreferrer">Explorer <span data-icon="external"></span></a>
+      <button id="meta" class="outline" type="button"><span data-icon="wallet"></span><span id="meta-text">Connect MetaMask</span></button>
+    </nav>
+  </div></header>
+  <main class="container">
+    <div class="network">
+      <div class="net-name"><span class="dot" id="dot"></span>Chain 1616666 <span class="testnet">Testnet</span></div>
+      <button type="button" class="height" id="refresh"><span id="height">Connecting…</span><span data-icon="refresh"></span></button>
+    </div>
+    <p id="genesis-note" role="status" hidden>At block 0. You can set up a wallet now. Transfers and contracts will confirm once block production starts.</p>
+    <div class="layout">
+      <aside>
+        <div id="account"></div>
+        <div id="guidance"></div>
+      </aside>
+      <section id="panel" class="panel" aria-label="Wallet actions" tabindex="-1">
+        <p>Loading your wallet…</p>
+        <noscript>Enable JavaScript to use local signing.</noscript>
+      </section>
+    </div>
+    <section id="activity" hidden></section>
+  </main>
+  <footer class="container">
+    <span><span data-icon="shield"></span>Testnet only. Test BFT has no monetary value.</span>
+    <span>Chain ID 1616666 <a href="./notices.txt" target="_blank" rel="noopener noreferrer">Licenses</a></span>
+  </footer>
+  <dialog id="key-dialog" aria-labelledby="dialog-title"></dialog>
+  <div id="notice" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

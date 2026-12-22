@@ -2,7 +2,7 @@
 # with Go source code. If you know what GOPATH is then you probably
 # don't need to bother with make.
 
-.PHONY: cypher android ios cypher-cross evm all test clean
+.PHONY: cypher dual-wallet pq-wallet android ios cypher-cross evm all test clean
 .PHONY: cypher-linux cypher-linux-386 cypher-linux-amd64 cypher-linux-mips64 cypher-linux-mips64le
 .PHONY: cypher-linux-arm cypher-linux-arm-5 cypher-linux-arm-6 cypher-linux-arm-7 cypher-linux-arm64
 .PHONY: cypher-darwin cypher-darwin-386 cypher-darwin-amd64
@@ -16,6 +16,11 @@ CARGO_TARGET_DIR ?= PQ/air/target
 # Force module resolution until that tree is removed or regenerated.
 GORUN = env GO111MODULE=on GOFLAGS=-mod=mod go run
 
+# Keep the upstream leanSPHINCS verifier instructions intact on Linux.
+ifeq ($(shell uname -s),Linux)
+cypher test: export CGO_LDFLAGS += -Wl,--no-relax
+endif
+
 cypher:
 	$(CARGO) build --locked --release --manifest-path PQ/air/Cargo.toml --bin qc --target-dir "$(CARGO_TARGET_DIR)"
 	$(GORUN) build/ci.go install ./cmd/cypher
@@ -25,6 +30,15 @@ cypher:
 		mv -f "$$tmp" "$(GOBIN)/qc"
 	@echo "Built $(GOBIN)/cypher and $(GOBIN)/qc."
 	@echo "Run \"$(GOBIN)/cypher\" to launch cypher."
+
+pq-wallet:
+	$(CARGO) build --locked --release --manifest-path wallet/Cargo.toml --target wasm32-unknown-unknown --target-dir "$(CARGO_TARGET_DIR)/wallet"
+	npm --prefix wallet ci --ignore-scripts --no-audit --no-fund
+	node wallet/build.mjs "$(CARGO_TARGET_DIR)/wallet/wasm32-unknown-unknown/release/cypher_leansphincs_wallet.wasm"
+
+dual-wallet:
+	npm --prefix contracts/dual ci --ignore-scripts --no-audit --no-fund
+	npm --prefix contracts/dual run build
 
 bootnode:
 	$(GORUN) build/ci.go install ./cmd/bootnode

@@ -3,6 +3,7 @@ package eth
 import (
 	"bytes"
 	"context"
+	"crypto/mldsa"
 	"encoding/json"
 	"errors"
 	"math/big"
@@ -360,6 +361,70 @@ func TestTraceCallPrecompileOverride(t *testing.T) {
 		args := map[string]string{"to": tc.addr, "input": "0x1234"}
 		if err := client.Call(&result, "debug_traceCall", args, "latest", tc.config); err != nil || result.ReturnValue != tc.want {
 			t.Fatalf("identity at %s: %v, want %s, error %v", tc.addr, result, tc.want, err)
+		}
+	}
+}
+
+func TestEVMDualPrecompile(t *testing.T) {
+	client, _ := traceCallClient(t)
+	addr := common.HexToAddress("0x0c44").Hex()
+	ownerKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatal(err)
+	}
+	public := key.PublicKey().Bytes()
+	owner := crypto.PubkeyToAddress(ownerKey.PublicKey)
+	digest := crypto.Keccak256Hash([]byte("disposable UserOperation"))
+	sig, err := crypto.Sign(digest[:], ownerKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pqSig, err := crypto.SignEVMDual(digest, owner, sig, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := bytes.Join([][]byte{digest[:], owner[:], crypto.Keccak256(public), sig, public, pqSig}, nil)
+	call := func(data []byte, want byte) {
+		t.Helper()
+		var got hexutil.Bytes
+		args := map[string]string{"to": addr, "data": hexutil.Encode(data)}
+		if err := client.Call(&got, "eth_call", args, "latest"); err != nil || len(got) != 32 || !bytes.Equal(got, common.LeftPadBytes([]byte{want}, 32)) {
+			t.Fatalf("dual verifier returned %s, expected %d, error %v", got, want, err)
+		}
+	}
+	call(input, 1)
+	for _, i := range []int{0, 32, 52, 84, 148, 149, 1461, len(input) - 1} {
+		changed := bytes.Clone(input)
+		changed[i] ^= 1
+		call(changed, 0)
+	}
+	call(nil, 0)
+	call(input[:len(input)-1], 0)
+	call(append(bytes.Clone(input), 0), 0)
+	var config struct {
+		Current struct{ Precompiles map[string]common.Address }
+	}
+	if err := client.Call(&config, "eth_config"); err != nil || config.Current.Precompiles["CPH_DUAL_VERIFY"].Hex() != addr {
+		t.Fatal("eth_config missing dual verifier", err)
+	}
+	other := common.HexToAddress("0x10001").Hex()
+	cfg := map[string]any{"stateOverrides": map[string]any{addr: map[string]string{"movePrecompileToAddress": other}}}
+	for _, tc := range []struct {
+		to   string
+		opts any
+		want string
+	}{
+		{other, cfg, common.HexToHash("0x1").Hex()}, {addr, cfg, "0x"},
+		{addr, nil, common.HexToHash("0x1").Hex()}, {other, nil, "0x"},
+	} {
+		var result struct{ ReturnValue string }
+		args := map[string]string{"to": tc.to, "input": hexutil.Encode(input)}
+		if err := client.Call(&result, "debug_traceCall", args, "latest", tc.opts); err != nil || result.ReturnValue != tc.want {
+			t.Fatalf("dual trace at %s returned %s, error %v", tc.to, result.ReturnValue, err)
 		}
 	}
 }

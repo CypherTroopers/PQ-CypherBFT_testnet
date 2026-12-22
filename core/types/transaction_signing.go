@@ -84,6 +84,9 @@ func MakeSignerRecover(config *params.ChainConfig, blockNumber, Vb *big.Int) Sig
 
 // SignTx signs the transaction using the given signer and private key
 func SignTx(tx *Transaction, s Signer, prv *ecdsa.PrivateKey) (*Transaction, error) {
+	if tx.pq != nil {
+		return nil, ErrInvalidNativePQ
+	}
 	h := s.Hash(tx)
 	sig, err := crypto.Sign(h[:], prv)
 	if err != nil {
@@ -92,9 +95,7 @@ func SignTx(tx *Transaction, s Signer, prv *ecdsa.PrivateKey) (*Transaction, err
 	return tx.WithSignature(s, sig)
 }
 
-// Sender returns the address derived from the signature (V, R, S) using secp256k1
-// elliptic curve and an error if it failed deriving or upon an incorrect
-// signature.
+// Sender authenticates the transaction with the signer for its chain and type.
 //
 // Sender may cache the address, allowing it to be used regardless of
 // signing method. The cache is invalidated if the cached signer does
@@ -142,7 +143,7 @@ func NewEIP155Signer(chainId *big.Int) EIP155Signer {
 		chainId = new(big.Int)
 	}
 	return EIP155Signer{
-		chainId:    chainId,
+		chainId:    new(big.Int).Set(chainId),
 		chainIdMul: new(big.Int).Mul(chainId, big.NewInt(2)),
 	}
 }
@@ -155,6 +156,9 @@ func (s EIP155Signer) Equal(s2 Signer) bool {
 var big8 = big.NewInt(8)
 
 func (s EIP155Signer) Sender(tx *Transaction) (common.Address, error) {
+	if tx.pq != nil {
+		return tx.pq.sender(s.chainId)
+	}
 	if tx.typed != nil {
 		if s.chainId.Cmp(tx.ChainId()) != 0 {
 			return common.Address{}, ErrInvalidChainId
@@ -194,6 +198,9 @@ func (s EIP155Signer) SignatureValues(tx *Transaction, sig []byte) (R, S, V *big
 // Hash returns the hash to be signed by the sender.
 // It does not uniquely identify the transaction.
 func (s EIP155Signer) Hash(tx *Transaction) common.Hash {
+	if tx.pq != nil {
+		return tx.pq.signingHash()
+	}
 	if tx.typed != nil {
 		return common.Hash(eth.LatestSignerForChainID(s.chainId).Hash(tx.typed))
 	}
@@ -237,6 +244,9 @@ func (s FrontierSigner) Equal(s2 Signer) bool {
 // SignatureValues returns signature values. This signature
 // needs to be in the [R || S || V] format where V is 0 or 1.
 func (fs FrontierSigner) SignatureValues(tx *Transaction, sig []byte) (r, s, v *big.Int, err error) {
+	if tx.pq != nil {
+		return nil, nil, nil, ErrInvalidNativePQ
+	}
 	if len(sig) != crypto.SignatureLength {
 		panic(fmt.Sprintf("wrong size for signature: got %d, want %d", len(sig), crypto.SignatureLength))
 	}

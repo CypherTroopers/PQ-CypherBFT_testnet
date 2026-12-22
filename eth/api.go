@@ -111,7 +111,7 @@ func (api *PublicEthereumAPI) CommitteeMembers(ctx context.Context, blockNr rpc.
 	return c, err
 }
 
-// BFTSupply reports cumulative issuance in whole CPH, before burns.
+// BFTSupply reports cumulative issuance in whole BFT, before burns.
 // The remaining PoW budget includes the unpaid carry.
 type BFTSupply struct {
 	Unit                 string `json:"unit"`
@@ -149,20 +149,20 @@ func supplyAt(db *state.StateDB, height uint64) (*BFTSupply, error) {
 	if err := db.Error(); err != nil {
 		return nil, err
 	}
-	// All current installments are whole CPH. Validate the stored value in
+	// All current installments are whole BFT. Validate the stored value in
 	// wei before converting, so a bad state cannot wrap a remaining balance.
 	unit := big.NewInt(params.Ether)
 	if paid.Cmp(allocation) > 0 || new(big.Int).Mod(paid, unit).Sign() != 0 {
 		return nil, errors.New("inconsistent Newchain PoW issuance")
 	}
 	report := &BFTSupply{
-		Unit:                 "CPH",
-		MaxSupply:            params.NewchainMaxSupplyCPH,
-		Premint:              params.NewchainPremintCPH,
-		PoWRewardPerKeyBlock: params.NewchainPoWRewardCPH,
-		PoWCap:               params.NewchainPoWCapCPH,
+		Unit:                 params.NewchainCurrencySymbol,
+		MaxSupply:            params.NewchainMaxSupplyBFT,
+		Premint:              params.NewchainPremintBFT,
+		PoWRewardPerKeyBlock: params.NewchainPoWRewardBFT,
+		PoWCap:               params.NewchainPoWCapBFT,
 		PoWPaid:              paid.Div(paid, unit).Uint64(),
-		AICap:                params.NewchainAIReserveCPH,
+		AICap:                params.NewchainAIReserveBFT,
 		// The AI reserve has no issuance path yet.
 		AIPaid:         0,
 		KeyBlockNumber: height,

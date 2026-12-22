@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math/big"
+	"slices"
 
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/common/math"
@@ -30,9 +31,52 @@ import (
 	"github.com/cypherium/cypher/crypto/bn256"
 	"github.com/cypherium/cypher/params"
 
+	ethcommon "github.com/ethereum/go-ethereum/common"
+	ethvm "github.com/ethereum/go-ethereum/core/vm"
+	ethparams "github.com/ethereum/go-ethereum/params"
+
 	//lint:ignore SA1019 Needed for precompile
 	"golang.org/x/crypto/ripemd160"
 )
+
+// Newchain uses the upstream execution engine. Keep its process-wide tables
+// untouched so simulations and other chains cannot change consensus behavior.
+var dualVerifierAddress = ethcommon.Address{18: 0x0c, 19: 0x44}
+
+func dualVerifierActive(c *params.ChainConfig, rules ethparams.Rules) bool {
+	return rules.IsOsaka && c.PQFromGenesis() && c.ChainID.IsUint64() && c.ChainID.Uint64() == params.NewchainID
+}
+
+// ExecutionPrecompiles returns a private table, including local chain rules.
+func ExecutionPrecompiles(c *params.ChainConfig, rules ethparams.Rules) ethvm.PrecompiledContracts {
+	table := ethvm.ActivePrecompiledContracts(rules)
+	if dualVerifierActive(c, rules) {
+		table[dualVerifierAddress] = dualVerifier{}
+	}
+	return table
+}
+
+// IsExecutionPrecompile avoids a map copy on the simple transfer fee path.
+func IsExecutionPrecompile(c *params.ChainConfig, rules ethparams.Rules, addr ethcommon.Address) bool {
+	return addr == dualVerifierAddress && dualVerifierActive(c, rules) ||
+		slices.Contains(ethvm.ActivePrecompiles(rules), addr)
+}
+
+type dualVerifier struct{}
+
+func (dualVerifier) Name() string              { return "CPH_DUAL_VERIFY" }
+func (dualVerifier) RequiredGas([]byte) uint64 { return 25_000 }
+
+// The account supplies userOpHash, owner and the pinned ML-DSA public key
+// hash. The final field is the exact signature from PackedUserOperation.
+func (dualVerifier) Run(input []byte) ([]byte, error) {
+	result := make([]byte, 32)
+	if len(input) == 84+crypto.EVMDualSignatureSize &&
+		crypto.VerifyEVMDualPayload(common.Hash(input[:32]), common.Address(input[32:52]), common.Hash(input[52:84]), input[84:]) {
+		result[31] = 1
+	}
+	return result, nil
+}
 
 // PrecompiledContract is the basic interface for native Go contracts. The implementation
 // requires a deterministic gas count based on the input size of the Run method of the

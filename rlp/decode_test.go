@@ -927,3 +927,52 @@ func unhex(str string) []byte {
 	}
 	return b
 }
+
+// finalReadError models readers that return data and a terminal error together.
+type finalReadError struct {
+	r   *bytes.Reader
+	err error
+}
+
+func (r finalReadError) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	if r.r.Len() == 0 {
+		return n, r.err
+	}
+	return n, err
+}
+
+func TestFullReadWithEOF(t *testing.T) {
+	other := errors.New("read failure")
+	for _, size := range []int{1024, 4096, 8192, 56178} {
+		payload := bytes.Repeat([]byte{0x42}, size)
+		wire, err := EncodeToBytes(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, missing := range []int{0, 1} {
+			for _, terminal := range []error{nil, io.EOF, other} {
+				// Small reads may be buffered by bufio. Test a non-EOF
+				// error only on the direct read path.
+				if terminal == other && size < 8192 {
+					continue
+				}
+				r := bytes.NewReader(wire[:len(wire)-missing])
+				var input io.Reader = r
+				if terminal != nil {
+					input = finalReadError{r, terminal}
+				}
+				got, err := NewStream(input, uint64(len(wire))).Bytes()
+				var want error
+				if terminal == other {
+					want = other
+				} else if missing != 0 {
+					want = io.ErrUnexpectedEOF
+				}
+				if err != want || (err == nil && !bytes.Equal(got, payload)) {
+					t.Errorf("size %d, missing %d, final %v: got %d bytes, %v, want %v", size, missing, terminal, len(got), err, want)
+				}
+			}
+		}
+	}
+}

@@ -18,8 +18,10 @@ package crypto
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -40,7 +42,7 @@ import (
 	"golang.org/x/crypto/sha3"
 )
 
-//SignatureLength indicates the byte length required to carry a signature with recovery id.
+// SignatureLength indicates the byte length required to carry a signature with recovery id.
 const SignatureLength = 64 + 1 // 64 bytes ECDSA signature + 1 byte recovery id
 
 // RecoveryIDOffset points to the byte offset within the signature that contains the recovery id.
@@ -264,6 +266,62 @@ func ValidateSignatureValues(v byte, r, s *big.Int, homestead bool) bool {
 	return r.Cmp(secp256k1N) < 0 && s.Cmp(secp256k1N) < 0 && (v == 0 || v == 1 || v == 10 || v == 11)
 }
 
+// EVMDualContext separates EVM authorization from validator and mining messages.
+const EVMDualContext = "Cypherium/EVM/dual/ML-DSA-44/v1"
+
+// EVMDualSignatureSize is the size of r || s || parity || public key || ML-DSA signature.
+const EVMDualSignatureSize = SignatureLength + mldsa.MLDSA44PublicKeySize + mldsa.MLDSA44SignatureSize
+
+// VerifyEVMDualPayload binds the public key in a UserOperation to the immutable
+// commitment in its smart account before verifying either signature.
+func VerifyEVMDualPayload(digest common.Hash, owner common.Address, commitment common.Hash, payload []byte) bool {
+	if len(payload) != EVMDualSignatureSize {
+		return false
+	}
+	const end = SignatureLength + mldsa.MLDSA44PublicKeySize
+	public := payload[SignatureLength:end]
+	return Keccak256Hash(public) == commitment &&
+		VerifyEVMDualSignature(digest, owner, public, payload[:SignatureLength], payload[end:])
+}
+
+// SignEVMDual adds the ML-DSA-44 signature after verifying the owner's ECDSA
+// signature. Compute the digest locally from the approved operation, including
+// the chain, account and nonce. Never sign a digest supplied by a remote peer.
+func SignEVMDual(digest common.Hash, owner common.Address, ecdsaSig []byte, key *mldsa.PrivateKey) ([]byte, error) {
+	if key == nil || key.Equal(new(mldsa.PrivateKey)) || key.PublicKey().Parameters() != mldsa.MLDSA44() {
+		return nil, errors.New("expected an ML-DSA-44 signing key")
+	}
+	if !VerifyEVMOwner(digest, owner, ecdsaSig) {
+		return nil, errors.New("invalid ECDSA owner signature")
+	}
+	return key.Sign(nil, digest[:], &mldsa.Options{Context: EVMDualContext})
+}
+
+// VerifyEVMDualSignature requires both signatures on the same operation. The
+// caller must obtain owner and public from the authorized account or verify
+// their binding to it independently of the supplied signatures.
+func VerifyEVMDualSignature(digest common.Hash, owner common.Address, public, ecdsaSig, pqSig []byte) bool {
+	if len(public) != mldsa.MLDSA44PublicKeySize || len(pqSig) != mldsa.MLDSA44SignatureSize ||
+		bytes.Equal(public, make([]byte, mldsa.MLDSA44PublicKeySize)) || !VerifyEVMOwner(digest, owner, ecdsaSig) {
+		return false
+	}
+	pk, err := mldsa.NewPublicKey(mldsa.MLDSA44(), public)
+	return err == nil && mldsa.Verify(pk, digest[:], pqSig, &mldsa.Options{Context: EVMDualContext}) == nil
+}
+
+// VerifyEVMOwner requires a canonical secp256k1 signature in R || S || parity format.
+func VerifyEVMOwner(digest common.Hash, owner common.Address, sig []byte) bool {
+	if owner == (common.Address{}) || len(sig) != SignatureLength || sig[RecoveryIDOffset] > 1 {
+		return false
+	}
+	r, s := new(big.Int).SetBytes(sig[:32]), new(big.Int).SetBytes(sig[32:64])
+	if !ValidateSignatureValues(sig[RecoveryIDOffset], r, s, true) {
+		return false
+	}
+	pub, err := Ecrecover(digest[:], sig)
+	return err == nil && len(pub) == 65 && pub[0] == 4 && common.BytesToAddress(Keccak256(pub[1:])) == owner
+}
+
 func PubkeyToAddress(p ecdsa.PublicKey) common.Address {
 	pubBytes := FromECDSAPub(&p)
 	return common.BytesToAddress(Keccak256(pubBytes[1:])[12:])
@@ -323,4 +381,10 @@ func zeroBytes(bytes []byte) {
 	for i := range bytes {
 		bytes[i] = 0
 	}
+}
+
+// NativePQAddress maps a verified ML-DSA-44 public key into the EVM address
+// space. This domain is independent of validator IDs and dual-account keys.
+func NativePQAddress(public []byte) common.Address {
+	return common.BytesToAddress(Keccak256([]byte("Cypherium/EVM/native/address/ML-DSA-44/v1"), public))
 }

@@ -19,6 +19,8 @@ package crypto
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"crypto/mldsa"
+	"math/big"
 	"reflect"
 	"testing"
 
@@ -156,5 +158,114 @@ func BenchmarkDecompressPubkey(b *testing.B) {
 		if _, err := DecompressPubkey(testpubkeyc); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// Both signatures authorize the same digest under the expected owner keys.
+// All keys and signatures in this test are generated in memory.
+func TestEVMDualSignature(t *testing.T) {
+	ownerKey, err := GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pqKey, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherKey, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, pub := PubkeyToAddress(ownerKey.PublicKey), pqKey.PublicKey().Bytes()
+	digest := Keccak256Hash([]byte("disposable EVM operation"))
+	other := Keccak256Hash([]byte("different operation"))
+	signPQ := func(sk *mldsa.PrivateKey, d common.Hash, context string) []byte {
+		s, err := sk.Sign(nil, d[:], &mldsa.Options{Context: context})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	signEC := func(d common.Hash) []byte {
+		s, err := Sign(d[:], ownerKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	ecSig := signEC(digest)
+	pqSig, err := SignEVMDual(digest, owner, ecSig, pqKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongSuite, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		ec   []byte
+		key  *mldsa.PrivateKey
+	}{
+		{"missing key", ecSig, nil},
+		{"empty key", ecSig, new(mldsa.PrivateKey)},
+		{"wrong parameters", ecSig, wrongSuite},
+		{"missing owner signature", nil, pqKey},
+		{"other operation", signEC(other), pqKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if s, err := SignEVMDual(digest, owner, tc.ec, tc.key); err == nil || len(s) != 0 {
+				t.Fatal("invalid co-signing request accepted")
+			}
+		})
+	}
+	if !VerifyEVMDualSignature(digest, owner, pub, ecSig, pqSig) {
+		t.Fatal("valid signatures rejected")
+	}
+	corrupt := func(b []byte) []byte {
+		v := bytes.Clone(b)
+		v[len(v)/2] ^= 1
+		return v
+	}
+	badV := bytes.Clone(ecSig)
+	badV[RecoveryIDOffset] += 10
+	highS := bytes.Clone(ecSig)
+	new(big.Int).Sub(S256().Params().N, new(big.Int).SetBytes(ecSig[32:64])).FillBytes(highS[32:64])
+	highS[RecoveryIDOffset] ^= 1
+	for _, tc := range []struct {
+		name   string
+		ec, pq []byte
+	}{
+		{"missing ECDSA", nil, pqSig},
+		{"missing ML-DSA", ecSig, nil},
+		{"different ECDSA message", signEC(other), pqSig},
+		{"different ML-DSA message", ecSig, signPQ(pqKey, other, EVMDualContext)},
+		{"other key", ecSig, signPQ(otherKey, digest, EVMDualContext)},
+		{"empty ML-DSA context", ecSig, signPQ(pqKey, digest, "")},
+		{"vote context", ecSig, signPQ(pqKey, digest, "Cypherium/CypherBFT/ML-DSA-44/vote/v1")},
+		{"corrupt ECDSA", corrupt(ecSig), pqSig},
+		{"corrupt ML-DSA", ecSig, corrupt(pqSig)},
+		{"invalid parity", badV, pqSig},
+		{"high S", highS, pqSig},
+		{"short ECDSA", ecSig[:64], pqSig},
+		{"trailing ECDSA", append(bytes.Clone(ecSig), 0), pqSig},
+		{"short ML-DSA", ecSig, pqSig[:len(pqSig)-1]},
+		{"trailing ML-DSA", ecSig, append(bytes.Clone(pqSig), 0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if VerifyEVMDualSignature(digest, owner, pub, tc.ec, tc.pq) {
+				t.Fatal("invalid signature accepted")
+			}
+		})
+	}
+	for _, p := range [][]byte{nil, pub[1:], append(bytes.Clone(pub), 0), make([]byte, len(pub)), otherKey.PublicKey().Bytes()} {
+		if VerifyEVMDualSignature(digest, owner, p, ecSig, pqSig) {
+			t.Fatal("invalid public key accepted")
+		}
+	}
+	if VerifyEVMDualSignature(other, owner, pub, ecSig, pqSig) ||
+		VerifyEVMDualSignature(digest, common.Address{}, pub, ecSig, pqSig) ||
+		VerifyEVMDualSignature(digest, common.Address{1}, pub, ecSig, pqSig) {
+		t.Fatal("unexpected message or owner accepted")
 	}
 }

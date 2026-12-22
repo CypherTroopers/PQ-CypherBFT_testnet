@@ -46,6 +46,7 @@ type Transaction struct {
 	// typed owns the signed EIP-2718 envelope. data also exposes its common
 	// fields to legacy pool, wallet and transaction ordering code.
 	typed *eth.Transaction
+	pq    *nativePQEnvelope
 	data  txdata    // Consensus contents of a transaction
 	time  time.Time // Time first seen locally (spam avoidance)
 
@@ -120,6 +121,9 @@ func newTransaction(nonce uint64, to *common.Address, amount *big.Int, gasLimit 
 
 // ChainId returns which chain id this transaction was signed for (if at all)
 func (tx *Transaction) ChainId() *big.Int {
+	if tx.pq != nil {
+		return new(big.Int).SetUint64(tx.pq.ChainID)
+	}
 	if tx.typed != nil {
 		return tx.typed.ChainId()
 	}
@@ -128,7 +132,7 @@ func (tx *Transaction) ChainId() *big.Int {
 
 // Protected returns whether the transaction is protected from replay protection.
 func (tx *Transaction) Protected() bool {
-	if tx.typed != nil {
+	if tx.pq != nil || tx.typed != nil {
 		return true
 	}
 	return isProtectedV(tx.data.V)
@@ -145,6 +149,13 @@ func isProtectedV(V *big.Int) bool {
 
 // EncodeRLP implements rlp.Encoder
 func (tx *Transaction) EncodeRLP(w io.Writer) error {
+	if tx.pq != nil {
+		raw, err := tx.pq.encode()
+		if err != nil {
+			return err
+		}
+		return rlp.Encode(w, raw)
+	}
 	if tx.typed != nil {
 		return tx.typed.EncodeRLP(w)
 	}
@@ -175,6 +186,9 @@ func (tx *Transaction) DecodeRLP(s *rlp.Stream) error {
 
 // MarshalJSON encodes the web3 RPC transaction format.
 func (tx *Transaction) MarshalJSON() ([]byte, error) {
+	if tx.pq != nil {
+		return tx.marshalNativePQJSON()
+	}
 	if tx.typed != nil {
 		return tx.typed.MarshalJSON()
 	}
@@ -191,6 +205,9 @@ func (tx *Transaction) UnmarshalJSON(input []byte) error {
 	}
 	if err := json.Unmarshal(input, &kind); err != nil {
 		return err
+	}
+	if kind.Type <= 0x7f && IsNativePQType(byte(kind.Type)) {
+		return tx.unmarshalNativePQJSON(input)
 	}
 	if kind.Type != 0 {
 		var t eth.Transaction
@@ -226,7 +243,7 @@ func (tx *Transaction) UnmarshalJSON(input []byte) error {
 // IsPlainTransferCandidate checks only signed fields. Whether the recipient
 // executes code depends on the active precompiles and the current state.
 func (tx *Transaction) IsPlainTransferCandidate() bool {
-	return tx.data.Recipient != nil && len(tx.data.Payload) == 0 && tx.Type() <= eth.DynamicFeeTxType &&
+	return tx.data.Recipient != nil && len(tx.data.Payload) == 0 && (tx.pq != nil || tx.Type() <= eth.DynamicFeeTxType) &&
 		(tx.typed == nil || len(tx.typed.AccessList()) == 0)
 }
 
@@ -263,7 +280,16 @@ func (tx *Transaction) Hash() common.Hash {
 	if hash := tx.hash.Load(); hash != nil {
 		return hash.(common.Hash)
 	}
-	v := rlpHash(tx)
+	var v common.Hash
+	if tx.pq != nil {
+		raw, err := tx.pq.encode()
+		if err != nil {
+			panic(err)
+		}
+		v = crypto.Keccak256Hash(raw)
+	} else {
+		v = rlpHash(tx)
+	}
 	tx.hash.Store(v)
 	return v
 }
@@ -278,7 +304,12 @@ func (tx *Transaction) Size() common.StorageSize {
 		return size.(common.StorageSize)
 	}
 	c := writeCounter(0)
-	rlp.Encode(&c, &tx.data)
+	if tx.pq != nil {
+		c++ // transaction type
+		rlp.Encode(&c, tx.pq)
+	} else {
+		rlp.Encode(&c, &tx.data)
+	}
 	tx.size.Store(common.StorageSize(c))
 	return common.StorageSize(c)
 }
@@ -300,6 +331,10 @@ func (tx *Transaction) AsMessage(s Signer) (Message, error) {
 		checkNonce: true,
 	}
 
+	if tx.pq != nil {
+		// Message accessors expose pointers and slices. Never alias signed bytes.
+		msg.to, msg.amount, msg.data = tx.To(), tx.Value(), tx.Data()
+	}
 	var err error
 	msg.from, err = Sender(s, tx)
 	return msg, err
@@ -308,6 +343,9 @@ func (tx *Transaction) AsMessage(s Signer) (Message, error) {
 // WithSignature returns a new transaction with the given signature.
 // This signature needs to be in the [R || S || V] format where V is 0 or 1.
 func (tx *Transaction) WithSignature(signer Signer, sig []byte) (*Transaction, error) {
+	if tx.pq != nil {
+		return nil, ErrInvalidNativePQ
+	}
 	if tx.typed != nil {
 		s, ok := signer.(EIP155Signer)
 		if !ok {
@@ -530,6 +568,9 @@ func (m Message) CheckNonce() bool     { return m.checkNonce }
 // Cypherium transports validated blob data inside block bodies, but EIP-4844
 // excludes that data from the signed hash and transaction root.
 func (tx *Transaction) MarshalBinary() ([]byte, error) {
+	if tx.pq != nil {
+		return tx.pq.encode()
+	}
 	if tx.typed != nil {
 		return tx.typed.WithoutBlobTxSidecar().MarshalBinary()
 	}
@@ -544,6 +585,14 @@ func (tx *Transaction) UnmarshalBinary(raw []byte) error {
 }
 
 func (tx *Transaction) decodeTyped(raw []byte) error {
+	if len(raw) >= 2 && IsNativePQType(raw[0]) {
+		var p nativePQEnvelope
+		if err := rlp.DecodeBytes(raw[1:], &p); err != nil {
+			return err
+		}
+		p.kind = raw[0]
+		return tx.setNativePQ(&p)
+	}
 	if len(raw) < 2 || raw[0] == 0 || raw[0] > eth.SetCodeTxType {
 		return errors.New("invalid typed envelope")
 	}
@@ -576,6 +625,9 @@ func (tx *Transaction) setTyped(t *eth.Transaction) error {
 }
 
 func (tx *Transaction) Type() byte {
+	if tx.pq != nil {
+		return tx.pq.kind
+	}
 	if tx.typed == nil {
 		return 0
 	}
@@ -590,7 +642,7 @@ func (tx *Transaction) BlobGas() uint64 {
 	return tx.typed.BlobGas()
 }
 func (tx *Transaction) EffectiveGasPrice(base *big.Int) *big.Int {
-	if tx.Type() < eth.DynamicFeeTxType || base == nil {
+	if tx.typed == nil || tx.Type() < eth.DynamicFeeTxType || base == nil {
 		return tx.GasPrice()
 	}
 	price := new(big.Int).Add(base, tx.typed.GasTipCap())

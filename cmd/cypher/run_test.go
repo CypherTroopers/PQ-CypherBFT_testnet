@@ -17,21 +17,173 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/mldsa"
+	"crypto/rand"
+	"encoding/json"
+	"flag"
 	"fmt"
 	"io/ioutil"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/cypherium/cypher/PQ"
+	"github.com/cypherium/cypher/common"
+	"github.com/cypherium/cypher/common/hexutil"
+	"github.com/cypherium/cypher/crypto"
 	"github.com/cypherium/cypher/internal/cmdtest"
 	"github.com/cypherium/cypher/params"
 	"github.com/cypherium/cypher/rpc"
 	"github.com/docker/docker/pkg/reexec"
 	gethversion "github.com/ethereum/go-ethereum/version"
+	cli "gopkg.in/urfave/cli.v1"
 )
+
+func TestEVMDualKey(t *testing.T) {
+	dir := t.TempDir()
+	flags := flag.NewFlagSet("evm-key", flag.ContinueOnError)
+	for _, f := range app.Flags {
+		f.Apply(flags)
+	}
+	if err := flags.Parse([]string{"--datadir", dir, "--nat", "none", "--bootnodes", "", "--discovery.dns", ""}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := cli.NewContext(app, flags, nil)
+	mining, err := pqKeyDirectory(ctx, "pq")
+	if err != nil || mining != filepath.Join(dir, "keystore", "pq") {
+		t.Fatalf("unexpected mining directory %q: %v", mining, err)
+	}
+	signing, err := pqKeyDirectory(ctx, "evm-pq")
+	if err != nil || signing != filepath.Join(dir, "keystore", "evm-pq") {
+		t.Fatalf("unexpected signing directory %q: %v", signing, err)
+	}
+	password := rand.Text()
+	id, err := pq.NewAccount(signing, password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if accounts, err := pq.ListAccounts(mining); err != nil || len(accounts) != 0 {
+		t.Fatal("EVM key appeared in the mining wallet list", err)
+	}
+	key, err := pq.OpenAccount(signing, id, password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ec, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := crypto.PubkeyToAddress(ec.PublicKey)
+	digest := crypto.Keccak256Hash([]byte("disposable operation"))
+	sig, err := crypto.Sign(digest[:], ec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coSig, err := crypto.SignEVMDual(digest, owner, sig, key)
+	if err != nil || !crypto.VerifyEVMDualSignature(digest, owner, key.PublicKey().Bytes(), sig, coSig) {
+		t.Fatal("failed to sign with an encrypted EVM key", err)
+	}
+}
+
+func TestEVMDualUserOp(t *testing.T) {
+	ec, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := dualRequest{
+		ChainID:    params.NewchainID,
+		EntryPoint: common.HexToAddress(strings.Repeat("11", 20)), Sender: common.HexToAddress(strings.Repeat("22", 20)),
+		Owner: crypto.PubkeyToAddress(ec.PublicKey), PQKeyHash: crypto.Keccak256Hash(key.PublicKey().Bytes()),
+		To: common.HexToAddress(strings.Repeat("33", 20)), Nonce: 9007199254740993,
+		Value: (*hexutil.Big)(big.NewInt(1234567890123456789)), VerificationGasLimit: 120000,
+		CallGasLimit: 150000, PreVerificationGas: 240000, MaxFeePerGas: (*hexutil.Big)(big.NewInt(2e9)), MaxPriorityFeePerGas: (*hexutil.Big)(big.NewInt(1e9)),
+	}
+	file := filepath.Join(t.TempDir(), "request.json")
+	save := func(v any) {
+		t.Helper()
+		data, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Independent ethers v6 TypedDataEncoder hashes. Include non-aligned
+	// execute arguments and integers that must never go through a float.
+	for _, tc := range []struct {
+		data []byte
+		hash string
+	}{
+		{[]byte{}, "0x5aa8d507f4472e2e10284f5c13b68375812d3293c87eefbde7d27992d3d44f3b"},
+		{common.FromHex("0x1234abcd"), "0x161e1191406aa4bd2ef4c3cf47b7d82b05b0b6caf86210b6f70ea9351ac514ad"},
+		{bytes.Repeat([]byte{0x33}, 33), "0x8c9ef877a8e3af41e12d71a596c0e013c5ee1160637552ef3c3a922b697acbf1"},
+	} {
+		r.Data = tc.data
+		r.UserOpHash, err = r.operationHash()
+		if err != nil || r.UserOpHash.Hex() != tc.hash {
+			t.Fatalf("EIP-712 hash %s: %v", r.UserOpHash.Hex(), err)
+		}
+		r.ECDSA, err = crypto.Sign(r.UserOpHash[:], ec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.ECDSA[64] += 27
+		save(r)
+		parsed, err := readDualRequest(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig, err := parsed.cosign(key)
+		if err != nil || !crypto.VerifyEVMDualPayload(r.UserOpHash, r.Owner, r.PQKeyHash, sig) {
+			t.Fatal("invalid dual payload", err)
+		}
+		if _, err := parsed.cosign(other); err == nil {
+			t.Fatal("signed with incorrect PQ key")
+		}
+		parsed.Nonce++
+		if _, err := parsed.cosign(key); err == nil {
+			t.Fatal("signed after operation changed")
+		}
+	}
+	for name, mutate := range map[string]func(*dualRequest){
+		"chain":         func(v *dualRequest) { v.ChainID++ },
+		"EntryPoint":    func(v *dualRequest) { v.EntryPoint[0] ^= 1 },
+		"account":       func(v *dualRequest) { v.Sender[0] ^= 1 },
+		"owner":         func(v *dualRequest) { v.Owner[0] ^= 1 },
+		"nonce":         func(v *dualRequest) { v.Nonce++ },
+		"recipient":     func(v *dualRequest) { v.To[0] ^= 1 },
+		"value":         func(v *dualRequest) { v.Value = (*hexutil.Big)(big.NewInt(1234567890123456790)) },
+		"calldata":      func(v *dualRequest) { v.Data = v.Data[:32] },
+		"verification":  func(v *dualRequest) { v.VerificationGasLimit++ },
+		"gas":           func(v *dualRequest) { v.CallGasLimit++ },
+		"overhead":      func(v *dualRequest) { v.PreVerificationGas++ },
+		"cost":          func(v *dualRequest) { v.MaxFeePerGas = (*hexutil.Big)(big.NewInt(2e9 + 1)) },
+		"oversized fee": func(v *dualRequest) { v.MaxFeePerGas = (*hexutil.Big)(new(big.Int).Lsh(big.NewInt(1), 130)) },
+		"signature":     func(v *dualRequest) { v.ECDSA = nil },
+		"parity":        func(v *dualRequest) { v.ECDSA = bytes.Clone(v.ECDSA); v.ECDSA[64] = 37 },
+	} {
+		changed := r
+		mutate(&changed)
+		save(changed)
+		if _, err := readDualRequest(file); err == nil {
+			t.Errorf("accepted changed %s", name)
+		}
+	}
+}
 
 func tmpdir(t *testing.T) string {
 	dir, err := ioutil.TempDir("", "cypher-test")
@@ -207,5 +359,73 @@ func waitForEndpoint(t *testing.T, endpoint string, timeout time.Duration) {
 			t.Fatal("endpoint", endpoint, "did not open within", timeout)
 		}
 		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+func TestNativePQWallet(t *testing.T) {
+	dir := t.TempDir()
+	flags := flag.NewFlagSet("native-wallet", flag.ContinueOnError)
+	for _, f := range app.Flags {
+		f.Apply(flags)
+	}
+	if err := flags.Parse([]string{"--datadir", dir, "--nat", "none", "--bootnodes", "", "--discovery.dns", ""}); err != nil {
+		t.Fatal(err)
+	}
+	keydir, err := pqKeyDirectory(cli.NewContext(app, flags, nil), "native-pq")
+	if err != nil || keydir != filepath.Join(dir, "keystore", "native-pq") {
+		t.Fatalf("unexpected spending directory %q: %v", keydir, err)
+	}
+	pass := rand.Text()
+	addr, err := pq.NewNativeAccount(keydir, pass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := pq.OpenNativeAccount(keydir, addr, pass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := key.PublicKey().Bytes()
+	if crypto.NativePQAddress(pub) != addr || pq.Address(pub) == addr {
+		t.Fatal("spending and validator addresses must use separate domains")
+	}
+	if _, err := pq.OpenNativeAccount(keydir, addr, rand.Text()); err == nil {
+		t.Fatal("wrong passphrase accepted")
+	}
+	if _, err := pq.OpenAccount(keydir, addr, pass); err == nil {
+		t.Fatal("opened spending wallet as validator")
+	}
+	validator, err := pq.NewAccount(keydir, pass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pq.OpenNativeAccount(keydir, validator, pass); err == nil {
+		t.Fatal("opened validator wallet as spending wallet")
+	}
+}
+
+func TestNativePQInputs(t *testing.T) {
+	for in, want := range map[string]string{
+		"0": "0", "0.000000000000000001": "1", "100": "100000000000000000000",
+		"1.000000000000000001": "1000000000000000001",
+	} {
+		if got, err := parseNativeAmount(in); err != nil || got.String() != want {
+			t.Errorf("amount %q: %v, %v", in, got, err)
+		}
+	}
+	for _, in := range []string{"", "+1", "-0", "1.", ".2", "0x1", "1e3", "3 4", "0.0000000000000000001", strings.Repeat("9", 60)} {
+		if _, err := parseNativeAmount(in); err == nil {
+			t.Errorf("invalid amount %q accepted", in)
+		}
+	}
+	valid := common.HexToAddress("0xAbCdEf").Hex()
+	for _, in := range []string{valid, strings.ToLower(valid), strings.ToUpper(valid)} {
+		if _, err := nativeAddress(in); err != nil {
+			t.Errorf("valid destination %q: %v", in, err)
+		}
+	}
+	for _, in := range []string{"", "0xa1", common.Address{}.Hex(), "0x" + strings.Repeat("0", 34) + "aBcDeF"} {
+		if _, err := nativeAddress(in); err == nil {
+			t.Errorf("invalid destination %q accepted", in)
+		}
 	}
 }

@@ -58,6 +58,7 @@ func TestMainnetEVMUpgradeConfig(t *testing.T) {
 	check := func(c *params.ChainConfig) {
 		t.Helper()
 		if c == nil || c.ChainID == nil || c.ChainID.Cmp(big.NewInt(1616666)) != 0 || !c.TxTimeMillis || !c.PQFromGenesis() || c.Ethash == nil ||
+			!c.PQMiningActive(0) || !c.PQConsensusActive(0, true) || !c.PQConsensusActive(0, false) || !c.RNetQUICActive(0) ||
 			c.BlobBlock != nil || c.AmsterdamBlock != nil || c.DAOForkBlock != nil || c.CheckConfigForkOrder() != nil {
 			t.Fatalf("unexpected Newchain config %v", c)
 		}
@@ -149,19 +150,63 @@ func TestMainnetEVMUpgradeConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Run("premint", func(t *testing.T) {
-		recipient := common.HexToAddress("0xae2c79cAe1027af49795B646c3EdA1a45f615718")
-		account, ok := g.Alloc[recipient]
-		if !ok || len(g.Alloc) != 1 {
-			t.Fatalf("expected %s as the only genesis recipient", recipient.Hex())
-		}
-		if params.NewchainMaxSupplyCPH != 8_000_000_000 || params.NewchainPremintCPH != 1_600_000_000 ||
-			params.NewchainPoWCapCPH != 3_200_000_000 || params.NewchainAIReserveCPH != 3_200_000_000 {
+		if params.NewchainMaxSupplyBFT != 8_000_000_000 || params.NewchainPremintBFT != 1_600_000_000 ||
+			params.NewchainPoWCapBFT != 3_200_000_000 || params.NewchainAIReserveBFT != 3_200_000_000 {
 			t.Fatal("unexpected Newchain supply allocation")
 		}
-		want := new(big.Int).Mul(big.NewInt(params.NewchainPremintCPH), big.NewInt(params.Ether))
-		if account.Balance == nil || account.Balance.Cmp(want) != 0 || st.GetBalance(recipient).Cmp(want) != 0 {
-			t.Fatalf("genesis premint for %s: allocation %v, state %v, want %s wei",
-				recipient.Hex(), account.Balance, st.GetBalance(recipient), want)
+		// The root commits to the migrated state and the Prague history contract.
+		if parent.Root != common.HexToHash("0x78fccd1488b26fdf9eca2585ed9f5802f198e1c3ac1c62f6161645a20727ed7d") {
+			t.Fatalf("unexpected genesis state root %s", parent.Root.Hex())
+		}
+		recipient := common.HexToAddress("0xae2c79cAe1027af49795B646c3EdA1a45f615718")
+		remainder, _ := new(big.Int).SetString("1066898042821836177264125707", 10)
+		if got := st.GetBalance(recipient); got.Cmp(remainder) != 0 {
+			t.Fatalf("premint remainder %s, want %s wei", got, remainder)
+		}
+		// The six exclusions affect native balances only. MEXC keeps its nonce.
+		for addr, nonce := range map[string]uint64{
+			"0xc69b5c726824dc2904be11cd52856fcfefc3c608": 0,
+			"0xba7703b5f3a2a11547a56015bb2fa6ec84728833": 0,
+			"0x59bfdb613750279e5cbe90ed4449ec23d2371130": 0,
+			"0x278129008f24b1d4000568c27a3b1ec2e0e26057": 0,
+			"0x37bb16df8fc1e5941af5aeef2afefbde2ebf6e24": 0,
+			"0x559b817584e2e6d3be422e4e2478565eb467d99e": 1655,
+		} {
+			a := common.HexToAddress(addr)
+			if st.GetBalance(a).Sign() != 0 || st.GetNonce(a) != nonce {
+				t.Fatalf("unexpected balance or nonce for excluded address %s", addr)
+			}
+		}
+		total := new(big.Int)
+		var funded, contracts, slots int
+		for addr, account := range g.Alloc {
+			if !st.Exist(addr) || account.Balance == nil || st.GetBalance(addr).Cmp(account.Balance) != 0 ||
+				st.GetNonce(addr) != account.Nonce || !bytes.Equal(st.GetCode(addr), account.Code) {
+				t.Fatalf("genesis account mismatch at %s", addr.Hex())
+			}
+			total.Add(total, account.Balance)
+			if addr != recipient && account.Balance.Sign() > 0 {
+				funded++
+			}
+			if len(account.Code) != 0 {
+				contracts++
+			}
+			for key, value := range account.Storage {
+				if st.GetState(addr, key) != value {
+					t.Fatalf("storage mismatch at %s slot %s", addr.Hex(), key.Hex())
+				}
+				slots++
+			}
+		}
+		if err := st.Error(); err != nil {
+			t.Fatal(err)
+		}
+		if len(g.Alloc) != 3784 || funded != 1365 || contracts != 1449 || slots != 16825 {
+			t.Fatalf("unexpected migration counts: accounts %d, funded %d, contracts %d, slots %d", len(g.Alloc), funded, contracts, slots)
+		}
+		want := new(big.Int).Mul(big.NewInt(params.NewchainPremintBFT), big.NewInt(params.Ether))
+		if total.Cmp(want) != 0 {
+			t.Fatalf("genesis premint %s, want %s wei", total, want)
 		}
 	})
 	addr := common.Address(ethparams.HistoryStorageAddress)
@@ -802,6 +847,52 @@ func TestExecutionConsensusLimits(t *testing.T) {
 		if (err == nil) != tc.valid {
 			t.Fatalf("block %d gas %d: %v", tc.n, tc.gas, err)
 		}
+	}
+}
+
+func TestEVMDualActivation(t *testing.T) {
+	addr := common.HexToAddress("0x0c44")
+	otherID, disabled, beforeOsaka := *params.MainnetChainConfig, *params.MainnetChainConfig, *params.MainnetChainConfig
+	otherID.ChainID = big.NewInt(161666)
+	disabled.PQActivationKeyHeight = nil
+	beforeOsaka.OsakaBlock = big.NewInt(1)
+	for _, tc := range []struct {
+		name   string
+		cfg    *params.ChainConfig
+		height int64
+		active bool
+	}{
+		{"newchain", params.MainnetChainConfig, 0, true},
+		{"old chain", params.LegacyMainnetChainConfig, 400600, false},
+		{"other id", &otherID, 0, false},
+		{"no PQ genesis", &disabled, 0, false},
+		{"before Osaka", &beforeOsaka, 0, false},
+		{"after Osaka", &beforeOsaka, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := executionState(t)
+			n := big.NewInt(tc.height)
+			env := vm.NewEVM(vm.Context{BlockNumber: n, GasPrice: new(big.Int), Difficulty: common.Big1}, st, tc.cfg, vm.Config{})
+			defer env.Execution.Release()
+			if IsFixedTransferRecipient(tc.cfg, n, st, &addr) == tc.active {
+				t.Fatal("transfer price classification does not match verifier activation")
+			}
+			if env.Execution.StateDB.AddressInAccessList(ethcommon.Address(addr)) != tc.active {
+				t.Fatal("precompile warmth does not match activation")
+			}
+			if ethvm.ActivePrecompiledContracts(env.Execution.GetRules())[ethcommon.Address(addr)] != nil {
+				t.Fatal("modified upstream precompiles")
+			}
+			out, left, err := env.Call(vm.AccountRef(common.Address{}), addr, nil, 25000, new(big.Int))
+			if err != nil || tc.active && (len(out) != 32 || left != 0) || !tc.active && (len(out) != 0 || left != 25000) {
+				t.Fatalf("unexpected verifier output %x, gas left %d, error %v", out, left, err)
+			}
+			if tc.active {
+				if _, _, err := env.Call(vm.AccountRef(common.Address{}), addr, nil, 24999, new(big.Int)); !errors.Is(err, vm.ErrOutOfGas) {
+					t.Fatal("insufficient verifier gas accepted", err)
+				}
+			}
+		})
 	}
 }
 

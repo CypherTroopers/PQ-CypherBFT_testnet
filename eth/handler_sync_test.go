@@ -535,6 +535,11 @@ func TestEthPooledTransactions(t *testing.T) {
 		types.NewTransaction(0, to, big.NewInt(1), 21000, big.NewInt(params.GWei), nil),
 		types.NewTypedTransaction(&ethtypes.DynamicFeeTx{ChainID: big.NewInt(16166), To: (*ethcommon.Address)(&to), Gas: 21000, GasFeeCap: big.NewInt(params.GWei), GasTipCap: big.NewInt(1)}),
 	}
+	testPooledTransactionExchange(t, txs)
+}
+
+func testPooledTransactionExchange(t *testing.T, txs types.Transactions) {
+	t.Helper()
 	pool := wirePool{txs: txs}
 	for version := 65; version <= 69; version++ {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {

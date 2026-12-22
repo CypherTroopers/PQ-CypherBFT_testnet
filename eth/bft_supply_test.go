@@ -86,7 +86,7 @@ func TestBFTSupply(t *testing.T) {
 			t.Errorf("%s = %v, want %d", name, report[name], want)
 		}
 	}
-	if report["unit"] != "CPH" || report["genesisHash"] != hash.Hex() ||
+	if report["unit"] != "BFT" || report["genesisHash"] != hash.Hex() ||
 		report["keyGenesisHash"] != e.keyBlockChain.Genesis().Hash().Hex() || report["committeeHash"] != tx.ExtraData {
 		t.Fatal("wrong units or chain identity")
 	}
@@ -99,6 +99,11 @@ func TestBFTSupply(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer js.Stop(false)
+	out.Reset()
+	js.Evaluate("eth.BFTsupply.unit")
+	if !strings.Contains(out.String(), "BFT") {
+		t.Fatal("wrong eth.BFTsupply unit")
+	}
 	out.Reset()
 	js.Evaluate("eth.BFTsupply.totalSupply")
 	if !strings.Contains(out.String(), "1600000000") {

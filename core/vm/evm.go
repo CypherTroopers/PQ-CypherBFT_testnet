@@ -587,13 +587,17 @@ func (evm *EVM) newExecutionVM() *ethvm.EVM {
 		opts.Tracer = evm.executionTracer(evm.vmConfig.Tracer)
 	}
 	m := ethvm.NewEVM(ctx, state, cfg, opts)
+	rules := m.GetRules()
+	if dualVerifierActive(evm.chainConfig, rules) {
+		state.dualVerifier = true
+		m.SetPrecompiles(ExecutionPrecompiles(evm.chainConfig, rules))
+	}
 	price, _ := uint256.FromBig(evm.GasPrice)
 	if price == nil {
 		price = new(uint256.Int)
 	}
 	m.SetTxContext(ethvm.TxContext{Origin: ethcommon.Address(evm.Origin), GasPrice: price})
 	// Direct runtime calls bypass ApplyMessage. Warm their initial accounts too.
-	rules := m.GetRules()
 	state.Prepare(rules, m.Origin, ctx.Coinbase, nil, ethvm.ActivePrecompiles(rules), nil)
 	return m
 }

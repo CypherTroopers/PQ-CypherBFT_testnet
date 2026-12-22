@@ -29,9 +29,12 @@ import (
 	ethparams "github.com/ethereum/go-ethereum/params"
 )
 
+// NewchainID identifies the PQ-from-genesis EVM network.
+const NewchainID = 1616666
+
 // Genesis hashes to enforce below configs on.
 var (
-	MainnetGenesisHash       = common.HexToHash("0x5fff170bd0245ddd2b5acee43d7ff1c41dc4b34984560a010a3edd07f77c4a3c")
+	MainnetGenesisHash       = common.HexToHash("0x81051e5e7405480011901e5eb276123c9122bbc4d6b8f3ffcb8b939e906ae2b7")
 	MainnetKeyGenesisHash    = common.HexToHash("0x380168395733cd8f00e58a9b1b326a85e4bad8289b0aeb0e8b0b15747585675c")
 	LegacyMainnetGenesisHash = common.HexToHash("0xe8186a2e15328b38547348dec5d25b051bc1d17681c66b8c8ac15c06afa223c6")
 	RopstenGenesisHash       = common.HexToHash("0x1d2bc30c28ad041bc4e426dfe92327d5dff58d442d671106e32309d4e374bd85")
@@ -70,7 +73,7 @@ var CheckpointOracles = map[common.Hash]*CheckpointOracleConfig{
 var (
 	// MainnetChainConfig activates all scheduled Newchain execution rules at genesis.
 	MainnetChainConfig = &ChainConfig{
-		ChainID:             big.NewInt(1616666),
+		ChainID:             big.NewInt(NewchainID),
 		TxTimeMillis:        true,
 		HomesteadBlock:      big.NewInt(0),
 		DAOForkBlock:        nil,
@@ -716,6 +719,13 @@ func (c *ChainConfig) PQFromGenesis() bool {
 	return c != nil && !c.HasPQRegistration() && c.ChainID != nil && c.ChainID.Sign() > 0 &&
 		c.PQActivationKeyHeight != nil && c.PQActivationKeyHeight.Sign() == 0 &&
 		c.RNetQUICKeyHeight != nil && c.RNetQUICKeyHeight.Sign() == 0
+}
+
+// IsNativePQ enables single-signature PQ EVM transactions from Newchain
+// genesis. Legacy networks and committee migration schedules are unaffected.
+func (c *ChainConfig) IsNativePQ(num *big.Int) bool {
+	return c.PQFromGenesis() && c.ChainID.IsUint64() && c.ChainID.Uint64() == NewchainID &&
+		c.IsEIP155(num) && c.IsBerlin(num) && c.IsOsaka(num)
 }
 
 // HasPQSchedule includes partial schedules so callers validate them before

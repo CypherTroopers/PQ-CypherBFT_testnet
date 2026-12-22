@@ -23,13 +23,23 @@ import (
 	"github.com/cypherium/cypher/common"
 )
 
-// Newchain supply in whole CPH. The AI allocation remains unissued.
+// Newchain supply in whole BFT. The AI allocation remains unissued.
 const (
-	NewchainMaxSupplyCPH = 8_000_000_000
-	NewchainPremintCPH   = 1_600_000_000
-	NewchainAIReserveCPH = 3_200_000_000
-	NewchainPoWCapCPH    = NewchainMaxSupplyCPH - NewchainPremintCPH - NewchainAIReserveCPH
-	NewchainPoWRewardCPH = 5
+	NewchainCurrencySymbol = "BFT"
+	NewchainMaxSupplyBFT   = 8_000_000_000
+	NewchainPremintBFT     = 1_600_000_000
+	NewchainAIReserveBFT   = 3_200_000_000
+	NewchainPoWCapBFT      = NewchainMaxSupplyBFT - NewchainPremintBFT - NewchainAIReserveBFT
+	NewchainPoWRewardBFT   = 5
+)
+
+// Keep the original exported names for existing Go callers.
+const (
+	NewchainMaxSupplyCPH = NewchainMaxSupplyBFT
+	NewchainPremintCPH   = NewchainPremintBFT
+	NewchainAIReserveCPH = NewchainAIReserveBFT
+	NewchainPoWCapCPH    = NewchainPoWCapBFT
+	NewchainPoWRewardCPH = NewchainPoWRewardBFT
 )
 
 const (

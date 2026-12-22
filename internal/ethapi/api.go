@@ -54,7 +54,6 @@ import (
 	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
 	ethcore "github.com/ethereum/go-ethereum/core"
 	eth "github.com/ethereum/go-ethereum/core/types"
-	ethvm "github.com/ethereum/go-ethereum/core/vm"
 	ethparams "github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
 )
@@ -1471,6 +1470,8 @@ type RPCTransaction struct {
 	V                *hexutil.Big    `json:"v"`
 	R                *hexutil.Big    `json:"r"`
 	S                *hexutil.Big    `json:"s"`
+	PQPublicKey      hexutil.Bytes   `json:"pqPublicKey,omitempty"`
+	PQSignature      hexutil.Bytes   `json:"pqSignature,omitempty"`
 }
 
 // newRPCTransaction returns a transaction that will serialize to the RPC
@@ -1497,7 +1498,13 @@ func newRPCTransaction(tx *types.Transaction, blockHash common.Hash, blockNumber
 		R:        (*hexutil.Big)(r),
 		S:        (*hexutil.Big)(s),
 	}
-	if t := tx.Typed(); t != nil {
+	if types.IsNativePQType(tx.Type()) {
+		result.Type = hexutil.Uint64(tx.Type())
+		result.ChainID = (*hexutil.Big)(tx.ChainId())
+		result.PQPublicKey, result.PQSignature = tx.NativePQSignature()
+		// Keep the standard RPC keys. A native PQ signature has no ECDSA components.
+		result.V, result.R, result.S = nil, nil, nil
+	} else if t := tx.Typed(); t != nil {
 		list := t.AccessList()
 		if list == nil {
 			list = eth.AccessList{}
@@ -1652,7 +1659,7 @@ func (s *PublicTransactionPoolAPI) GetTransactionByHash(ctx context.Context, has
 	}
 	if tx != nil {
 		result := newRPCTransaction(tx, blockHash, blockNumber, index)
-		if tx.Type() >= 2 {
+		if tx.Typed() != nil && tx.Type() >= eth.DynamicFeeTxType {
 			head, err := s.b.HeaderByHash(ctx, blockHash)
 			if err != nil {
 				return nil, err
@@ -1731,7 +1738,7 @@ func (s *PublicTransactionPoolAPI) GetTransactionReceipt(ctx context.Context, ha
 	}
 	fields["type"] = hexutil.Uint64(tx.Type())
 	fields["effectiveGasPrice"] = (*hexutil.Big)(tx.GasPrice())
-	if tx.Type() >= 2 {
+	if tx.Typed() != nil && tx.Type() >= eth.DynamicFeeTxType {
 		head, err := s.b.HeaderByHash(ctx, blockHash)
 		if err != nil {
 			return nil, err
@@ -2627,7 +2634,7 @@ func (s *PublicEthereumAPI) Config(ctx context.Context) (map[string]interface{},
 		cfg := c.ExecutionConfig(n)
 		id := forkid.IDAt(c, genesis.Hash(), n.Uint64())
 		precompiles := make(map[string]ethcommon.Address)
-		for addr, p := range ethvm.ActivePrecompiledContracts(cfg.Rules(n, c.IsShanghai(n), 0)) {
+		for addr, p := range vm.ExecutionPrecompiles(c, cfg.Rules(n, c.IsShanghai(n), 0)) {
 			precompiles[p.Name()] = addr
 		}
 		contracts := make(map[string]ethcommon.Address)

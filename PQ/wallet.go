@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/cypherium/cypher/common"
+	"github.com/cypherium/cypher/crypto"
 	"golang.org/x/crypto/scrypt"
 )
 
@@ -39,6 +40,7 @@ func ValidRewardAddress(public, payout string) bool {
 // Store a version, random salt and AES-GCM sealed seed. Bind the wallet
 // address and version to the ciphertext. No key material enters eth.accounts.
 const walletVersion = "CPH-PQ-1"
+const nativeWalletVersion = "CPH-TX-1"
 const saltSize = 32
 
 func walletCipher(password string, salt []byte) (cipher.AEAD, error) {
@@ -81,12 +83,22 @@ func parsePublicKey(public string) *mldsa.PublicKey {
 func filename(addr common.Address) string { return hex.EncodeToString(addr[:]) + ".pq" }
 
 func NewAccount(dir, password string) (common.Address, error) {
+	return newAccount(dir, password, walletVersion, Address)
+}
+
+// NewNativeAccount creates a spending key. Its authenticated wallet format
+// and address are separate from validator and ERC-4337 co-signing keys.
+func NewNativeAccount(dir, password string) (common.Address, error) {
+	return newAccount(dir, password, nativeWalletVersion, crypto.NativePQAddress)
+}
+
+func newAccount(dir, password, version string, address func([]byte) common.Address) (common.Address, error) {
 	var zero common.Address
 	sk, err := mldsa.GenerateKey(mldsa.MLDSA44())
 	if err != nil {
 		return zero, err
 	}
-	addr := Address(sk.PublicKey().Bytes())
+	addr := address(sk.PublicKey().Bytes())
 	seed := sk.Bytes()
 	defer clear(seed)
 	salt := make([]byte, saltSize)
@@ -95,7 +107,7 @@ func NewAccount(dir, password string) (common.Address, error) {
 	if err != nil {
 		return zero, err
 	}
-	data := aead.Seal(append([]byte(walletVersion), salt...), nil, seed, append([]byte(walletVersion), addr[:]...))
+	data := aead.Seal(append([]byte(version), salt...), nil, seed, append([]byte(version), addr[:]...))
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		return zero, err
 	}
@@ -149,6 +161,14 @@ func ListAccounts(dir string) ([]common.Address, error) {
 }
 
 func OpenAccount(dir string, addr common.Address, password string) (*mldsa.PrivateKey, error) {
+	return openAccount(dir, addr, password, walletVersion, Address)
+}
+
+func OpenNativeAccount(dir string, addr common.Address, password string) (*mldsa.PrivateKey, error) {
+	return openAccount(dir, addr, password, nativeWalletVersion, crypto.NativePQAddress)
+}
+
+func openAccount(dir string, addr common.Address, password, version string, address func([]byte) common.Address) (*mldsa.PrivateKey, error) {
 	f, err := os.Open(filepath.Join(dir, filename(addr)))
 	if err != nil {
 		return nil, err
@@ -158,15 +178,15 @@ func OpenAccount(dir string, addr common.Address, password string) (*mldsa.Priva
 	if err != nil {
 		return nil, err
 	}
-	const offset = len(walletVersion) + saltSize
-	if len(data) != offset+12+mldsa.PrivateKeySize+16 || !bytes.HasPrefix(data, []byte(walletVersion)) {
+	offset := len(version) + saltSize
+	if len(data) != offset+12+mldsa.PrivateKeySize+16 || !bytes.HasPrefix(data, []byte(version)) {
 		return nil, fmt.Errorf("invalid PQ wallet %s", addr.Hex())
 	}
-	aead, err := walletCipher(password, data[len(walletVersion):offset])
+	aead, err := walletCipher(password, data[len(version):offset])
 	if err != nil {
 		return nil, err
 	}
-	seed, err := aead.Open(nil, nil, data[offset:], append([]byte(walletVersion), addr[:]...))
+	seed, err := aead.Open(nil, nil, data[offset:], append([]byte(version), addr[:]...))
 	if err != nil {
 		return nil, errors.New("wrong PQ passphrase or corrupt wallet")
 	}
@@ -175,7 +195,7 @@ func OpenAccount(dir string, addr common.Address, password string) (*mldsa.Priva
 	if err != nil {
 		return nil, err
 	}
-	if Address(key.PublicKey().Bytes()) != addr {
+	if address(key.PublicKey().Bytes()) != addr {
 		return nil, errors.New("PQ wallet address mismatch")
 	}
 	return key, nil
