@@ -11,7 +11,7 @@ needed. Run the following as the same user who will run PM2.
 ### 1. Build
 
 ```bash
-git clone --branch Newchain --single-branch https://github.com/CypherTroopers/PQ-CypherBFT_testnet.git "$HOME/PQ-CypherBFT_testnet" &&
+git clone --branch PQ-CypherBFTquadruple --single-branch https://github.com/CypherTroopers/PQ-CypherBFT_testnet.git "$HOME/PQ-CypherBFT_testnet" &&
 cd "$HOME/PQ-CypherBFT_testnet" &&
 ./update.sh &&
 export PATH="/usr/local/go/bin:/usr/local/bin:${CARGO_HOME:-$HOME/.cargo}/bin:$PATH" &&
