@@ -1,13 +1,96 @@
-cypher Tutorial
-===
+# PQ-CypherBFT testnet
 
-Public iP for VPS is needed
---
-Your ip of your machine or VPS which used to deploy cypher node  must be `public IP`.such AWS ec2 which has `public IP` to deploy your cypher node!
-Please open 8000,6000,9090,7100 ports for UDP and TCP rule for VPS.
+**Network and Chain ID 1616666 · BFT · [Explorer](https://exp.funoncypherium.org/)**
 
-Go version
---
+## Run a miner on Linux
+
+Use one Debian or Ubuntu x86-64 server per node. You need a reachable public IPv4
+and a user with sudo access or root. Install Git and CA certificates first if
+needed. Run the following as the same user who will run PM2.
+
+### 1. Build
+
+```bash
+git clone --branch Newchain --single-branch https://github.com/CypherTroopers/PQ-CypherBFT_testnet.git "$HOME/PQ-CypherBFT_testnet" &&
+cd "$HOME/PQ-CypherBFT_testnet" &&
+./update.sh &&
+export PATH="/usr/local/go/bin:/usr/local/bin:${CARGO_HOME:-$HOME/.cargo}/bin:$PATH" &&
+make cypher
+```
+
+[update.sh](update.sh) installs or updates system packages, Go, Node.js, npm and
+PM2. It installs Rust and Cargo for the invoking user. Keep both `build/bin/cypher`
+and `build/bin/qc` in place. Run the remaining commands from this repository.
+
+### 2. Choose one PM2 role
+
+| Role | Start once | PM2 name |
+| --- | --- | --- |
+| Local miner | `./start-miner.sh` | `cypher-miner` |
+| Miner with public HTTP RPC | `./start-rpc-miner.sh` | `cypher-rpc-miner` |
+
+- Allow TCP and UDP **30303** for peers and UDP **7012** for QUIC (base 7002 + 10).
+  Behind NAT, forward the same ports. Only the RPC role needs TCP **8000**.
+- To set your advertised IPv4 yourself, export `NODE_IP` before launch.
+  Otherwise the launcher requests it from `https://ifconfig.io`.
+- On first start, the launcher initializes `$HOME/chaindb-1616666` from the
+  bundled `genesis.json`. To use another directory, export `CYPHER_DATADIR`
+  before launch. Use only a database for this exact genesis. The two roles
+  share the same data and wallets. `./start-miner.sh --setup-only` prepares
+  the directory without starting PM2 or the node.
+- Both roles load [bft-peers.toml](bft-peers.toml) with `--config`. Its single
+  public P2P node is also the discovery v4/v5 bootstrap node. If the seed is
+  offline and you have no saved peers, ask the operator for a reachable enode
+  and use `admin.addPeer("enode://…")` over IPC.
+
+**Public RPC** exposes HTTP on all IPv4 interfaces at port 8000 after checking
+the chain ID, network ID and both genesis hashes. The gateway allows selected
+calls including `eth_BFTsupply` and `eth_sendRawTransaction`. It accepts the
+advertised IPv4 or a local Host header. Keep the node backend on
+`127.0.0.1:18545` and use local IPC for administration. For HTTPS, put a
+reverse proxy in front of the gateway and forward the Host `127.0.0.1:8000`.
+
+### 3. Sync and start mining
+
+Check `pm2 status`. Both roles use the same local IPC console. If you set
+`CYPHER_DATADIR` at launch, export the same value in this shell before attaching.
+
+```bash
+./atach.sh
+```
+
+Run these commands one at a time at the IPC prompt.
+
+```javascript
+net.peerCount
+eth.syncing
+eth.blockNumber
+eth.keyBlockNumber
+```
+
+Wait for at least one peer, `eth.syncing` to return `false` and block heights
+to catch up with the explorer. Then run
+
+```javascript
+miner.start()
+miner.status()
+```
+
+Create or select a local ML-DSA-44 mining wallet. Enter a separate EVM reward
+address you control and confirm both addresses. Enter the passphrase only at
+the hidden prompts. Back up the encrypted `keystore/pq/*.pq` file and keep its
+passphrase separately. See [mining and rewards](#newchain-mining-and-rewards)
+and the [two-seat rule](#trusted-pq-mining-wallets).
+
+Type `exit` to leave IPC. Use `pm2 logs cypher-miner --lines 30 --nostream`
+to check logs, or substitute `cypher-rpc-miner`. A PM2 restart restarts the
+node with its stored environment. Repeat step 3 with your existing wallet to
+resume mining. To change roles, remove the old PM2 entry first with
+`pm2 delete cypher-miner` or `pm2 delete cypher-rpc-miner`. This preserves
+the database and keys. Check committee availability before stopping a validator.
+
+## Network and toolchain details
+
 The module requires [Go 1.27.5](https://go.dev/dl/) or newer. With
 `GOTOOLCHAIN=auto`, run `go version` in the repository to select the required
 toolchain before building. By default, the node advertises eth/66–69 and
@@ -258,63 +341,11 @@ If `GO111MODULE=off` was previously saved globally, remove that override once:
 go env -u GO111MODULE
 ```
 
-Bls crypto gmplib 
---
- ``` 
-apt-get update && apt-get install -y gcc cmake libssl-dev openssl libgmp-dev bzip2 m4 build-essential git curl gcc libc-dev wget texinfo
+## Manual node setup
 
-wget https://ftp.gnu.org/gnu/gmp/gmp-6.1.2.tar.bz2
-tar -xjf gmp-6.1.2.tar.bz2
-cd gmp-6.1.2
-./configure --prefix=/usr --enable-cxx --disable-static --docdir=/usr/share/doc/gmp-6.1.2
-sudo make  
-sudo make html  
-sudo make check  
-sudo make install  
-sudo make install-html 
-sudo cp -rf /usr/lib/libgmp* /usr/local/lib/
- ``` 
-Install the openssl
---
-
-for linux
- ```
-sudo apt-get install openssl
-sudo apt-get install libssl-dev
- ```
-for mac:
- ```
-git clone https://github.com/openssl/openssl
-cd openssl
-sudo ./config --prefix=/usr/local/openssl
-make
-make install
-openssl version
- ```
-Download repository
----
- We suggest you switch your computer account to root account
- #### 1. Install Git:
-   for linux,run follow command:
-    ```
-   sudo apt-get install git  
-    ```
-
-   for mac,visit follow URL to install:
-    ```
-    http://sourceforge.net/projects/git-osx-installer/
-    ```
- #### 2. Open the terminal and clone repository:
- ```
-  git clone --branch Newchain --single-branch https://github.com/CypherTroopers/PQ-CypherBFT_testnet.git cypher
-  cd cypher
-  ls
-  make cypher
- ```
-Tips:according to you system,please copy `./crypto/bls/lib/yoursystem/*` to `./crypto/bls/lib/` for bls library.
-
- Run the cypher
- ---
+The [PM2 launchers](#run-a-miner-on-linux) perform first-time initialization.
+The manual examples below use a separate directory called `chaindbname`.
+Use the same [build steps](#1-build) for either workflow.
 
 #### Prepare the PQ genesis
 
@@ -468,7 +499,8 @@ reachable bootnode, static peer or `admin.addPeer(...)`. A matching
 
 ```sh
 ./build/bin/cypher --datadir chaindbname --networkid 1616666 --syncmode full \
-  --nat "extip:<local-advertised-IP>" --rnetport 7002
+  --config ./bft-peers.toml --bootnodes "" --discovery.dns "" \
+  --nat "extip:<local-advertised-IP>" --port 30303 --rnetport 7002
 ```
 
 After `miner.start()`, a current committee member can discover missing
@@ -484,53 +516,33 @@ such as `--rnetpeers "<peer-IP>:7002"` with a reachable validator's **base**
 RNet port. Without P2P connectivity or a reachable validator, a fresh node
 cannot discover the committee.
 
- #### start up parameters help
-    
-   The IPC interface is enabled by default and exposes all the APIs supported by `cypher`,
-    whereas the HTTP and WS interfaces need to manually be enabled and only expose a
-    subset of APIs due to security reasons. These can be turned on/off and configured as
-    you'd expect.
-    
-   HTTP based JSON-RPC API options:
-    
-   * `--addr` HTTP-RPC server listening interface (default: `localhost`)
-   * `--rpcport` HTTP-RPC server listening port (default: `8000`)
-   * `--port` P2P listening port (default: `6000`)
-   * `--api` API's offered over the HTTP-RPC interface (default: `eth,net,web3`)
-   * `--corsdomain` Comma separated list of domains from which to accept cross origin requests (browser enforced)
-   * `--ws` Enable the WS-RPC server
-   * `--wsaddr` WS-RPC server listening interface (default: `localhost`)
-   * `--wsport` WS-RPC server listening port (default: `8000`)
-   * `--wsorigins` Origins from which to accept websockets requests
-   * `--rpcapi` API's offered over the IPC-RPC interface (default: `admin,debug,eth,miner,net,personal,shh,txpool,web3`)
-   * `--ipcpath` Filename for IPC socket/pipe within the datadir (explicit paths escape it)
-   * `--nat value`  NAT port mapping mechanism (any|none|upnp|pmp|extip:<IP>) (default: "any")
-   * `--rnetport` Committee base port (default `7002`)
-   * `--rnetpeers` Optional comma-separated Newchain committee bootstrap hints (`IP:rnetport`)
-   * `--verbosity` Output log level,max value is 6(default: `4`)
-   * `--datadir` Data directory for the databases and keystore
-   * `--networkid` Network identifier (1616666 for Newchain)
-   * `--datadir` Blockchain garbage collection mode ("full", "archive") (default: "full")
-   * `--bootnodes`  The first time a node connects to the network it uses one of the predefined bootnodes. Through these bootnodes a node can join the network and find other nodes.
-   * `--mine`  Enable mining	
-   * `--console` Start an interactive JavaScript environment
-    
-   You'll need to use your own programming environments' capabilities (libraries, tools, etc) to
-   connect via HTTP, WS or IPC to a `cypher` node configured with the above flags. You
-   can reuse the same connection for multiple requests!
-    
-   **Note: Please understand the security implications of opening up an S based
-   transport before doing so! Hackers on the internet are actively trying to subvert
-   Cypherium nodes with exposed APIs! Further, all browser tabs can access locally
-   running web servers, so malicious web pages could try to subvert locally available
-   API
-    
-Congratulations! You have started cypherium node successfully!
+#### Manual startup options
+
+Use `./build/bin/cypher --help` for the full list. HTTP and WebSocket servers
+are disabled by default. Local IPC supports administrative calls and the
+interactive mining prompt.
+
+| Option | Purpose |
+| --- | --- |
+| `--datadir` | Store the databases and keystore here. |
+| `--networkid 1616666` | Join the PQ-CypherBFT testnet. |
+| `--syncmode full` | Import full blocks. |
+| `--gcmode archive` | Retain historical state. Both PM2 roles use archive mode. |
+| `--config` | Read a TOML file, including static peers. |
+| `--bootnodes` | Set comma-separated discovery seeds. An empty value clears the built-in list. |
+| `--port` | Listen for P2P traffic on TCP and UDP (default 30303). |
+| `--nat extip:<IP>` | Advertise a reachable IPv4 address. |
+| `--rnetport` | Set the committee base port (default 7002). QUIC listens 10 ports higher. |
+| `--rnetpeers` | Supply optional committee hints as a comma-separated list of `IP:rnetport` pairs. |
+| `--ipcpath` | Set the IPC socket path (default `cypher.ipc` under the data directory). |
+| `--http` | Enable the node HTTP API. The RPC launcher keeps this on loopback behind the gateway. |
+| `--http.addr`, `--http.port`, `--http.api` | Set the HTTP listen address, port and modules. |
+| `--ws`, `--ws.addr`, `--ws.port`, `--ws.api` | Enable and configure WebSocket RPC. |
 
 With the database up and running, try out these commands
 --
 
-#### 1. eth.txBlockNumber
+#### 1. eth.blockNumber
 Check the transaction block height.
 #### 2. personal.newAccount()
 Enter and confirm a passphrase when prompted.
