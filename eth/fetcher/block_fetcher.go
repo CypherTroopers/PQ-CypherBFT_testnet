@@ -79,7 +79,7 @@ type headerRequesterFn func(common.Hash) error
 // bodyRequesterFn is a callback type for sending a body retrieval request.
 type bodyRequesterFn func([]common.Hash) error
 
-// headerVerifierFn is a callback type to verify a block's header for fast propagation.
+// headerVerifierFn is a callback type to verify a block's header before import.
 type headerVerifierFn func(header *types.Header) error
 
 // blockBroadcasterFn is a callback type for broadcasting a block to connected peers.
@@ -776,9 +776,7 @@ func (f *BlockFetcher) importHeaders(peer string, header *types.Header) {
 	}()
 }
 
-// importBlocks spawns a new goroutine to run a block insertion into the chain. If the
-// block's number is at the same height as the current import phase, it updates
-// the phase states accordingly.
+// importBlocks imports a block asynchronously before relaying it to peers.
 func (f *BlockFetcher) importBlocks(peer string, block *types.Block) {
 	hash := block.Hash()
 
@@ -793,19 +791,9 @@ func (f *BlockFetcher) importBlocks(peer string, block *types.Block) {
 			log.Debug("Unknown parent of propagated block", "peer", peer, "number", block.Number(), "hash", hash, "parent", block.ParentHash())
 			return
 		}
-		// Quickly validate the header and propagate the block if it passes
-		switch err := f.verifyHeader(block.Header()); err {
-		case nil:
-			// All ok, quickly propagate to our peers
-			blockBroadcastOutTimer.UpdateSince(block.ReceivedAt)
-			go f.broadcastBlock(block, true)
-
-		case consensus.ErrFutureBlock:
-			// Weird future block, don't fail, but neither propagate
-
-		default:
-			// Something went very wrong, drop the peer
-			log.Debug("Propagated block verification failed", "peer", peer, "number", block.Number(), "hash", hash, "err", err)
+		headerErr := f.verifyHeader(block.Header())
+		if headerErr != nil && headerErr != consensus.ErrFutureBlock {
+			log.Debug("Propagated block verification failed", "peer", peer, "number", block.Number(), "hash", hash, "err", headerErr)
 			f.dropPeer(peer)
 			return
 		}
@@ -814,9 +802,23 @@ func (f *BlockFetcher) importBlocks(peer string, block *types.Block) {
 			log.Debug("Propagated block import failed", "peer", peer, "number", block.Number(), "hash", hash, "err", err)
 			return
 		}
-		// If import succeeded, broadcast the block
+		// NewBlockMsg can trigger an immediate header request. A nil import
+		// error can also mean the block was skipped or queued for later.
+		stored := f.getBlock(hash)
+		if stored == nil {
+			return
+		}
+		// The hash excludes the certificate. Relay the stored version if
+		// another import won, keeping arrival metadata off the cached block.
+		relay := stored.WithSeal(stored.Header())
+		relay.ReceivedAt, relay.ReceivedFrom = block.ReceivedAt, block.ReceivedFrom
+		// Queue the full block first so only the remaining peers get its hash.
+		if headerErr == nil {
+			blockBroadcastOutTimer.UpdateSince(block.ReceivedAt)
+			f.broadcastBlock(relay, true)
+		}
 		blockAnnounceOutTimer.UpdateSince(block.ReceivedAt)
-		go f.broadcastBlock(block, false)
+		f.broadcastBlock(relay, false)
 
 		// Invoke the testing hook if needed
 		if f.importedHook != nil {

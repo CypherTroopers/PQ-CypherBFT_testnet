@@ -25,6 +25,7 @@ import (
 
 type observedSealer struct {
 	consensus.Engine
+	first  *types.Candidate
 	starts atomic.Int32
 	began  chan struct{}
 	abort  chan struct{}
@@ -32,6 +33,7 @@ type observedSealer struct {
 
 func (s *observedSealer) SealCandidate(c *types.Candidate, stop <-chan struct{}) (*types.Candidate, error) {
 	if s.starts.Add(1) == 1 {
+		s.first = c
 		close(s.began)
 		<-stop
 		close(s.abort)
@@ -44,7 +46,7 @@ func TestMiningRestartResetsPayoutAndKeepsOneSealPerKey(t *testing.T) {
 	if err := bls.Init(bls.CurveFp254BNb); err != nil {
 		t.Fatal(err)
 	}
-	cfg := *params.MainnetChainConfig
+	cfg := *params.LegacyMainnetChainConfig
 	cfg.RnetPort, cfg.GenCommittee = "9200", make(params.GenesisCommittee)
 	for i := range 4 {
 		var sk bls.SecretKey

@@ -190,7 +190,7 @@ func CalcGasLimit(parent *types.Block, gasFloor, gasCeil uint64) uint64 {
 // An old KeyHash supplied by the proposer must never select the BLS verifier.
 func (bc *BlockChain) PQBlockVoters(block *types.Block) (*pq.Voters, error) {
 	cfg := bc.chainConfig
-	if !cfg.HasPQRegistration() || block.NumberU64() == 0 {
+	if !cfg.HasPQSchedule() || block.NumberU64() == 0 {
 		return nil, nil
 	}
 	if err := cfg.CheckPQWindow(); err != nil {

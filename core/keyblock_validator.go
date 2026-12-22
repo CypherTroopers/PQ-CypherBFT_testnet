@@ -208,7 +208,25 @@ func (kbc *KeyBlockChain) DerivePQCommittee(block *types.KeyBlock, address strin
 			return nil, types.ErrInvalidCommittee
 		}
 		in := &common.Cnode{Public: block.InPubKey(), CoinBase: block.InAddress(), Address: address}
-		out := next.Add(in, index, block.OutAddress(1))
+		var out *common.Cnode
+		if kbc.Config().PQFromGenesis() {
+			if !pq.ValidRewardAddress(in.Public, in.CoinBase) {
+				return nil, types.ErrInvalidCommittee
+			}
+			target := ""
+			if block.OutAddress(0) != block.OutAddress(1) {
+				target = block.OutPubKey()
+			}
+			out = next.AddByPublicKey(in, index, target)
+			// Sync has no live candidate. Enforce the same direction of
+			// exchange using the authenticated parent and actual outgoing key.
+			if len(kbc.NonTrustedAtLimit(cm)) != 0 &&
+				(target == "" || !kbc.IsTrustedMember(in) || kbc.IsTrustedMember(out)) {
+				return nil, types.ErrInvalidCommittee
+			}
+		} else {
+			out = next.Add(in, index, block.OutAddress(1))
+		}
 		if out == nil || out.Public != block.OutPubKey() || out.CoinBase != block.OutAddress(1) {
 			return nil, types.ErrInvalidCommittee
 		}

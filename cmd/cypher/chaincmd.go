@@ -248,6 +248,9 @@ func initGenesis(ctx *cli.Context) error {
 
 	// check the data given as a part of newMaxConfigData to ensure that
 	// its in expected order
+	if genesis.Config == nil {
+		utils.Fatalf("Missing Genesis chain configuration")
+	}
 	err = genesis.Config.CheckMaxCodeConfigData()
 	if err != nil {
 		utils.Fatalf("maxCodeSize data invalid: %v", err)
@@ -263,11 +266,7 @@ func initGenesis(ctx *cli.Context) error {
 			utils.Fatalf("Failed to open database: %v", err)
 		}
 
-		_, hash, err := core.SetupGenesisKeyBlock(chaindb, keyGenesis)
-		if err != nil {
-			utils.Fatalf("Failed to write genesis key block: %v", err)
-		}
-		_, hash, err = core.SetupGenesisBlock(chaindb, genesis)
+		_, hash, err := core.SetupGenesisBlocks(chaindb, keyGenesis, genesis)
 		if err != nil {
 			utils.Fatalf("Failed to write genesis block: %v", err)
 		}

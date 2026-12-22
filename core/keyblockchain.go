@@ -30,6 +30,7 @@ var (
 
 type KeyBlockChain struct {
 	pqCache     enrollmentCache
+	trustedPQ   map[common.Address]bool
 	chainConfig *params.ChainConfig // Chain & network configuration
 	db          ethdb.Database      // Low level persistent database to store final content in
 
@@ -93,6 +94,16 @@ func NewKeyBlockChain(cph Backend, db ethdb.Database, cacheConfig *CacheConfig, 
 	if committee0 == nil {
 		log.Info("NewKeyBlockChain committee0 nil")
 		return nil, ErrNoGenCommittee
+	}
+
+	if chainConfig.PQFromGenesis() {
+		if err := validatePQGenesisCommittee(committee0); err != nil {
+			return nil, err
+		}
+		if committee0.RlpHash() != h.CommitteeHash {
+			return nil, types.ErrInvalidCommittee
+		}
+		kbc.trustedPQ = trustedPQWallets(committee0, params.TrustedPQAddressList)
 	}
 
 	kbc.genesisBlock = kbc.GetBlockByNumber(0)

@@ -31,7 +31,9 @@ import (
 	"github.com/cypherium/cypher/core/types"
 	"github.com/cypherium/cypher/ethdb"
 	"github.com/cypherium/cypher/event"
+	"github.com/cypherium/cypher/internal/ethapi"
 	"github.com/cypherium/cypher/log"
+	"github.com/cypherium/cypher/params"
 	"github.com/cypherium/cypher/rpc"
 )
 
@@ -220,12 +222,20 @@ func (api *PublicFilterAPI) NewHeads(ctx context.Context) (*rpc.Subscription, er
 	// notifications until the RPC response is written.
 	headers := make(chan *types.Header, 128)
 	headersSub := api.events.subscribeNewHeads(headers, client.Close)
+	var cfg *params.ChainConfig
+	if b, ok := api.backend.(interface{ ChainConfig() *params.ChainConfig }); ok {
+		cfg = b.ChainConfig()
+	}
 	go func() {
 		defer headersSub.Unsubscribe()
 		for {
 			select {
 			case h := <-headers:
-				if err := notifier.Notify(rpcSub.ID, h); err != nil {
+				var payload any = h
+				if cfg != nil && cfg.TxTimeMillis {
+					payload = ethapi.RPCMarshalHeader(h, cfg)
+				}
+				if err := notifier.Notify(rpcSub.ID, payload); err != nil {
 					client.Close()
 					return
 				}

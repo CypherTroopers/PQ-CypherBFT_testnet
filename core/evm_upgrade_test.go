@@ -46,12 +46,18 @@ func TestMainnetEVMUpgradeConfig(t *testing.T) {
 	if err := json.Unmarshal(data, &key); err != nil {
 		t.Fatal(err)
 	}
+	if len(key.Config.GenCommittee) != 7 {
+		t.Fatal("expected 7 founding PQ wallets")
+	}
+	if g.Timestamp != 1797912488738 || key.Time != g.Timestamp || !g.Config.TxTimeMillis || !key.Config.TxTimeMillis {
+		t.Fatalf("unexpected genesis timestamps: transaction %d, key %d", g.Timestamp, key.Time)
+	}
 	db := rawdb.NewMemoryDatabase()
 	defer db.Close()
 	defer bftview.SetCommitteeConfig(nil, nil, nil)
 	check := func(c *params.ChainConfig) {
 		t.Helper()
-		if c == nil || c.ChainID == nil || c.ChainID.Cmp(big.NewInt(1616666)) != 0 || c.Ethash == nil ||
+		if c == nil || c.ChainID == nil || c.ChainID.Cmp(big.NewInt(1616666)) != 0 || !c.TxTimeMillis || !c.PQFromGenesis() || c.Ethash == nil ||
 			c.BlobBlock != nil || c.AmsterdamBlock != nil || c.DAOForkBlock != nil || c.CheckConfigForkOrder() != nil {
 			t.Fatalf("unexpected Newchain config %v", c)
 		}
@@ -70,24 +76,71 @@ func TestMainnetEVMUpgradeConfig(t *testing.T) {
 		if spec != nil {
 			keySpec = &key
 		}
-		kcfg, _, err := SetupGenesisKeyBlock(db, keySpec)
-		if err != nil {
-			t.Fatal(err)
-		}
-		check(kcfg)
-		cfg, hash, err := SetupGenesisBlock(db, spec)
+		cfg, hash, err := SetupGenesisBlocks(db, keySpec, spec)
 		if err != nil || hash != params.MainnetGenesisHash || params.IsCypheriumMainnet(cfg, hash) || params.TrustedCheckpoints[hash] != nil {
 			t.Fatalf("unexpected genesis %s, err %v", hash.Hex(), err)
 		}
 		check(cfg)
 		check(rawdb.ReadChainConfig(db, hash))
+		kh := rawdb.ReadKeyBlockHash(db, 0)
+		initial := rawdb.ReadKeyBlock(db, kh, 0)
+		if kh != params.MainnetKeyGenesisHash || initial == nil || g.ExtraData != initial.CommitteeHash().Hex() {
+			t.Fatal("unexpected key genesis or committee commitment")
+		}
+		check(rawdb.ReadChainConfig(db, kh))
 	}
+	t.Run("inconsistent time units", func(t *testing.T) {
+		legacy := *params.MainnetChainConfig
+		legacy.TxTimeMillis = false
+		if err := legacy.CheckExecutionCompatibility(params.MainnetChainConfig, 19); err == nil {
+			t.Fatal("allowed reinterpreting existing execution timestamps")
+		}
+		if legacy.TimestampSeconds(g.Timestamp) != g.Timestamp || params.MainnetChainConfig.TxHeaderTime(g.Timestamp).UnixMilli() != int64(g.Timestamp) {
+			t.Fatal("unexpected legacy or millisecond conversion")
+		}
+		other := rawdb.NewMemoryDatabase()
+		defer other.Close()
+		wrong := key
+		wrong.Time /= 1000
+		if _, _, err := SetupGenesisBlocks(other, &wrong, &g); err == nil {
+			t.Fatal("accepted a key timestamp with different input units")
+		}
+		wrong = key
+		wrong.Config = &legacy
+		if _, _, err := SetupGenesisBlocks(other, &wrong, &g); err == nil {
+			t.Fatal("accepted a different timestamp schedule")
+		}
+		if rawdb.ReadKeyBlockHash(other, 0) != (common.Hash{}) || rawdb.ReadCanonicalHash(other, 0) != (common.Hash{}) {
+			t.Fatal("partial genesis written for inconsistent time units")
+		}
+	})
+	t.Run("changed committee", func(t *testing.T) {
+		other := rawdb.NewMemoryDatabase()
+		defer other.Close()
+		defer bftview.SetCommitteeConfig(db, nil, nil)
+		// Swapping two otherwise valid seats keeps the transaction hash unchanged.
+		cm := key.Config.GenCommittee
+		cm[0], cm[1] = cm[1], cm[0]
+		defer func() { cm[0], cm[1] = cm[1], cm[0] }()
+		changed := g
+		changed.Config = key.Config
+		if _, _, err := SetupGenesisBlocks(other, &key, &changed); err == nil {
+			t.Fatal("accepted reordered committee with the original extraData")
+		}
+		if rawdb.ReadKeyBlockHash(other, 0) != (common.Hash{}) || rawdb.ReadCanonicalHash(other, 0) != (common.Hash{}) {
+			t.Fatal("partial genesis written for mismatched committee")
+		}
+	})
 	key.Config.ChainID = big.NewInt(16166)
 	if _, _, err := SetupGenesisKeyBlock(db, &key); err == nil {
 		t.Fatal("re-initialization changed the key chain ID")
 	}
 	check(rawdb.ReadChainConfig(db, rawdb.ReadKeyBlockHash(db, 0)))
 	parent := rawdb.ReadHeader(db, params.MainnetGenesisHash, 0)
+	keyHeader := rawdb.ReadKeyHeader(db, params.MainnetKeyGenesisHash, 0)
+	if parent == nil || keyHeader == nil || parent.Time != g.Timestamp || keyHeader.Time != g.Timestamp/1000 {
+		t.Fatal("transaction or key genesis timestamp lost its unit")
+	}
 	if parent == nil || parent.BaseFee == nil || parent.BaseFee.Uint64() != ethparams.InitialBaseFee {
 		t.Fatal("missing London genesis fee")
 	}
@@ -95,6 +148,22 @@ func TestMainnetEVMUpgradeConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Run("premint", func(t *testing.T) {
+		recipient := common.HexToAddress("0xae2c79cAe1027af49795B646c3EdA1a45f615718")
+		account, ok := g.Alloc[recipient]
+		if !ok || len(g.Alloc) != 1 {
+			t.Fatalf("expected %s as the only genesis recipient", recipient.Hex())
+		}
+		if params.NewchainMaxSupplyCPH != 8_000_000_000 || params.NewchainPremintCPH != 1_600_000_000 ||
+			params.NewchainPoWCapCPH != 3_200_000_000 || params.NewchainAIReserveCPH != 3_200_000_000 {
+			t.Fatal("unexpected Newchain supply allocation")
+		}
+		want := new(big.Int).Mul(big.NewInt(params.NewchainPremintCPH), big.NewInt(params.Ether))
+		if account.Balance == nil || account.Balance.Cmp(want) != 0 || st.GetBalance(recipient).Cmp(want) != 0 {
+			t.Fatalf("genesis premint for %s: allocation %v, state %v, want %s wei",
+				recipient.Hex(), account.Balance, st.GetBalance(recipient), want)
+		}
+	})
 	addr := common.Address(ethparams.HistoryStorageAddress)
 	if st.GetNonce(addr) != 1 || !bytes.Equal(st.GetCode(addr), ethparams.HistoryStorageCode) {
 		t.Fatal("missing Prague history contract")
@@ -111,7 +180,8 @@ func TestMainnetEVMUpgradeConfig(t *testing.T) {
 }
 
 func TestLegacyMainnetEVMUpgradeConfig(t *testing.T) {
-	data, err := os.ReadFile("../genesis.json")
+	// Keep the deployed 16166 allocation independent of Newchain's test premint.
+	data, err := os.ReadFile("testdata/genesis-16166.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,8 +189,6 @@ func TestLegacyMainnetEVMUpgradeConfig(t *testing.T) {
 	if err := json.Unmarshal(data, &g); err != nil {
 		t.Fatal(err)
 	}
-	// The original 16166 JSON carried just the ID and committee.
-	g.Config = &params.ChainConfig{ChainID: big.NewInt(16166), GenCommittee: g.Config.GenCommittee}
 	db := rawdb.NewMemoryDatabase()
 	defer db.Close()
 	cfg, hash, err := SetupGenesisBlock(db, &g)

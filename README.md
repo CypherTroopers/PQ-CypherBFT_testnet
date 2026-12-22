@@ -15,6 +15,13 @@ negotiates the highest version shared with each peer on connection. Restart all
 nodes with the updated binary. Use `--networkid 1616666` for Newchain.
 Old eth/63–64 peers cannot connect to the default configuration.
 
+From genesis, Newchain requires TLS 1.3 with X25519MLKEM768 for every
+inbound and outbound RLPx TCP connection, including static peers. The node
+checks the ML-DSA-44 transport certificate against the genesis hash and the
+existing secp256k1 enode identity authenticated by RLPx. Upgrade validators
+and Common nodes together. Connections to older binaries fail without a
+fallback. UDP discovery v4/v5 and migration networks keep their wire formats.
+
 Discovery v4 and v5 share the P2P UDP port by default. Allow inbound
 and outbound UDP for discovery and TCP on the same port for peer connections.
 When running several nodes, use a unique data directory and P2P port for
@@ -23,26 +30,64 @@ The `cypher` flags `--discovery.v4=false` and `--discovery.v5=false`
 disable individual discovery protocols. `--nodiscover` disables both.
 
 Newchain uses chain ID 1616666. Initialize a fresh data directory with the
-bundled `genesis.json`. All scheduled execution upgrades through Osaka,
+bundled [PQ genesis](#prepare-the-pq-genesis). It contains the 7 founding
+ML-DSA-44 public keys and their EVM reward addresses.
+All scheduled execution upgrades through Osaka,
 including EIP-2565 and fixed-price transfers, are active at block 0.
 Genesis includes the London base fee and the Prague history contract.
 Blob transactions and Amsterdam remain disabled. The old 16166 database
 and its checkpoints belong to a different chain.
+
+The new genesis uses `txTimeMillis: true`. The JSON timestamp and signed
+transaction headers use Unix milliseconds. Key blocks use seconds from
+genesis. The EVM and standard RPC `timestamp` use Unix seconds, including
+traces, simulated calls and new-head notifications. Use `timestampMs` for
+the precise transaction header time. A trace `blockOverrides.time` is
+already in seconds. Use a fresh database for this genesis. Do not mix
+nodes initialized with the earlier Newchain genesis.
+
+Tracing a simulated call over IPC
+--
+
+On Newchain, `debug.traceCall` runs the call against a temporary state view.
+It does not sign, submit, or persist the simulated transaction. In the IPC
+console, try the identity precompile with a small input.
+
+```js
+debug.traceCall({to: "0x0000000000000000000000000000000000000004", data: "0x1234", gas: 100000}, "latest", {tracer: "callTracer", timeout: "5s"})
+```
+
+The JSON-RPC method `debug_traceCall` takes the call, an optional block
+selector (default `latest`), and optional trace settings. Omit `tracer`
+for opcode logs. `callTracer`, `prestateTracer`, `erc7562Tracer`, and custom
+JavaScript tracers use Geth's execution hooks. The call accepts
+`stateOverrides`, `blockOverrides`, and a zero-based `txIndex` for the
+state before a mined transaction. `pending` uses the same next-block
+projection as `eth_call`. Historical replay defaults to at most 128 blocks.
+Tracing requires the Berlin execution engine. Keep access restricted to
+trusted clients. Never expose the debug namespace on the public RPC.
 
 CypherBFT validator builds
 --
 
 `make cypher` also requires a Rust toolchain with Cargo. It builds the locked
 Plonky3 worker in `PQ/air`. Keep `build/bin/qc` beside `build/bin/cypher`
-when installing a validator. The node only looks in its executable directory.
+on validators and Common nodes that verify proofs. The node only looks in
+its executable directory.
 The worker receives public QC data and has no access to the validator signer
 through its input protocol.
 
 See [PQ validator commands over IPC](#pq-validator-commands-over-ipc) for
-wallet creation, registration, status checks and restarts.
+wallet creation, mining, status checks and moves.
 
-The four PQ key heights in [params/config.go](params/config.go) are unset by
-default. Register validator keys from `PQRegistrationStartKeyHeight` through
+Newchain sets `PQActivationKeyHeight` and `RNetQUICKeyHeight` to zero in
+[params/config.go](params/config.go). The registration heights are unset.
+The initial committee and miners use ML-DSA-44 immediately. RNet uses QUIC
+from genesis with no dual-signing period. The first rotation at height 1
+has the first key certificate to audit. Transaction signing and the ETH
+synchronization messages inside the protected connection are unchanged.
+
+On **migration networks only**, register validator keys from `PQRegistrationStartKeyHeight` through
 `PQRegistrationEndKeyHeight` inclusive. The next key block requires BLS and
 ML-DSA-44 signatures from each voting seat. `PQActivationKeyHeight` must leave
 at least one such key block. The activation key block itself uses only
@@ -50,19 +95,39 @@ ML-DSA-44. Leaving activation unset continues dual signing. Ordinary blocks
 use the rules of their confirmed key parent. Unregistered seats cannot vote
 during dual signing and still count toward the quorum denominator.
 
-Set `RNetQUICKeyHeight` after the first enrollment key and no later than
+On those networks set `RNetQUICKeyHeight` after the first enrollment key and no later than
 the last one for QUIC proof distribution. Reserve UDP `rnetport + 10` on
 each validator. In `eth.pqCommitteeStatus()`, `dualSigning` describes ordinary
 blocks and `nextKeyDualSigning` describes the next rotation. Check
 `transport.quicReady` before the transport cutover.
 
-After a committed rotation, the new leader generates and verifies the
-ML-DSA-44 proof and distributes it over QUIC. The next two seats start
-local recovery after 45 and 75 seconds without a valid proof. Later seats
-stagger their attempts. Without QUIC, each member audits locally. The
-`audit` field reports the local result. A successful send does not certify
-peer verification. An audit failure does not change finality. Restarting
-rechecks the current key.
+After a committed rotation, the new leader immediately starts generating
+and verifying the ML-DSA-44 proof in the background. It resolves the latest
+signed routes on Newchain and distributes the proof to the other validators
+over QUIC. The next two seats start local recovery after 45 and 75 seconds
+without a valid proof. Later seats stagger their attempts. Without QUIC,
+each member audits locally. The `audit` field reports the local result.
+A successful send does not certify peer verification. An audit failure
+does not change finality. Restarting rechecks the current key.
+
+On Newchain, Common nodes can verify the current key proof without mining.
+Once 5 of 7 distinct validators have signed verification reports for the
+same proof hash and byte count, peers offer it over `cyproof/1`. Each Common
+node fetches it in 128 KiB chunks, checks it against its own confirmed QC
+with `qc`, then offers it to other peers. Common nodes never generate proofs
+or sign verification reports. Only the current proof is held in memory.
+
+Each node shares one 500 Mbps outbound payload budget across all QUIC
+bulk streams and `cyproof/1` relays. The bucket holds one 128 KiB relay
+chunk. QUIC writes bulk data in 8 KiB chunks. Small votes and control
+messages bypass this budget. Packet headers, encryption and retransmissions
+can increase the actual wire rate. QUIC uses the default congestion control.
+
+Use `eth.pqCommitteeStatus().audit` for local progress. A Common node shows
+`source` set to `"p2p"` and `state` set to `"verified"` after its own check.
+For historical counts, use `eth.getKeyBlockByNumber(1).audit.proofs` with
+the desired key height. The overall `audited` count can include reports for
+different proofs of the same QC.
 
 The repository uses a legacy vendor layout. To run checks from the repository root, use
 
@@ -135,14 +200,57 @@ Tips:according to you system,please copy `./crypto/bls/lib/yoursystem/*` to `./c
  Run the cypher
  ---
 
- #### init database
- ```
+#### Prepare the PQ genesis
+
+Use the same unchanged `genesis.json` on every Newchain testnet node.
+The ordered public keys and EVM payout addresses determine the committee
+hash. Its hex string is the transaction genesis `extraData`. The client
+checks both genesis hashes against `params/config.go`. Changing the roster
+requires a new genesis and matching binaries. Use a fresh data directory
+for the seven-seat genesis. Keep any earlier testnet data separate.
+
+Only a founding validator needs its assigned encrypted `.pq` wallet in
+`chaindbname/keystore/pq/`. Keep its backup and passphrase separate. You can
+check its public key against the corresponding entry in `config.committee`
+or create a new mining wallet locally.
+
+```sh
+./build/bin/cypher --datadir chaindbname account pqpublic "<PQ address>"
+./build/bin/cypher --datadir chaindbname account newpq
+```
+
+#### Initialize the database
+
+```sh
 ./build/bin/cypher --datadir chaindbname init ./genesis.json
- ```
- #### run node
- ```
-./build/bin/cypher --datadir chaindbname --networkid 1616666 --syncmode full
- ```
+```
+
+#### Run a validator
+
+Use this host's reachable IPv4 address. Open UDP `rnetport + 10` (7012 by
+default) for committee QUIC and keep the normal P2P ports available.
+Join the same Newchain P2P network as the other validators through a
+reachable bootnode, static peer or `admin.addPeer(...)`. A matching
+`--networkid` alone cannot establish a connection.
+
+```sh
+./build/bin/cypher --datadir chaindbname --networkid 1616666 --syncmode full \
+  --nat "extip:<local-advertised-IP>" --rnetport 7002
+```
+
+After `miner.start()`, a current committee member can discover missing
+routes over the `cyrnet/1` P2P capability. Common nodes check signed queries
+against the current key block and relay encrypted replies back along the
+request path. They see the seat numbers and timing. Only the requesting
+validator holds the ephemeral HPKE key (ML-KEM-768 + X25519) that opens
+the replies. Each validator verifies a signed route and the owner's identity
+in both directions over QUIC before saving an endpoint. Votes stay on QUIC.
+
+If the P2P network is partitioned or still forming, use an optional hint
+such as `--rnetpeers "<peer-IP>:7002"` with a reachable validator's **base**
+RNet port. Without P2P connectivity or a reachable validator, a fresh node
+cannot discover the committee.
+
  #### start up parameters help
     
    The IPC interface is enabled by default and exposes all the APIs supported by `cypher`,
@@ -164,7 +272,8 @@ Tips:according to you system,please copy `./crypto/bls/lib/yoursystem/*` to `./c
    * `--rpcapi` API's offered over the IPC-RPC interface (default: `admin,debug,eth,miner,net,personal,shh,txpool,web3`)
    * `--ipcpath` Filename for IPC socket/pipe within the datadir (explicit paths escape it)
    * `--nat value`  NAT port mapping mechanism (any|none|upnp|pmp|extip:<IP>) (default: "any")
-   * `--rnetport` Committee consensus port(default: `7100`)
+   * `--rnetport` Committee base port (default `7002`)
+   * `--rnetpeers` Optional comma-separated Newchain committee bootstrap hints (`IP:rnetport`)
    * `--verbosity` Output log level,max value is 6(default: `4`)
    * `--datadir` Data directory for the databases and keystore
    * `--networkid` Network identifier (1616666 for Newchain)
@@ -253,7 +362,161 @@ address placeholders with your local `0x` addresses and keep the quotes. Wallet 
 registration require local IPC. PQ wallets sign CypherBFT messages and are
 separate from EVM accounts and reward addresses.
 
-### 1. Select the local PQ wallet
+### Newchain mining and rewards
+
+After synchronization, run the following command at the local IPC prompt.
+
+```javascript
+miner.start()
+```
+
+Select or create a PQ mining wallet. Enter a separate EVM reward address
+you control and confirm both addresses. Enter the PQ passphrase only at
+the hidden prompt. A new wallet asks for it twice during creation. Back up
+the encrypted `.pq` file and keep its passphrase separately.
+
+If you know both addresses, use
+`miner.start(1, "<PQ address>", "<EVM reward address>")` and enter the
+passphrase at the prompt. After a restart, supply both addresses again.
+A new signer starts as a candidate. An elected signer resumes its seat.
+
+Newchain rejects a missing or zero recipient and the signer's own PQ
+address. A 20-byte address alone cannot establish control of an EVM key.
+Check the recipient carefully before starting. The first candidate uses
+this recipient. `miner.setEtherbase("<EVM reward address>")` changes future
+work. Existing candidates and committee entries keep their original payouts.
+
+Each key block after genesis adds 5 CPH to the PoW reward, up to 3.2 billion
+CPH in total. Only an elected PoW miner receives the accumulated amount, at
+the EVM address in the winning candidate. A key block without a winner leaves
+its share unissued. After two such blocks, the next winner receives 15 CPH
+if the remaining budget permits. Ordinary transaction blocks and uncles earn
+no issuance and add nothing to the carry. Transaction fees are unchanged.
+
+The test genesis allocates the full 1.6 billion CPH premint to
+`0xae2c79cAe1027af49795B646c3EdA1a45f615718`. The 8 billion CPH supply
+limit also reserves 3.2 billion CPH for AI training. That allocation remains
+unissued.
+
+```javascript
+eth.miningAddress
+eth.coinbase
+miner.status()
+eth.pqCommitteeStatus()
+```
+
+Check `fromGenesis` and `active` for true, both dual-signing fields for
+false, and `transport.active` for `"QUIC"`. An active committee signer
+reports `localSignerReady`. Compare `members[].pqAddress` across validators.
+Check `transport.quicConnectedPeers` and `transport.quicAuthenticatedPeers`.
+`transport.quicReady` reports bidirectional authentication with every other seat.
+
+Newchain committee and candidate information in RPC, IPC and logs omits
+network endpoints. The local IPC move confirmation displays this host's
+proposed destination. Direct peers still see each other's network addresses
+and `admin.peers` shows ordinary P2P connections. The PoW candidate format
+and work calculation still include the miner's IP and port. Peers receiving
+that candidate can read them and validators still check reachability.
+
+### Newchain supply and PoW activity
+
+Read the property `eth.BFTsupply` in the IPC console. The public JSON-RPC
+method has the same case-sensitive spelling and takes no arguments.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"eth_BFTsupply","params":[]}
+```
+
+The report uses whole CPH. `totalSupply` is cumulative issuance before
+burns (`premint + powPaid + aiPaid`). `powRemaining` includes the unpaid
+`powCarry`, which is issued only when a miner wins. The report also includes
+the supply limits, AI reserve, current block and key block, genesis hashes,
+committee size and number of seats outside the trusted list.
+
+PoW counts cover work on the reported key block hash for the next height.
+They reflect the local node's pool and reset when it restarts or the key
+parent changes.
+
+| Field | What it counts |
+| --- | --- |
+| `powSubmissions` | Verified remote submissions, counted once per candidate hash, including those awaiting the endpoint check |
+| `powSubmitters` | Distinct PQ public keys among those submissions |
+| `powCandidates` | Local and remote candidates that passed the endpoint and admission checks |
+
+### Move a Newchain committee member
+
+1. Run `miner.stop()` on the old host and keep it stopped to prevent
+   simultaneous signing. Transfer the encrypted wallet securely.
+2. Start the new node with its own advertised IP, RNet base port, the same
+   genesis and ordinary Newchain peers. Wait for synchronization.
+3. In the new IPC console, run `miner.movePQEndpoint()`. Select the existing
+   PQ wallet, check the new RNet endpoint and confirm the old miner is stopped.
+4. Choose whether to resume mining now. To resume, enter the separate EVM
+   reward address and confirm both wallets. Enter the PQ passphrase once at
+   the hidden prompt. Cancelling before the passphrase leaves the route unchanged.
+5. If you only saved the endpoint, run `miner.start()` when ready. If the
+   endpoint was saved but the start failed, check `miner.status()` before
+   retrying. Check `eth.pqCommitteeStatus()` on other validators after restart.
+
+The address form `miner.movePQEndpoint("<PQ address>")` still saves the
+endpoint without starting mining. A move requires a current committee seat.
+
+The move saves a signed revision locally. The next mining session announces
+it. A normal start reuses a saved binding. In a fresh database a first
+announcement has revision zero, which peers with a different saved endpoint
+reject. Peers check the signature, chain, current committee and bidirectional
+QUIC identity. Keep clocks synchronized.
+
+### Newchain committee rotation
+
+For each confirmed transaction block, the node reads the Prepare signer
+mask using the committee identified by that block's key hash. The committee
+before a rotation signs the block carrying the new key. Misses follow each
+PQ public key across changes of seat, IP and shared EVM reward addresses.
+A missing vote in a certificate can also mean the vote arrived late.
+
+- Three consecutive missed certificates exclude a leader until the signer
+  participates again. This check spans key changes and includes the ordinary
+  transaction leader. A more recent outage still relies on the pacemaker.
+- At a key rotation, count misses from the current key's `T_Number + 1`
+  through the confirmed transaction head. During the first ten blocks of
+  that window, discount one miss per founding key. Below the two-seat
+  limit, the highest positive score reserves a seat for replacement.
+  Ties use current committee order.
+- Skip the reserved signer when choosing the next key leader, even if no
+  PoW winner is available. The pacemaker also skips the previous timed-out
+  leader. A winner replaces the reserved signer, or the usual outgoing
+  member if no seat is reserved. Without a winner the same members rotate.
+  Skipping a leader leaves the voting threshold unchanged.
+
+### Trusted PQ mining wallets
+
+Newchain derives the initial trusted set from the public keys in the
+authenticated genesis committee. To extend it, add each PQ mining address
+as `common.HexToAddress("<PQ address>"),` in `TrustedPQAddressList` in
+[params/protocol_params.go](params/protocol_params.go). The list affects
+consensus. Deploy the same rules and list to all nodes together. Genesis
+stays unchanged. Changing an IP or EVM reward address has no effect on trust.
+
+- With zero or one outside seat, both trusted and outside miners can
+  compete under the ordinary rotation rules.
+- With two or more outside seats, only trusted miners can submit eligible
+  candidates. Reserve the outside seat with the most adjusted misses.
+  Ties, including zero misses, go to the first such member in committee
+  order. A PoW win replaces that member and reopens outside admission
+  once fewer than two outside seats remain.
+
+A displaced member with mining still running automatically resumes PoW
+with the same unlocked PQ wallet and EVM payout. It can vote again after
+winning a seat and confirming its endpoint. Trust alone never grants a seat
+or changes the lowest-nonce selection among eligible candidates.
+
+### Migration networks only
+
+The following registration and cutover instructions apply to networks
+with a BLS registration window. Skip them on Newchain.
+
+#### 1. Select the local PQ wallet
 
 ```javascript
 personal.listPQAccounts()
@@ -272,7 +535,7 @@ Back up the encrypted `.pq` file in the
 keystore's `pq/` subdirectory and keep the passphrase separately. Creating a
 wallet does not register it with the committee.
 
-### 2. Register while BLS mining is running
+#### 2. Register while BLS mining is running
 
 Use the Ed25519 mining address for this committee member. Enter it explicitly
 because `miner.setEtherbase()` can change the value of `eth.coinbase`.
@@ -297,7 +560,7 @@ Enter the Ed25519 passphrase first, then the PQ passphrase. A response with
 count successful and failed sends to other members. Check confirmation
 after the next key block.
 
-### 3. Check confirmation and readiness
+#### 3. Check confirmation and readiness
 
 ```javascript
 eth.getPQKey("<PQ address>")
@@ -329,7 +592,7 @@ eth.pqCommitteeStatus().transport
 eth.pqCommitteeStatus().audit
 ```
 
-### 4. Keep signing through the transition
+#### 4. Keep signing through the transition
 
 A running validator with a confirmed binding and an unlocked PQ key switches
 automatically. Leave it running. If mining stops or the node restarts, the
@@ -348,6 +611,9 @@ unlocked key is cleared. Check `eth.pqCommitteeStatus().active` and use the
 
 Miner commands
 --
+
+For Newchain, use [Newchain mining and rewards](#newchain-mining-and-rewards).
+The two command formats below apply only to migration networks.
 
 Run `miner.start` only if mining is stopped. Replace the placeholders and
 run **one** of the commands below in a private IPC console. The passphrase

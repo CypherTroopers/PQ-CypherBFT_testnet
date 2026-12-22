@@ -18,15 +18,19 @@ package console
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"reflect"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/dop251/goja"
 	//??	"github.com/cypherium/cypher/accounts/scwallet"
 	//??	"github.com/cypherium/cypher/accounts/usbwallet"
+	"github.com/cypherium/cypher/PQ"
+	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/common/hexutil"
 	"github.com/cypherium/cypher/console/prompt"
 	"github.com/cypherium/cypher/internal/jsre"
@@ -124,6 +128,204 @@ func (b *bridge) createAccount(call jsre.Call, method string) (goja.Value, error
 		return nil, err
 	}
 	return ret, nil
+}
+
+// Keep the legacy web3 method on chains with an enrollment window. On
+// Newchain, a password never needs to appear in JavaScript or its history.
+func (b *bridge) installPQMining(vm *goja.Runtime, miner *goja.Object) {
+	var mode struct{ FromGenesis bool }
+	if err := b.client.Call(&mode, "eth_pqCommitteeStatus"); err != nil || !mode.FromGenesis {
+		return
+	}
+	miner.Set("start", jsre.MakeCallback(vm, b.startPQMining))
+	miner.Set("movePQEndpoint", jsre.MakeCallback(vm, b.movePQEndpoint))
+}
+
+func (b *bridge) movePQEndpoint(call jsre.Call) (goja.Value, error) {
+	if len(call.Arguments) > 1 {
+		return nil, errors.New("use miner.movePQEndpoint() or supply a PQ wallet address")
+	}
+	signer, _, err := b.selectPQWallet(call.Arguments, false)
+	if err != nil {
+		return nil, err
+	}
+	// Only the local move prompt needs this node's proposed destination.
+	var destination string
+	if err = b.client.Call(&destination, "eth_previewPQMove", signer); err != nil {
+		return nil, err
+	}
+	fmt.Fprintln(b.printer, "PQ wallet", signer.Hex())
+	fmt.Fprintln(b.printer, "New RNet endpoint", destination)
+	ok, err := b.prompter.PromptConfirm("Is the old miner stopped and should this endpoint replace it?")
+	if err != nil || !ok {
+		return goja.Undefined(), err
+	}
+	// With an explicit address retain the original move-only command.
+	var payout *common.Address
+	if len(call.Arguments) == 0 {
+		restart, err := b.prompter.PromptConfirm("Also start mining on this server with the selected PQ wallet?")
+		if err != nil {
+			return nil, err
+		}
+		if restart {
+			payout, err = b.pqPayout(signer, nil, "Save the endpoint and start mining with these addresses?")
+			if err != nil || payout == nil {
+				return goja.Undefined(), err
+			}
+		}
+	}
+	pass, err := b.pqPassword()
+	if err != nil {
+		return nil, err
+	}
+	var result string
+	if err = b.client.Call(&result, "eth_movePQEndpoint", signer, pass); err != nil {
+		return nil, err
+	}
+	if payout == nil {
+		return call.VM.ToValue(result), nil
+	}
+	if err = b.client.Call(&result, "miner_start", 1, signer, pass, *payout); err != nil {
+		return nil, fmt.Errorf("PQ endpoint saved locally. Check miner.status() before retrying miner.start(). Start returned %w", err)
+	}
+	fmt.Fprintln(b.printer, "PQ endpoint saved locally.")
+	return call.VM.ToValue(result), nil
+}
+
+func (b *bridge) pqPassword() (string, error) {
+	if p, ok := b.prompter.(interface{ SupportsPasswordPrompt() bool }); ok && !p.SupportsPasswordPrompt() {
+		return "", errors.New("PQ wallet requires a terminal that can hide input")
+	}
+	pass, err := b.prompter.PromptPassword("PQ wallet passphrase: ")
+	if err == nil && pass == "" {
+		err = errors.New("empty PQ wallet passphrase")
+	}
+	return pass, err
+}
+
+func (b *bridge) selectPQWallet(args []goja.Value, create bool) (common.Address, string, error) {
+	var signer common.Address
+	if len(args) != 0 {
+		if !common.IsHexAddress(args[0].String()) {
+			return signer, "", errors.New("invalid PQ wallet address")
+		}
+		return common.HexToAddress(args[0].String()), "", nil
+	}
+	var accounts []common.Address
+	if err := b.client.Call(&accounts, "personal_listPQAccounts"); err != nil {
+		return signer, "", err
+	}
+	if create {
+		fmt.Fprintln(b.printer, "0  Create a new PQ wallet")
+	}
+	if len(accounts) == 0 && !create {
+		return signer, "", errors.New("no local PQ wallet found")
+	}
+	for i, a := range accounts {
+		fmt.Fprintf(b.printer, "%d  %s\n", i+1, a.Hex())
+	}
+	if len(accounts) > 0 {
+		input, err := b.prompter.PromptInput("Select a PQ wallet by number: ")
+		if err != nil {
+			return signer, "", err
+		}
+		i, err := strconv.Atoi(strings.TrimSpace(input))
+		if err != nil || i < 0 || i > len(accounts) || (i == 0 && !create) {
+			return signer, "", errors.New("invalid wallet selection")
+		}
+		if i != 0 {
+			return accounts[i-1], "", nil
+		}
+	} else {
+		ok, err := b.prompter.PromptConfirm("No PQ wallets found. Create one?")
+		if err != nil {
+			return signer, "", err
+		}
+		if !ok {
+			return signer, "", errors.New("wallet creation cancelled")
+		}
+	}
+	pass, err := b.pqPassword()
+	if err != nil {
+		return signer, "", err
+	}
+	confirm, err := b.prompter.PromptPassword("Repeat PQ wallet passphrase: ")
+	if err != nil {
+		return signer, "", err
+	}
+	if pass != confirm {
+		return signer, "", errors.New("passphrases do not match")
+	}
+	if err := b.client.Call(&signer, "personal_newPQAccount", pass); err != nil {
+		return signer, "", err
+	}
+	fmt.Fprintf(b.printer, "Created %s. Back up the encrypted .pq file and keep its passphrase separately.\n", signer.Hex())
+	return signer, pass, nil
+}
+
+func (b *bridge) startPQMining(call jsre.Call) (goja.Value, error) {
+	args := call.Arguments
+	threads := 1
+	if len(args) != 0 {
+		if len(args) != 3 {
+			return nil, errors.New("use miner.start() or miner.start(threads, pqAddress, evmRewardAddress)")
+		}
+		n, err := strconv.Atoi(args[0].String())
+		if err != nil || n < 1 {
+			return nil, errors.New("expected a positive thread count")
+		}
+		threads = n
+		args = args[1:]
+	}
+	signer, pass, err := b.selectPQWallet(args, true)
+	if err != nil {
+		return nil, err
+	}
+	payout, err := b.pqPayout(signer, args, "Start mining with these addresses?")
+	if err != nil || payout == nil {
+		return goja.Undefined(), err
+	}
+	if pass == "" {
+		pass, err = b.pqPassword()
+		if err != nil {
+			return nil, err
+		}
+	}
+	var result string
+	if err := b.client.Call(&result, "miner_start", threads, signer, pass, *payout); err != nil {
+		return nil, err
+	}
+	return call.VM.ToValue(result), nil
+}
+
+// A nil recipient without an error means the user cancelled the operation.
+func (b *bridge) pqPayout(signer common.Address, args []goja.Value, confirm string) (*common.Address, error) {
+	var err error
+	var raw string
+	if len(args) == 0 {
+		raw, err = b.prompter.PromptInput("EVM reward address (0x...): ")
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		raw = args[1].String()
+	}
+	raw = strings.TrimSpace(raw)
+	if !common.IsHexAddress(raw) {
+		return nil, errors.New("invalid EVM reward address")
+	}
+	payout := common.HexToAddress(raw)
+	if !pq.ValidPayout(signer, payout) {
+		return nil, errors.New("enter a separate nonzero EVM reward address")
+	}
+	fmt.Fprintf(b.printer, "PQ signing wallet  %s\nEVM reward wallet  %s\n", signer.Hex(), payout.Hex())
+	if len(args) == 0 {
+		ok, err := b.prompter.PromptConfirm(confirm)
+		if err != nil || !ok {
+			return nil, err
+		}
+	}
+	return &payout, nil
 }
 
 // OpenWallet is a wrapper around personal.openWallet which can interpret and

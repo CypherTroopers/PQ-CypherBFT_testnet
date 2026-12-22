@@ -16,6 +16,19 @@ import (
 	"github.com/cypherium/cypher/rlp"
 )
 
+// NodeID keeps the HotStuff view and sender stable across endpoint changes.
+// Migration chains preserve the original address-based wire identity.
+func NodeID(cfg *params.ChainConfig, endpoint, public string) string {
+	if cfg.PQFromGenesis() {
+		raw, err := hex.DecodeString(public)
+		if err != nil || len(raw) != mldsa.MLDSA44PublicKeySize {
+			return ""
+		}
+		return Address(raw).Hex()
+	}
+	return bftview.GetNodeID(endpoint, public)
+}
+
 // An unenrolled seat still counts towards the quorum denominator. Its marker
 // is never a public key and cannot be submitted as a mining candidate.
 const inactivePrefix = "inactive:"
@@ -135,14 +148,14 @@ func newVoters(cfg *params.ChainConfig, view bftview.View, cm, legacy *bftview.C
 			return nil, types.ErrInvalidCommittee
 		}
 		seen[m.Public] = true
-		if Inactive(m.Public) {
+		if Inactive(m.Public) && !cfg.PQFromGenesis() {
 			continue
 		}
 		v.keys[i] = parsePublicKey(m.Public)
 		if v.keys[i] == nil {
 			return nil, types.ErrInvalidCommittee
 		}
-		v.ids[i] = bftview.GetNodeID(m.Address, m.Public)
+		v.ids[i] = NodeID(cfg, m.Address, m.Public)
 	}
 	if v.keys[view.LeaderIndex] == nil {
 		return nil, types.ErrInvalidCommittee

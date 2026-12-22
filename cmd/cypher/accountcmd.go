@@ -17,13 +17,17 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io/ioutil"
+	"path/filepath"
 
+	"github.com/cypherium/cypher/PQ"
 	"github.com/cypherium/cypher/accounts"
 	"github.com/cypherium/cypher/accounts/keystore"
 	"github.com/cypherium/cypher/cmd/utils"
 	"github.com/cypherium/cypher/common"
+	"github.com/cypherium/cypher/console/prompt"
 	"github.com/cypherium/cypher/crypto"
 	"github.com/cypherium/cypher/log"
 	cli "gopkg.in/urfave/cli.v1"
@@ -125,6 +129,19 @@ For non-interactive use the password can be specified with the --password flag:
 Note, this is meant to be used for testing only, it is a bad idea to save your
 password to file or expose in any other way.
 `,
+			},
+			{
+				Name:   "newpq",
+				Usage:  "Create an encrypted PQ mining wallet and print its Genesis public key",
+				Action: utils.MigrateFlags(accountPQ),
+				Flags:  []cli.Flag{utils.DataDirFlag, utils.KeyStoreDirFlag},
+			},
+			{
+				Name:      "pqpublic",
+				ArgsUsage: "<PQ wallet address>",
+				Usage:     "Show the Genesis public key of a local PQ mining wallet",
+				Action:    utils.MigrateFlags(accountPQ),
+				Flags:     []cli.Flag{utils.DataDirFlag, utils.KeyStoreDirFlag},
 			},
 			{
 				Name:   "new25519",
@@ -362,6 +379,51 @@ func accountCreate25519(ctx *cli.Context) error {
 	fmt.Printf("- You must NEVER share the secret key with anyone! The key controls access to your funds!\n")
 	fmt.Printf("- You must BACKUP your key file! Without the key, it's impossible to access account funds!\n")
 	fmt.Printf("- You must REMEMBER your password! Without the password, it's impossible to decrypt the key!\n\n")
+	return nil
+}
+
+// Initial validators need their public keys before a chain exists. Use the
+// same encrypted files as personal.newPQAccount without starting a node.
+func accountPQ(ctx *cli.Context) error {
+	create := ctx.Command.Name == "newpq"
+	if (create && ctx.NArg() != 0) || (!create && (ctx.NArg() != 1 || !common.IsHexAddress(ctx.Args().First()))) {
+		return errors.New("use account newpq or account pqpublic <PQ wallet address>")
+	}
+	if !prompt.Stdin.SupportsPasswordPrompt() {
+		return errors.New("PQ wallet requires a terminal that can hide input")
+	}
+	cfg := gethConfig{Node: defaultNodeConfig()}
+	if file := ctx.GlobalString(configFileFlag.Name); file != "" {
+		if err := loadConfig(file, &cfg); err != nil {
+			return err
+		}
+	}
+	utils.SetNodeConfig(ctx, &cfg.Node)
+	_, _, keydir, err := cfg.Node.AccountConfig()
+	if err != nil {
+		return err
+	}
+	if keydir == "" {
+		return errors.New("specify --datadir or --keystore for the PQ wallet")
+	}
+	dir := filepath.Join(keydir, "pq")
+	pass := utils.GetPassPhrase("Enter the PQ wallet passphrase.", create)
+	var addr common.Address
+	if create {
+		addr, err = pq.NewAccount(dir, pass)
+		if err != nil {
+			return err
+		}
+		fmt.Println("Back up the encrypted .pq file and keep its passphrase separately.")
+	} else {
+		addr = common.HexToAddress(ctx.Args().First())
+	}
+	key, err := pq.OpenAccount(dir, addr, pass)
+	if err != nil {
+		return err
+	}
+	fmt.Println("PQ mining address", addr.Hex())
+	fmt.Println("Genesis public key", common.HexString(key.PublicKey().Bytes()))
 	return nil
 }
 

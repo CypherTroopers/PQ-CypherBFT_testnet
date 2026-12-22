@@ -1030,7 +1030,7 @@ func DoCall(ctx context.Context, b Backend, args CallArgs, blockNrOrHash rpc.Blo
 	defer cancel()
 
 	// Get a new instance of the EVM.
-	msg, err := args.executionMessage(globalGasCap, header, b.ChainConfig())
+	msg, err := args.ExecutionMessage(globalGasCap, header, b.ChainConfig())
 	if err != nil {
 		return nil, err
 	}
@@ -1305,8 +1305,9 @@ func FormatLogs(logs []vm.StructLog) []StructLogRes {
 	return formatted
 }
 
-// RPCMarshalHeader converts the given header to the RPC output .
-func RPCMarshalHeader(head *types.Header) map[string]interface{} {
+// RPCMarshalHeader keeps the canonical hash and the precise timestamp while
+// reporting the same Unix seconds as the EVM on millisecond chains.
+func RPCMarshalHeader(head *types.Header, cfg *params.ChainConfig) map[string]interface{} {
 	fields := map[string]interface{}{
 		"number":           (*hexutil.Big)(head.Number),
 		"hash":             head.Hash(),
@@ -1322,11 +1323,14 @@ func RPCMarshalHeader(head *types.Header) map[string]interface{} {
 		"size":             hexutil.Uint64(head.Size()),
 		"gasLimit":         hexutil.Uint64(head.GasLimit),
 		"gasUsed":          hexutil.Uint64(head.GasUsed),
-		"timestamp":        hexutil.Uint64(head.Time),
+		"timestamp":        hexutil.Uint64(cfg.TimestampSeconds(head.Time)),
 		"blockType":        head.BlockType,
 		"keyHash":          head.KeyHash,
 		"transactionsRoot": head.TxHash,
 		"receiptsRoot":     head.ReceiptHash,
+	}
+	if cfg != nil && cfg.TxTimeMillis {
+		fields["timestampMs"] = hexutil.Uint64(head.Time)
 	}
 	if head.BaseFee != nil {
 		fields["baseFeePerGas"] = (*hexutil.Big)(head.BaseFee)
@@ -1343,8 +1347,8 @@ func RPCMarshalHeader(head *types.Header) map[string]interface{} {
 // RPCMarshalBlock converts the given block to the RPC output which depends on fullTx. If inclTx is true transactions are
 // returned. When fullTx is true the returned block contains full transaction details, otherwise it will only contain
 // transaction hashes.
-func RPCMarshalBlock(block *types.Block, inclTx bool, fullTx bool) (map[string]interface{}, error) {
-	fields := RPCMarshalHeader(block.Header())
+func RPCMarshalBlock(block *types.Block, inclTx bool, fullTx bool, cfg *params.ChainConfig) (map[string]interface{}, error) {
+	fields := RPCMarshalHeader(block.Header(), cfg)
 	fields["size"] = hexutil.Uint64(block.Size())
 
 	if inclTx {
@@ -1379,7 +1383,7 @@ func RPCMarshalBlock(block *types.Block, inclTx bool, fullTx bool) (map[string]i
 // rpcMarshalHeader uses the generalized output filler, then adds the total difficulty field, which requires
 // a `PublicBlockchainAPI`.
 func (s *PublicBlockChainAPI) rpcMarshalHeader(ctx context.Context, header *types.Header) map[string]interface{} {
-	fields := RPCMarshalHeader(header)
+	fields := RPCMarshalHeader(header, s.b.ChainConfig())
 	fields["totalDifficulty"] = (*hexutil.Big)(s.b.GetTd(ctx, header.Hash()))
 	return fields
 }
@@ -1387,7 +1391,7 @@ func (s *PublicBlockChainAPI) rpcMarshalHeader(ctx context.Context, header *type
 // rpcMarshalBlock uses the generalized output filler, then adds the total difficulty field, which requires
 // a `PublicBlockchainAPI`.
 func (s *PublicBlockChainAPI) rpcMarshalBlock(ctx context.Context, b *types.Block, inclTx bool, fullTx bool) (map[string]interface{}, error) {
-	fields, err := RPCMarshalBlock(b, inclTx, fullTx)
+	fields, err := RPCMarshalBlock(b, inclTx, fullTx, s.b.ChainConfig())
 	if err != nil {
 		return nil, err
 	}
@@ -2485,12 +2489,13 @@ func checkTxFee(gasPrice *big.Int, gas uint64, cap float64) error {
 
 // PublicPowCandidateAPI offers and API for the pow candidate.
 type PublicPowCandidateAPI struct {
-	pc *core.CandidatePool
+	pc            *core.CandidatePool
+	privateRoutes bool
 }
 
 // PublicPowCandidateAPI creates a new pow candidate service that gives information about the pow candidates.
 func NewPublicPowCandidateAPI(b Backend) *PublicPowCandidateAPI {
-	return &PublicPowCandidateAPI{b.CandidatePool()}
+	return &PublicPowCandidateAPI{pc: b.CandidatePool(), privateRoutes: b.ChainConfig().PQFromGenesis()}
 }
 
 type RPCCandidate struct {
@@ -2502,7 +2507,7 @@ type RPCCandidate struct {
 	Time      *big.Int         `json:"timestamp"`
 	Nonce     types.BlockNonce `json:"nonce"`
 	MixDigest common.Hash      `json:"mixDigest"`
-	Ip        net.IP           `json:"ip"`
+	Ip        net.IP           `json:"ip,omitempty"`
 	PubKey    string           `json:"pubKey"`
 
 	//Version				string					`json:"version"`
@@ -2520,10 +2525,12 @@ func (s *PublicPowCandidateAPI) Content() []RPCCandidate {
 			Time:       big.NewInt(int64(candidate.KeyCandidate.Time)),
 			Nonce:      candidate.KeyCandidate.Nonce,
 			MixDigest:  candidate.KeyCandidate.MixDigest,
-			Ip:         candidate.IP,
 			PubKey:     candidate.PubKey,
 		}
 
+		if !s.privateRoutes {
+			rpcCandidate.Ip = candidate.IP
+		}
 		result = append(result, rpcCandidate)
 	}
 
@@ -2544,7 +2551,9 @@ type callMessage struct {
 
 func (m callMessage) CallOptions() *ethcore.Message { return &m.opts }
 
-func (a *CallArgs) executionMessage(cap uint64, h *types.Header, c *params.ChainConfig) (core.Message, error) {
+// ExecutionMessage applies the same call defaults, gas cap and fork checks to
+// eth_call and debug_traceCall. Neither path signs or submits a transaction.
+func (a *CallArgs) ExecutionMessage(cap uint64, h *types.Header, c *params.ChainConfig) (core.Message, error) {
 	if a.Data != nil && a.Input != nil && !bytes.Equal(*a.Data, *a.Input) {
 		return nil, errors.New("data and input differ")
 	}

@@ -96,18 +96,20 @@ func (txS *txService) tryProposalNewKeyBlock(keyblock *types.KeyBlock) ([]byte, 
 	work := txS.createWork()
 
 	header := work.header
-	// commit state root after all state transitions.
-	ethash.AccumulateRewards(txS.bc.Config(), work.publicState, header, nil)
-	header.Root = work.publicState.IntermediateRoot(false)
-
 	header.BlockType = types.Key_Block
 	header.Difficulty = keyblock.Difficulty()
 	header.MixDigest = keyblock.MixDigest()
 	header.Nonce = types.EncodeNonce(keyblock.Nonce())
 	header.KeyHash = keyblock.ParentHash()
+	header.KeyInfo = keyblock.EncodeToBytes()
+	if len(header.KeyInfo) == 0 {
+		return nil, types.ErrEncodeRLP
+	}
 
+	// Include the elected recipient before computing the same root as replay.
+	ethash.AccumulateRewards(txS.bc.Config(), work.publicState, header, nil)
+	header.Root = work.publicState.IntermediateRoot(false)
 	block := types.NewBlock(header, nil, nil, nil, new(trie.Trie))
-	block.SetKeyblock(keyblock)
 	if err := core.ValidateExecutionBody(txS.config, block); err != nil {
 		return nil, err
 	}
@@ -161,7 +163,8 @@ func (txS *txService) tryProposalNewBlock(blockType uint8) ([]byte, error) {
 
 	txS.proposedChain.extend(block)
 
-	elapsed := time.Since(time.Unix(0, int64(header.Time)))
+	// createWork always constructs transaction headers in milliseconds.
+	elapsed := time.Since(time.UnixMilli(int64(header.Time)))
 	log.Info("🔨  Mined block", "number", block.Number(), "hash", fmt.Sprintf("%x", block.Hash().Bytes()[:4]), "elapsed", elapsed)
 	return block.EncodeToBytes(), nil
 }

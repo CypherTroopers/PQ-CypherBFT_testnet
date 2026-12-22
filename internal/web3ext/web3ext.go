@@ -440,6 +440,16 @@ web3._extend({
 			inputFormatter: [null, null]
 		}),
 		new web3._extend.Method({
+			name: 'traceCall',
+			call: 'debug_traceCall',
+			params: 3,
+			inputFormatter: [
+				web3._extend.formatters.inputCallFormatter,
+				function(block) { return typeof block === 'number' ? web3.toHex(block) : block; },
+				null
+			]
+		}),
+		new web3._extend.Method({
 			name: 'traceTransaction',
 			call: 'debug_traceTransaction',
 			params: 2,
@@ -633,6 +643,10 @@ web3._extend({
 				}
 				return formatted;
 			}
+		}),
+		new web3._extend.Property({
+			name: 'BFTsupply',
+			getter: 'eth_BFTsupply'
 		}),
 		new web3._extend.Property({
 			name: 'keyBlockNumber',

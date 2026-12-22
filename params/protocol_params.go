@@ -23,6 +23,15 @@ import (
 	"github.com/cypherium/cypher/common"
 )
 
+// Newchain supply in whole CPH. The AI allocation remains unissued.
+const (
+	NewchainMaxSupplyCPH = 8_000_000_000
+	NewchainPremintCPH   = 1_600_000_000
+	NewchainAIReserveCPH = 3_200_000_000
+	NewchainPoWCapCPH    = NewchainMaxSupplyCPH - NewchainPremintCPH - NewchainAIReserveCPH
+	NewchainPoWRewardCPH = 5
+)
+
 const (
 	DisableGAS             = false
 	KeyblockPerTxBlocks    = 360
@@ -216,6 +225,12 @@ var (
 		common.HexToAddress("0x5561dcdc624eeb569e42698017b632a49a177fee"): 286278,
 		common.HexToAddress("0xdc97e8ca50691596039e7428f6ce5d5cc43c6d17"): 286278,
 		common.HexToAddress("0x43eb8148fcfba29263d7955e9091b51970cb8c67"): 286278,
+	}
+
+	// Newchain trusts each genesis validator's PQ wallet automatically.
+	// EVM payout addresses are independent of this list.
+	TrustedPQAddressList = []common.Address{
+		// Add one common.HexToAddress("0x..."), per additional PQ mining wallet.
 	}
 
 	TrustedAddressList = []common.Address{

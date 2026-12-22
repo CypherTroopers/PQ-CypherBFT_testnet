@@ -22,6 +22,7 @@ import (
 	"github.com/cypherium/cypher/eth/downloader"
 	"github.com/cypherium/cypher/eth/fetcher"
 	"github.com/cypherium/cypher/event"
+	"github.com/cypherium/cypher/log"
 	"github.com/cypherium/cypher/p2p"
 	"github.com/cypherium/cypher/p2p/enode"
 	"github.com/cypherium/cypher/p2p/enr"
@@ -707,6 +708,25 @@ func TestEthInvalidMetadata(t *testing.T) {
 	}
 }
 
+type failedCandidateWriter struct{ p2p.MsgReader }
+
+func (failedCandidateWriter) WriteMsg(p2p.Msg) error {
+	return &net.OpError{Op: "write", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 5), Port: 6000}, Err: net.ErrClosed}
+}
+
+func TestEthCandidateSendFailure(t *testing.T) {
+	var output bytes.Buffer
+	_, p := wirePeers(t, int(ProtocolVersions[0]), wirePool{})
+	p.Log().SetHandler(log.MatchFilterHandler("msg", "broadcastCandidates", log.StreamHandler(&output, log.LogfmtFormat())))
+	p.rw = failedCandidateWriter{p.rw}
+	p.AsyncSendCandidate(types.NewCandidate(common.Hash{1}, big.NewInt(1), 1, 0, nil, []byte{127, 0, 0, 4}, "public", "coinbase", 7100))
+	var dropped string
+	p.broadcastCandidates(func(id string) { dropped = id })
+	if dropped != p.id || output.Len() == 0 || bytes.Contains(output.Bytes(), []byte("127.0.0.")) {
+		t.Fatal("candidate failure should drop the peer and log without socket addresses")
+	}
+}
+
 func TestEthCandidatePropagation(t *testing.T) {
 	candidate := types.NewCandidate(common.Hash{1}, big.NewInt(325000), 100, 400000, nil, []byte{127, 0, 0, 1}, "public", "coinbase", 7100)
 	for _, v := range ProtocolVersions {
@@ -718,7 +738,8 @@ func TestEthCandidatePropagation(t *testing.T) {
 			t.Fatal("missing candidate", v, err)
 		}
 		var got types.Candidate
-		if err := msg.Decode(&got); err != nil || got.Hash() != candidate.Hash() {
+		if err := msg.Decode(&got); err != nil || got.Hash() != candidate.Hash() ||
+			!bytes.Equal(got.IP, candidate.IP) || got.Port != candidate.Port || got.HashNoNonce() != candidate.HashNoNonce() {
 			t.Fatal("candidate changed", v, err)
 		}
 		if err := <-done; err != nil {

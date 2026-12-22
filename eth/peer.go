@@ -30,7 +30,6 @@ import (
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/core/forkid"
 	"github.com/cypherium/cypher/core/types"
-	"github.com/cypherium/cypher/log"
 	"github.com/cypherium/cypher/p2p"
 	"github.com/cypherium/cypher/rlp"
 )
@@ -317,7 +316,8 @@ func (p *peer) broadcastCandidates(removePeer func(string)) {
 		select {
 		case candidate := <-p.queuedCandidates:
 			if err := p.SendCandidate(candidate); err != nil {
-				log.Error("broadcastCandidates", "error", err)
+				// Socket errors can include the source and destination IPs.
+				p.Log().Error("broadcastCandidates", "errorType", fmt.Sprintf("%T", err))
 				removePeer(p.id)
 				return
 			}
@@ -574,7 +574,7 @@ func (p *peer) SendNewBlockHashes(hashes []common.Hash, numbers []uint64) error 
 func (p *peer) SendCandidate(candidate *types.Candidate) error {
 	p.knownCandidates.Add(candidate.Hash())
 	p.Log().Trace("Send candidate to peer", "code", CandidateMsg,
-		"peer", p.String(),
+		"peer", p.id,
 		"candidate.number", candidate.KeyCandidate.Number.Uint64(),
 		"candidate.hash", candidate.Hash())
 	return p2p.Send(p.rw, CandidateMsg, candidate)

@@ -985,10 +985,12 @@ func (pm *ProtocolManager) handleMsg(p *peer) error {
 		if candidate.KeyCandidate == nil || candidate.KeyCandidate.Number == nil {
 			return errResp(ErrCandidate, "missing candidate header or number")
 		}
-		log.Trace("CandidateMsg", "number", candidate.KeyCandidate.Number, "PubKey", candidate.PubKey)
+		// The candidate strings have not passed admission checks yet.
+		log.Trace("CandidateMsg", "number", candidate.KeyCandidate.Number)
 		if !pm.candidatePool.FoundCandidate(candidate.KeyCandidate.Number, candidate.PubKey) {
-			log.Trace("CandidateMsg", "new candidate coinbase", candidate.Coinbase)
-			p.MarkCandidate(candidate.Hash())
+			hash := candidate.Hash()
+			log.Trace("CandidateMsg", "new candidate hash", hash)
+			p.MarkCandidate(hash)
 			pm.eventMux.Post(core.RemoteCandidateEvent{Candidate: &candidate})
 		}
 	default:
@@ -1005,12 +1007,10 @@ func (pm *ProtocolManager) BroadcastBlock(block *types.Block, propagate bool) {
 
 	// If propagation is requested, send to a subset of the peer
 	if propagate {
-		// Calculate the TD of the block (it's not imported yet, so block.Td is not valid)
-		var td *big.Int
-		if parent := pm.blockchain.GetBlock(block.ParentHash(), block.NumberU64()-1); parent != nil {
-			td = new(big.Int).Add(block.Difficulty(), pm.blockchain.GetTd(block.ParentHash(), block.NumberU64()-1))
-		} else {
-			log.Error("Propagating dangling block", "number", block.Number(), "hash", hash)
+		// Advertise only the TD stored with the block and its header.
+		td := pm.blockchain.GetTdByHash(hash)
+		if td == nil {
+			log.Debug("Skipping propagation without stored TD", "number", block.Number(), "hash", hash)
 			return
 		}
 		// Send the block to a subset of our peers
@@ -1114,7 +1114,7 @@ func (pm *ProtocolManager) BroadcastCandidate(candidate *types.Candidate) {
 		"peer count", len(peers),
 		"peer all", pm.peers.Len(),
 		"candidate.number", candidate.KeyCandidate.Number.Uint64(),
-		"candidate.hash", candidate.Hash(), "candidate.ip", candidate.IP)
+		"candidate.hash", candidate.Hash())
 }
 
 func (pm *ProtocolManager) candidateBroadcastLoop() {

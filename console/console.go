@@ -40,7 +40,7 @@ import (
 
 var (
 	// u: unlock, s: signXX, sendXX, n: newAccount, i: importXX
-	passwordRegexp = regexp.MustCompile(`personal.[nusi]|registerPQKey|newPQAccount`)
+	passwordRegexp = regexp.MustCompile(`personal.[nusi]|registerPQKey|newPQAccount|miner\s*\.\s*(start|movePQEndpoint)`)
 	onlyWhitespace = regexp.MustCompile(`^\s*$`)
 	exit           = regexp.MustCompile(`^\s*exit\s*;*\s*$`)
 )
@@ -238,6 +238,9 @@ func (c *Console) initPersonal(vm *goja.Runtime, bridge *bridge) {
 	personal := getObject(vm, "personal")
 	if personal == nil || c.prompter == nil {
 		return
+	}
+	if miner := getObject(vm, "miner"); miner != nil && c.client.IsIPC() {
+		bridge.installPQMining(vm, miner)
 	}
 	jeth := vm.NewObject()
 	vm.Set("jeth", jeth)

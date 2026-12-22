@@ -35,11 +35,17 @@ var (
 	ErrCandidateExisted             = errors.New("Candidate Existed ")
 	ErrCandidateVersionLow          = errors.New("Candidate Version lower than local key block header number, discard ")
 	ErrCandidateIsMember            = errors.New("candidate is current committee member")
+	ErrCandidateTrustLimit          = errors.New("non-trusted committee member limit reached")
 )
+
+type pendingCandidate struct {
+	*types.Candidate
+	local bool
+}
 
 type candidateLookup struct {
 	all              map[common.Hash]*types.Candidate
-	temp             map[common.Hash]*types.Candidate
+	temp             map[common.Hash]pendingCandidate
 	DisableIpEncrypt bool
 	lock             sync.Mutex
 	backend          Backend
@@ -48,7 +54,7 @@ type candidateLookup struct {
 func newCandidateLookup(cph Backend) *candidateLookup {
 	return &candidateLookup{
 		all:     make(map[common.Hash]*types.Candidate),
-		temp:    make(map[common.Hash]*types.Candidate),
+		temp:    make(map[common.Hash]pendingCandidate),
 		backend: cph,
 	}
 }
@@ -115,7 +121,7 @@ func (t *candidateLookup) Content() []*types.Candidate {
 	if sortedCandidates, bestCandidate, err = t.PrepareStageSort(types.DeterminByMinNonce); err != nil {
 		return nil
 	}
-	log.Info("Content", "sortedCandidates", sortedCandidates, "bestCandidate nonce", bestCandidate.KeyCandidate.Nonce.Uint64())
+	log.Info("Content", "candidateCount", len(sortedCandidates), "bestCandidate nonce", bestCandidate.KeyCandidate.Nonce.Uint64())
 	return sortedCandidates
 }
 
@@ -157,44 +163,73 @@ func (t *candidateLookup) CommitStageSort(determintype uint8) (types.CandsByNonc
 	return sortedCandidates, bestCandidate, nil
 }
 
+// Build the initial trust set from the authenticated genesis roster. Rewards
+// and RNet routing data never identify a validator on Newchain.
+func trustedPQWallets(genesis *bftview.Committee, additional []common.Address) map[common.Address]bool {
+	trusted := make(map[common.Address]bool, len(genesis.List)+len(additional))
+	for _, m := range genesis.List {
+		trusted[pq.Address(common.Hex2Bytes(m.Public))] = true
+	}
+	for _, addr := range additional {
+		if addr != (common.Address{}) {
+			trusted[addr] = true
+		}
+	}
+	return trusted
+}
+
+func (kbc *KeyBlockChain) IsTrustedMember(m *common.Cnode) bool {
+	if m == nil {
+		return false
+	}
+	if kbc != nil && kbc.Config().PQFromGenesis() {
+		return pq.ValidPublicKey(m.Public) && kbc.trustedPQ[pq.Address(common.Hex2Bytes(m.Public))]
+	}
+	coinbase := common.HexToAddress(m.CoinBase)
+	for _, addr := range params.TrustedAddressList {
+		if addr == coinbase {
+			return true
+		}
+	}
+	return false
+}
+
+// NonTrustedAtLimit returns the outside seats in committee order once the
+// limit is reached. Below the limit the ordinary rotation rules still apply.
+func (kbc *KeyBlockChain) NonTrustedAtLimit(cm *bftview.Committee) []*common.Cnode {
+	var outside []*common.Cnode
+	for _, member := range cm.List {
+		if !kbc.IsTrustedMember(member) {
+			outside = append(outside, member)
+		}
+	}
+	if len(outside) < params.NonTrustedCountThresold {
+		return nil
+	}
+	return outside
+}
+
 // Add adds a candidate to the lookup.
 func (t *candidateLookup) Add(c *types.Candidate) bool {
 	t.lock.Lock()
 	defer t.lock.Unlock()
 
-	currentCommittee := bftview.GetCurrentMember()
-	// Optional policy (disabled). Replace the if line below with the
-	// following guard to lift only the trusted-address cap after PQ
-	// activation is confirmed. Use the local key head, never the height
-	// claimed by a candidate. PoW and membership checks still apply.
-	//
-	// openMining := false
-	// if t.backend != nil {
-	//     chain := t.backend.KeyBlockChain()
-	//     openMining = chain != nil && chain.Config().PQMiningActive(chain.CurrentBlockN())
-	// }
-	// if currentCommittee != nil && !openMining {
-	if currentCommittee != nil {
-		trustedCoinbases := make(map[common.Address]bool, len(params.TrustedAddressList))
-		for _, addr := range params.TrustedAddressList {
-			trustedCoinbases[addr] = true
+	var chain *KeyBlockChain
+	if t.backend != nil {
+		chain = t.backend.KeyBlockChain()
+	}
+	if chain != nil && chain.Config().PQFromGenesis() {
+		// The parent may have changed while waiting for the QUIC reply.
+		if err := chain.ValidateMiningCandidate(chain.CurrentBlock(), c); err != nil {
+			return true
 		}
-
-		nonTrustedCount := 0
-		for _, member := range currentCommittee.List {
-            coinbaseAddr := common.HexToAddress(member.CoinBase)
-            if !trustedCoinbases[coinbaseAddr] {
-                nonTrustedCount++
-            }
-		}
-
-		if nonTrustedCount >= params.NonTrustedCountThresold {
-			log.Warn("Non-trusted committee members exceed threshold, rejecting candidate",
-				"candidate", c.PubKey, "nonTrustedCount", nonTrustedCount)
+	} else if cm := bftview.GetCurrentMember(); cm != nil {
+		if outside := chain.NonTrustedAtLimit(cm); len(outside) != 0 {
+			log.Warn("Non-trusted committee member limit reached", "nonTrustedCount", len(outside))
 			return true
 		}
 	}
-	
+
 	if _, ok := t.all[c.Hash()]; ok {
 		return true // already exists
 	}
@@ -204,7 +239,7 @@ func (t *candidateLookup) Add(c *types.Candidate) bool {
 	return false
 }
 
-func (t *candidateLookup) AddToTemp(c *types.Candidate) bool {
+func (t *candidateLookup) AddToTemp(c *types.Candidate, local bool) bool {
 	t.lock.Lock()
 	defer t.lock.Unlock()
 
@@ -212,7 +247,7 @@ func (t *candidateLookup) AddToTemp(c *types.Candidate) bool {
 		return true // already exists
 	}
 
-	t.temp[c.Hash()] = c
+	t.temp[c.Hash()] = pendingCandidate{c, local}
 
 	return false
 }
@@ -292,10 +327,9 @@ func (t *candidateLookup) FoundCandidateByIp(ip string) (*types.Candidate, bool)
 	defer t.lock.Unlock()
 
 	for _, candidate := range t.temp {
-		log.Debug("FoundCandidateByIp", "ip", ip, "candidate.IP", net.IP(candidate.IP).String())
 		if ip == net.IP(candidate.IP).String() {
 			log.Debug("FoundCandidateByIp true")
-			return candidate, true
+			return candidate.Candidate, true
 		}
 	}
 	return nil, false
@@ -370,7 +404,7 @@ func (kbc *KeyBlockChain) PQMiningCommittee(parent *types.KeyBlock) (*bftview.Co
 	}
 	seen := make(map[string]bool, len(cm.List))
 	for _, member := range cm.List {
-		if member == nil || seen[member.Public] || (!pq.Inactive(member.Public) && !pq.ValidPublicKey(member.Public)) {
+		if member == nil || seen[member.Public] || ((kbc.Config().PQFromGenesis() || !pq.Inactive(member.Public)) && !pq.ValidPublicKey(member.Public)) {
 			return nil, types.ErrInvalidCommittee
 		}
 		seen[member.Public] = true
@@ -413,12 +447,19 @@ func (kbc *KeyBlockChain) ValidateMiningCandidate(parent *types.KeyBlock, candid
 	if !pq.ValidPublicKey(candidate.PubKey) {
 		return errors.New("invalid ML-DSA-44 candidate public key")
 	}
+	if kbc.Config().PQFromGenesis() && !pq.ValidRewardAddress(candidate.PubKey, candidate.Coinbase) {
+		return errors.New("invalid EVM reward address for PQ candidate")
+	}
 	cm, err := kbc.PQMiningCommittee(parent)
 	if err != nil {
 		return err
 	}
 	if member, _ := cm.Get(candidate.PubKey, bftview.PublicKey); member != nil {
 		return ErrCandidateIsMember
+	}
+	if kbc.Config().PQFromGenesis() && !kbc.IsTrustedMember(&common.Cnode{Public: candidate.PubKey}) &&
+		len(kbc.NonTrustedAtLimit(cm)) != 0 {
+		return ErrCandidateTrustLimit
 	}
 	return nil
 }
@@ -440,7 +481,7 @@ func (cp *CandidatePool) add(candidate *types.Candidate, local bool, isPlaintext
 		return ErrCandidateIsMember
 	}
 
-	if exists := cp.candidates.AddToTemp(candidate); !exists {
+	if exists := cp.candidates.AddToTemp(candidate, local); !exists {
 		log.Debug("CandidatePool AddToTemp ",
 			"local", local,
 			"candidate.number", candidate.KeyCandidate.Number.Uint64(),
@@ -465,7 +506,7 @@ func (cp *CandidatePool) QUICCandidate(address, public string) *types.Candidate 
 	for _, c := range t.temp {
 		if c.PubKey == public && net.JoinHostPort(net.IP(c.IP).String(), strconv.Itoa(c.Port)) == address &&
 			c.KeyCandidate.NumberU64() == head.NumberU64()+1 && c.KeyCandidate.ParentHash == head.Hash() {
-			return c
+			return c.Candidate
 		}
 	}
 	return nil
@@ -504,6 +545,32 @@ func (cp *CandidatePool) CheckMinerMsgAck(address string, blockN uint64, keybloc
 		}
 
 	}
+}
+
+// PoWCounts reports the local pool for a single key parent. The temporary
+// map retains verified submissions by hash even after promotion. Only the
+// eligible count includes local work and requires a successful endpoint check.
+func (cp *CandidatePool) PoWCounts(parent *types.KeyBlock) (received, submitters, eligible int) {
+	hash, height := parent.Hash(), parent.NumberU64()+1
+	current := func(c *types.Candidate) bool {
+		return c.KeyCandidate.ParentHash == hash && c.KeyCandidate.NumberU64() == height
+	}
+	t := cp.candidates
+	t.lock.Lock()
+	defer t.lock.Unlock()
+	miners := make(map[string]struct{})
+	for _, c := range t.temp {
+		if !c.local && current(c.Candidate) {
+			received++
+			miners[c.PubKey] = struct{}{}
+		}
+	}
+	for _, c := range t.all {
+		if current(c) {
+			eligible++
+		}
+	}
+	return received, len(miners), eligible
 }
 
 func (cp *CandidatePool) Content() []*types.Candidate {

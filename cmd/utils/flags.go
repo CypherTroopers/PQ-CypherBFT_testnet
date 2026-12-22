@@ -750,6 +750,10 @@ var (
 		Usage: "port of listen",
 		Value: "7002",
 	}
+	RnetPeersFlag = cli.StringFlag{
+		Name:  "rnetpeers",
+		Usage: "Optional comma-separated Newchain committee bootstrap endpoints (IP:rnetport)",
+	}
 	EnabledTPSFlag = cli.BoolFlag{
 		Name:  "tps",
 		Usage: "Enable automatic calculation of TPS",
@@ -1558,6 +1562,7 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *eth.Config) {
 	setLes(ctx, cfg)
 
 	cfg.RnetPort = ctx.GlobalString(RnetPortFlag.Name)
+	cfg.RnetPeers = splitAndTrim(ctx.GlobalString(RnetPeersFlag.Name))
 	if ctx.GlobalIsSet(EnabledTPSFlag.Name) {
 		cfg.EnableTPS = ctx.GlobalBool(EnabledTPSFlag.Name)
 	}

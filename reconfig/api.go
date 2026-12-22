@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/cypherium/cypher/common"
+	"github.com/cypherium/cypher/core"
 	"github.com/cypherium/cypher/reconfig/bftview"
 	"github.com/cypherium/cypher/rpc"
 )
@@ -32,18 +33,28 @@ func (s *PublicReconfigAPI) Role() string {
 }
 
 func (s *PublicReconfigAPI) Leader() *common.Cnode {
-	mb := bftview.GetCurrentMember()
-	if mb != nil && len(mb.List) > 0 {
-		return mb.List[0]
+	members := s.RoleList()
+	if len(members) > 0 {
+		return members[0]
 	}
 	return nil
 }
+
 func (s *PublicReconfigAPI) RoleList() []*common.Cnode {
 	mb := bftview.GetCurrentMember()
-	if mb != nil {
-		return mb.List
+	if mb == nil {
+		return nil
 	}
-	return nil
+	return PublicCommittee(s.reconfig.KeyBlockChain(), mb.List)
+}
+
+// PublicCommittee drops locally resolved routes from RPC snapshots only.
+// A live committee (including one loaded by historical hash) is never mutated.
+func PublicCommittee(chain *core.KeyBlockChain, list []*common.Cnode) []*common.Cnode {
+	if list == nil || !chain.Config().PQFromGenesis() {
+		return list
+	}
+	return (&bftview.Committee{List: list}).WithoutAddresses().List
 }
 
 func (s *PublicReconfigAPI) Id(enodeId string) string {
@@ -52,10 +63,11 @@ func (s *PublicReconfigAPI) Id(enodeId string) string {
 }
 
 func (s *PublicReconfigAPI) Members(ctx context.Context, blockNr rpc.BlockNumber) ([]*common.Cnode, error) {
+	chain := s.reconfig.KeyBlockChain()
 	if blockNr == rpc.LatestBlockNumber {
-		return s.reconfig.KeyBlockChain().CurrentCommittee(), nil
+		return PublicCommittee(chain, chain.CurrentCommittee()), nil
 	}
-	return s.reconfig.KeyBlockChain().GetCommitteeByNumber(uint64(blockNr)), nil
+	return PublicCommittee(chain, chain.GetCommitteeByNumber(uint64(blockNr))), nil
 }
 
 func (s *PublicReconfigAPI) Exceptions(ctx context.Context, blockNr rpc.BlockNumber) []string {

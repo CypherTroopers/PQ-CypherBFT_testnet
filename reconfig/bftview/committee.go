@@ -86,6 +86,7 @@ type CommitteeConfig struct {
 	muServerInfo     sync.RWMutex
 	serverInfo       ServerInfo
 	cacheCommittee   map[common.Hash]*committeeCache
+	resolveRoutes    func(*Committee) *Committee
 	muCommitteeCache sync.Mutex
 	currentMember    atomic.Value
 	commiteeLen      int
@@ -141,6 +142,7 @@ func SetCommitteeConfig(db ethdb.Database, keyblockchain KeyBlockChainInterface,
 	m_config.service = service
 
 	m_config.cacheCommittee = make(map[common.Hash]*committeeCache)
+	m_config.resolveRoutes = nil
 	m_config.currentMember.Store(&currentMemberInfo{kNumber: 1<<63 - 1, mIndex: -1})
 	if keyblockchain != nil {
 		c := keyblockchain.CurrentCommittee()
@@ -195,26 +197,36 @@ func GetServerInfo(infoType ServerInfoType) string {
 	return ""
 }
 
-// load committee by keyblock number, needIP is for ignore ip address
-func LoadMember(kNumber uint64, hash common.Hash, needIP bool) *Committee {
+// SetRouteResolver installs a local view of the current validator endpoints.
+// Keep the cached and persisted committee independent of connection changes.
+func SetRouteResolver(resolve func(*Committee) *Committee) {
 	m_config.muCommitteeCache.Lock()
 	defer m_config.muCommitteeCache.Unlock()
-	c, ok := m_config.cacheCommittee[hash]
-	if ok {
-		if !needIP || c.hasIP {
-			return c.committee
-		}
-	}
+	m_config.resolveRoutes = resolve
+}
 
-	cm := ReadCommittee(kNumber, hash)
-	if cm != nil && cm.List != nil && len(cm.List) >= 0 {
-		hasIP := cm.HasIP()
-		cm.storeInCacheLocked(hash, kNumber, hasIP)
-		if !needIP || hasIP {
-			return cm
+func LoadMember(kNumber uint64, hash common.Hash, needIP bool) *Committee {
+	m_config.muCommitteeCache.Lock()
+	resolve := m_config.resolveRoutes
+	c := m_config.cacheCommittee[hash]
+	if c == nil || (resolve == nil && needIP && !c.hasIP) {
+		cm := ReadCommittee(kNumber, hash)
+		if cm == nil || cm.List == nil {
+			m_config.muCommitteeCache.Unlock()
+			return nil
 		}
+		cm.storeInCacheLocked(hash, kNumber, cm.HasIP())
+		c = m_config.cacheCommittee[hash]
 	}
-	return nil
+	m_config.muCommitteeCache.Unlock()
+	cm := c.committee
+	if resolve != nil {
+		cm = resolve(cm)
+	}
+	if needIP && !cm.HasIP() {
+		return nil
+	}
+	return cm
 }
 
 // Store committee in cache
@@ -252,7 +264,11 @@ func GetCurrentMember() *Committee {
 		return nil
 	}
 	curBlock := m_config.keyblockchain.CurrentBlock()
-	c := LoadMember(curBlock.NumberU64(), curBlock.Hash(), true)
+	// Newchain can vote with a quorum while other routes are still unknown.
+	m_config.muCommitteeCache.Lock()
+	needIP := m_config.resolveRoutes == nil
+	m_config.muCommitteeCache.Unlock()
+	c := LoadMember(curBlock.NumberU64(), curBlock.Hash(), needIP)
 	if c == nil {
 		//log.Error("Committee.GetCurrent", "Roster or list is nil, keyblock number", curBlock.NumberU64())
 		return nil
@@ -398,8 +414,52 @@ func (committee *Committee) Copy() *Committee {
 	return p
 }
 
+// WithoutAddresses copies the public roster without any uncommitted routes.
+func (committee *Committee) WithoutAddresses() *Committee {
+	out := committee.Copy()
+	for i, m := range out.List {
+		if m != nil {
+			node := *m
+			node.Address = ""
+			out.List[i] = &node
+		}
+	}
+	return out
+}
+
 // Add member node to committee, one in and one out
 func (committee *Committee) Add(r *common.Cnode, leaderIndex int, outAddress string) *common.Cnode {
+	outAddress = strings.TrimPrefix(outAddress, "*")
+	isIP := strings.Contains(outAddress, ".")
+	return committee.add(r, leaderIndex, func(m *common.Cnode) bool {
+		return outAddress != "" && ((isIP && m.Address == outAddress) || (!isIP && m.CoinBase == outAddress))
+	})
+}
+
+// AddByPublicKey uses the ordinary rotation unless a specific PQ key must
+// leave. In that case the usual outgoing member takes its place.
+func (committee *Committee) AddByPublicKey(r *common.Cnode, leaderIndex int, public string) *common.Cnode {
+	if leaderIndex <= 0 || leaderIndex >= len(committee.List) {
+		return nil
+	}
+	if public == "" {
+		return committee.Add(r, leaderIndex, "")
+	}
+	target, index := committee.Get(public, PublicKey)
+	if r == nil || target == nil || index == leaderIndex {
+		return nil
+	}
+	outer := committee.Add(r, leaderIndex, "")
+	if outer == nil || outer == target {
+		return outer
+	}
+	// The leader moved to the front, so locate the target in the new order.
+	_, index = committee.Get(public, PublicKey)
+	committee.List[index] = outer
+	return target
+}
+
+func (committee *Committee) add(r *common.Cnode, leaderIndex int, matches func(*common.Cnode) bool) *common.Cnode {
 	n := len(committee.List)
 	leader := committee.List[leaderIndex]
 	list0 := committee.List[0]
@@ -409,16 +469,12 @@ func (committee *Committee) Add(r *common.Cnode, leaderIndex int, outAddress str
 				return nil
 			}
 		}
-		if outAddress != "" && outAddress[0] == '*' {
-			outAddress = outAddress[1:]
-		}
 		outAddrI := 0
-		isIp := strings.Contains(outAddress, ".")
 		var outer *common.Cnode
 		if leaderIndex > 0 {
 			for i := leaderIndex; i < n-1; i++ {
 				committee.List[i] = committee.List[i+1]
-				if outAddress != "" && outAddrI == 0 && ((isIp && committee.List[i].Address == outAddress) || (!isIp && committee.List[i].CoinBase == outAddress)) {
+				if outAddrI == 0 && matches(committee.List[i]) {
 					outAddrI = i
 				}
 			}
@@ -510,7 +566,7 @@ func (committee *Committee) HasIP() bool {
 	list := committee.List
 	n := len(list)
 	for i := n - 1; i >= 0; i-- {
-		if list[i].Address == "" {
+		if list[i] == nil || list[i].Address == "" {
 			return false
 		}
 	}
@@ -614,6 +670,12 @@ func WriteCommittee(keyBlockNumber uint64, hash common.Hash, cm *Committee) bool
 		return false
 	}
 
+	m_config.muCommitteeCache.Lock()
+	localRoutes := m_config.resolveRoutes != nil
+	m_config.muCommitteeCache.Unlock()
+	if localRoutes {
+		cm = cm.WithoutAddresses()
+	}
 	data, err := rlp.EncodeToBytes(cm)
 	if err != nil {
 		log.Error("Failed to RLP encode Committee", "err", err)

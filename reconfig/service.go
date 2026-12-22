@@ -175,6 +175,13 @@ func (s *Service) OnNewView(data []byte, extraes [][]byte) error { //buf is snap
 	s.muCurrentView.Lock()
 	s.replicaView = view
 	if view.EqualNoIndex(&s.currentView) {
+		// HotStuff calls OnNewView after authenticating the quorum. Only a
+		// different key leader on this head supersedes the old timeout.
+		if view.LeaderIndex != 0 && view.LeaderIndex != s.currentView.LeaderIndex &&
+			view.CommitteeHash == s.currentView.CommitteeHash && s.kbc.Config().PQFromGenesis() &&
+			s.pacetMakerTimer != nil {
+			s.pacetMakerTimer.refreshActive()
+		}
 		s.currentView.LeaderIndex = view.LeaderIndex
 		if s.kbc.Config().PQConsensusActive(view.KeyNumber, view.LeaderIndex != 0) {
 			// A timeout and a scheduled rotation can pick the same leader.
@@ -212,8 +219,8 @@ func (s *Service) CurrentState() ([]byte, string, uint64) { //recv by onnewview
 	if mb != nil && curView.LeaderIndex < uint(len(mb.List)) {
 		leader := mb.List[curView.LeaderIndex]
 		//leader := mb.List[0]
-		log.Info("CurrentState.NextLeader", "index", curView.LeaderIndex, "ip", leader.Address)
-		leaderID = bftview.GetNodeID(leader.Address, leader.Public)
+		log.Info("CurrentState.NextLeader", "index", curView.LeaderIndex)
+		leaderID = pq.NodeID(s.kbc.Config(), leader.Address, leader.Public)
 	} else {
 		log.Error("CurrentState.NextLeader: can't get current committee!, set dedault")
 		s.Committee_Request(curView.KeyNumber, curView.KeyHash)
@@ -239,7 +246,7 @@ var _ hotstuff.PQApplication = (*Service)(nil)
 // In CypherBFT only a nonzero leader index proposes a key block.
 func (s *Service) PQVoters(data []byte) (*pq.Voters, error) {
 	cfg := s.kbc.Config()
-	if !cfg.HasPQRegistration() {
+	if !cfg.HasPQSchedule() {
 		return nil, nil
 	}
 	if err := cfg.CheckPQWindow(); err != nil {
@@ -273,7 +280,8 @@ func (s *Service) SignPQ(v *pq.Voters, phase pq.Phase, data, extra []byte) ([]by
 	}
 	i := v.Index(s.Self(), s.pqKey.PublicKey().Bytes())
 	stored := bftview.LoadMember(view.KeyNumber, view.KeyHash, false)
-	if stored == nil || i < 0 || i >= len(stored.List) || stored.List[i].Public != bftview.GetServerInfo(bftview.PublicKey) {
+	if stored == nil || i < 0 || i >= len(stored.List) || stored.List[i].Public != bftview.GetServerInfo(bftview.PublicKey) ||
+		(s.kbc.Config().PQFromGenesis() && stored.List[i].Address != s.netService.serverAddress) {
 		return nil, nil, types.ErrInvalidCommittee
 	}
 	if v.Dual() {
@@ -294,7 +302,7 @@ func (s *Service) PQPendingMember(id string, public []byte) (native, member bool
 		return true, false
 	}
 	m, _ := cm.Get(common.HexString(public), bftview.PublicKey)
-	return true, m != nil && id != "" && bftview.GetNodeID(m.Address, m.Public) == id
+	return true, m != nil && id != "" && pq.NodeID(cfg, m.Address, m.Public) == id
 }
 
 func (s *Service) checkPQProposal(block *types.Block, data, state []byte) error {
@@ -357,6 +365,9 @@ func (s *Service) ReplicaID(publicKey *bls.PublicKey) string {
 
 // Self call by hotstuff
 func (s *Service) Self() string {
+	if s.kbc != nil && s.kbc.Config().PQFromGenesis() {
+		return pq.NodeID(s.kbc.Config(), "", bftview.GetServerInfo(bftview.PublicKey))
+	}
 	return s.netService.serverID
 }
 
@@ -378,6 +389,15 @@ func (s *Service) CheckView(data []byte) error {
 		cm := bftview.LoadMember(knumber, key.Hash(), false)
 		if cm == nil || view.LeaderIndex >= uint(len(cm.List)) || view.KeyHash != key.Hash() ||
 			view.TxHash != tx.Hash() || view.CommitteeHash != key.CommitteeHash() || !bytes.Equal(data, view.EncodeToBytes()) {
+			return types.ErrInvalidCommittee
+		}
+	}
+	if err == nil && s.kbc.Config().PQFromGenesis() {
+		p, err := s.keyService.pqParticipation(key, tx, view.LeaderIndex != 0)
+		if err != nil {
+			return err
+		}
+		if !p.canLead(view.LeaderIndex) {
 			return types.ErrInvalidCommittee
 		}
 	}
@@ -557,21 +577,30 @@ func (s *Service) OnViewDone(tSign *hotstuff.SignedState) error {
 	return nil
 }
 
+func replicaByID(cfg *params.ChainConfig, cm *bftview.Committee, id string) *common.Cnode {
+	for _, m := range cm.List {
+		if m != nil && id != "" && pq.NodeID(cfg, m.Address, m.Public) == id {
+			return m
+		}
+	}
+	return nil
+}
+
 // transitionRecipient resolves a late reply to the outgoing validator.
 // Only the leader's Prepare and Decide for the transition itself belong
 // to the previous committee. Never use a peer-supplied address directly.
-func transitionRecipient(id string, msg *hotstuff.HotstuffMessage, key *types.KeyBlock) *common.Cnode {
+func transitionRecipient(cfg *params.ChainConfig, id string, msg *hotstuff.HotstuffMessage, key *types.KeyBlock) *common.Cnode {
 	if msg.Code != hotstuff.MsgPrepare && msg.Code != hotstuff.MsgDecide {
 		return nil
 	}
 	if !key.HasNewNode() || key.NumberU64() == 0 || msg.Number == 0 || msg.Number-1 != key.T_Number() {
 		return nil
 	}
-	previous := bftview.LoadMember(key.NumberU64()-1, key.ParentHash(), true)
+	previous := bftview.LoadMember(key.NumberU64()-1, key.ParentHash(), !cfg.PQFromGenesis())
 	if previous == nil {
 		return nil
 	}
-	node, _ := previous.Get(id, bftview.ID)
+	node := replicaByID(cfg, previous, id)
 	if node == nil || node.Public != key.OutPubKey() {
 		return nil
 	}
@@ -591,9 +620,9 @@ func (s *Service) Write(id string, data *hotstuff.HotstuffMessage) error {
 	if mb == nil {
 		return fmt.Errorf("can't find current committee,id %s", id)
 	}
-	node, _ := mb.Get(id, bftview.ID)
+	node := replicaByID(s.kbc.Config(), mb, id)
 	if node == nil {
-		node = transitionRecipient(id, data, s.kbc.CurrentBlock())
+		node = transitionRecipient(s.kbc.Config(), id, data, s.kbc.CurrentBlock())
 	}
 	if node == nil || len(node.Address) < 7 { //1.1.1.1
 		err := fmt.Errorf("can't find id %s in current committee", id)
@@ -742,8 +771,8 @@ func (s *Service) handleHotStuffMsg(txReady <-chan struct{}) {
 			keyNumber := curBlock.NumberU64()
 			keyHash := curBlock.Hash()
 			msgAddress := msg.sid.Address.String()
-			if bftview.LoadMember(keyNumber, keyHash, true) == nil && msgAddress != s.netService.serverAddress {
-				log.Debug("request committee", "keynumber", keyNumber, "send to address", msgAddress)
+			if bftview.LoadMember(keyNumber, keyHash, !s.kbc.Config().PQFromGenesis()) == nil && msgAddress != s.netService.serverAddress {
+				log.Debug("request committee", "keynumber", keyNumber)
 				s.netService.SendRawData(msgAddress, &networkMsg{Cmsg: &committeeInfo{Committee: nil, KeyHash: keyHash, KeyNumber: keyNumber}})
 			}
 		}
@@ -826,10 +855,10 @@ func (s *Service) syncCommittee(mb *bftview.Committee, keyblock *types.KeyBlock)
 	msg := &bestCandidateInfo{Node: in, KeyHash: keyblock.Hash(), KeyNumber: keyblock.NumberU64()}
 	//s.netService.broadcast("", &networkMsg{Bmsg: msg})
 	for i, r := range mb.List {
-		if i == 0 || IsSelf(r.Address) {
+		if i == 0 || r.Address == "" || IsSelf(r.Address) {
 			continue
 		}
-		log.Debug("syncBestCandidate", "send to", r.Address)
+		log.Debug("syncBestCandidate", "keyNumber", keyblock.NumberU64())
 		s.netService.SendRawData(r.Address, &networkMsg{Bmsg: msg})
 	}
 }
@@ -898,7 +927,7 @@ func (s *Service) handleCommitteeMsg() {
 					continue
 				}
 				msgAddress := msg.sid.Address.String()
-				log.Debug("committeeInfo answer", "number", cInfo.KeyNumber, "adddress", msgAddress)
+				log.Debug("committeeInfo answer", "number", cInfo.KeyNumber)
 				r, _ := mb.Get(msgAddress, bftview.Address)
 				if r != nil {
 					log.Debug("committeeInfo answer..ok", "number", cInfo.KeyNumber)
@@ -907,10 +936,10 @@ func (s *Service) handleCommitteeMsg() {
 				continue
 			}
 
-			if bftview.LoadMember(cInfo.KeyNumber, cInfo.KeyHash, true) != nil {
+			if bftview.LoadMember(cInfo.KeyNumber, cInfo.KeyHash, !s.kbc.Config().PQFromGenesis()) != nil {
 				continue
 			}
-			log.Debug("committeeInfo", "number", cInfo.KeyNumber, "adddress", msg.sid.Address)
+			log.Debug("committeeInfo", "number", cInfo.KeyNumber)
 			keyblock := s.kbc.GetBlock(cInfo.KeyHash, cInfo.KeyNumber)
 			if keyblock != nil {
 				cInfo.Committee.Store(keyblock)
@@ -932,6 +961,12 @@ func (s *Service) saveCommittee(curKeyBlock *types.KeyBlock) {
 		return
 	}
 
+	if s.kbc.Config().PQFromGenesis() {
+		if derived, err := s.kbc.DerivePQCommittee(curKeyBlock, ""); err == nil {
+			derived.StoreWithoutCallback(curKeyBlock)
+		}
+		return
+	}
 	var newNode *common.Cnode
 	if curKeyBlock.BlockType() == types.PowReconfig || curKeyBlock.BlockType() == types.PacePowReconfig {
 		newNode = &common.Cnode{
@@ -956,9 +991,15 @@ func (s *Service) updateCommittee(keyBlock *types.KeyBlock) bool {
 	if curKeyBlock == nil {
 		curKeyBlock = s.kbc.CurrentBlock()
 	}
-	mb := bftview.LoadMember(curKeyBlock.NumberU64(), curKeyBlock.Hash(), true)
+	// Native rosters are derived and persisted during key import. Missing
+	// endpoints are resolved by signed QUIC discovery independently.
+	mb := bftview.LoadMember(curKeyBlock.NumberU64(), curKeyBlock.Hash(), !s.kbc.Config().PQFromGenesis())
 	if mb != nil {
 		return bStore
+	}
+	if s.kbc.Config().PQFromGenesis() {
+		derived, err := s.kbc.DerivePQCommittee(curKeyBlock, "")
+		return err == nil && derived.Store(curKeyBlock)
 	}
 
 	s.muCommitteeInfo.Lock()
@@ -972,7 +1013,7 @@ func (s *Service) updateCommittee(keyBlock *types.KeyBlock) bool {
 	}
 	s.muCommitteeInfo.Unlock()
 
-	if mb == nil && !curKeyBlock.HasNewNode() {
+	if mb == nil && curKeyBlock.NumberU64() > 0 && !curKeyBlock.HasNewNode() {
 		mb, _ = bftview.GetCommittee(nil, curKeyBlock, true)
 	}
 
@@ -985,7 +1026,7 @@ func (s *Service) updateCommittee(keyBlock *types.KeyBlock) bool {
 }
 
 func (s *Service) Committee_OnStored(keyblock *types.KeyBlock, mb *bftview.Committee) {
-	log.Debug("store committee", "keyNumber", keyblock.NumberU64(), "ip0", mb.List[0].Address, "ipn", mb.List[len(mb.List)-1].Address)
+	log.Debug("store committee", "keyNumber", keyblock.NumberU64(), "members", len(mb.List))
 	if keyblock.HasNewNode() && keyblock.NumberU64() == s.kbc.CurrentBlockN() {
 		s.netService.AdjustConnect(keyblock.OutAddress(1))
 	}
@@ -1042,9 +1083,23 @@ func (s *Service) updateCurrentView(curBlock *types.Block, curKeyBlock *types.Ke
 	s.currentView.KeyHash = curKeyBlock.Hash()
 	s.currentView.CommitteeHash = curKeyBlock.CommitteeHash()
 
-	if fromKeyBlock || curBlock.NumberU64() > curKeyBlock.T_Number() {
+	// At genesis both heights are zero. The first PQ NewView must use
+	// the same ordinary leader state reconstructed by PQBlockVoters.
+	if fromKeyBlock || curBlock.NumberU64() > curKeyBlock.T_Number() ||
+		(curBlock.NumberU64() == 0 && s.kbc.Config().PQFromGenesis()) {
 		s.currentView.LeaderIndex = 0
 		s.currentView.NoDone = true
+		if s.kbc.Config().PQFromGenesis() {
+			n := curBlock.NumberU64() - curKeyBlock.T_Number()
+			scheduled := n > 0 && n%params.KeyblockPerTxBlocks == 0
+			next, err := s.keyService.initialPQLeader(curKeyBlock, curBlock, scheduled)
+			if err != nil {
+				log.Warn("Cannot determine PQ leader", "err", err)
+				return
+			}
+			s.currentView.LeaderIndex = next
+			s.currentView.NoDone = !scheduled
+		}
 	}
 	log.Debug("updateCurrentView", "TxNumber", s.currentView.TxNumber, "KeyNumber", s.currentView.KeyNumber, "LeaderIndex", s.currentView.LeaderIndex, "NoDone", s.currentView.NoDone)
 	if fromKeyBlock || (s.currentView.TxNumber >= s.waittingView.TxNumber && s.currentView.KeyNumber >= s.waittingView.KeyNumber) || curBlock.BlockType() == types.Key_Block {
@@ -1086,20 +1141,28 @@ func (s *Service) enqueueNewViewMsg(curN uint64) {
 }
 
 // Set next leader by prescribed rules
-func (s *Service) setNextLeader(isDone bool) {
+func (s *Service) setNextLeader(isDone bool) bool {
 	s.muCurrentView.Lock()
 	defer s.muCurrentView.Unlock()
+	return s.setNextLeaderLocked(isDone)
+}
 
+func (s *Service) setNextLeaderLocked(isDone bool) bool {
+	after := s.currentView.LeaderIndex
 	if isDone {
-		s.currentView.LeaderIndex = s.keyService.getNextLeaderIndex(0)
-	} else {
-		s.currentView.LeaderIndex = s.keyService.getNextLeaderIndex(s.currentView.LeaderIndex)
+		after = 0
 	}
+	next := s.keyService.getNextLeaderIndex(after)
+	if next == 0 && s.kbc.Config().PQFromGenesis() {
+		return false
+	}
+	s.currentView.LeaderIndex = next
 	s.currentView.NoDone = !isDone
 	log.Info("setNextLeader", "isDone", isDone, "index", s.currentView.LeaderIndex)
 
 	s.waittingView.TxNumber = s.currentView.TxNumber + 1
 	s.waittingView.KeyNumber = s.currentView.KeyNumber + 1
+	return true
 }
 
 func (s *Service) procBlockDone(block *types.Block) {
@@ -1211,7 +1274,7 @@ func (s *Service) applyPQHead(head *types.KeyBlock) {
 	}
 	s.protocolMng.UpdateKeyPair(nil)
 	old := bftview.GetServerInfo(bftview.PublicKey)
-	if s.kbc.Config().PQTransitionParent(head.NumberU64()-1) && !pq.ValidPublicKey(old) {
+	if head.NumberU64() > 0 && s.kbc.Config().PQTransitionParent(head.NumberU64()-1) && !pq.ValidPublicKey(old) {
 		log.Info("CypherBFT PQ upgrade activated", "height", head.NumberU64())
 		log.Info("Consensus signature", "scheme", "ML-DSA-44", "height", head.NumberU64())
 		log.Info("BLS consensus signing disabled", "height", head.NumberU64())
@@ -1238,6 +1301,19 @@ func (s *Service) applyPQHead(head *types.KeyBlock) {
 	// The same unlocked wallet follows a candidate into the committee and
 	// returns to mining after removal, without restarting RNet.
 	if s.pqKey != nil && common.HexString(s.pqKey.PublicKey().Bytes()) == bftview.GetServerInfo(bftview.PublicKey) && bftview.IamMember() >= 0 {
+		// A PoW candidate has no seat to bind. Publish its initial route
+		// only once its public key is in the confirmed committee.
+		if routes := s.netService.routes; routes != nil && s.isPQCandidate() {
+			cm, err := s.kbc.PQMiningCommittee(head)
+			if err == nil {
+				err = routes.bind(cm, s.pqKey, false)
+			}
+			if err != nil {
+				log.Warn("Cannot activate PQ committee endpoint", "err", err)
+				s.pacetMakerTimer.stop()
+				return
+			}
+		}
 		s.setRunState(1)
 	} else {
 		s.setRunState(pqCandidateRunning)
@@ -1245,8 +1321,11 @@ func (s *Service) applyPQHead(head *types.KeyBlock) {
 	}
 }
 
-func (s *Service) startPQCandidate(addr common.Address, key *mldsa.PrivateKey) error {
-	return s.startMining(&common.NodeConfig{Public: common.HexString(key.PublicKey().Bytes()), Coinbase: addr.Hex()}, key)
+func (s *Service) startPQCandidate(payout common.Address, key *mldsa.PrivateKey) error {
+	if s.kbc.Config().PQFromGenesis() && !pq.ValidPayout(pq.Address(key.PublicKey().Bytes()), payout) {
+		return fmt.Errorf("a separate EVM reward address is required")
+	}
+	return s.startMining(&common.NodeConfig{Public: common.HexString(key.PublicKey().Bytes()), Coinbase: payout.Hex()}, key)
 }
 
 // call by miner.start
@@ -1275,6 +1354,11 @@ func (s *Service) startMining(config *common.NodeConfig, key *mldsa.PrivateKey) 
 		}
 		member, _ := cm.Get(config.Public, bftview.PublicKey)
 		candidate = member == nil
+		if routes := s.netService.routes; !candidate && routes != nil {
+			if err := routes.bind(cm, key, false); err != nil {
+				return err
+			}
+		}
 	}
 	atomic.StoreInt32(&s.startingState, 1)
 	// Wait for a message that was already in HandleMessage when startup began.
@@ -1302,6 +1386,9 @@ func (s *Service) startMining(config *common.NodeConfig, key *mldsa.PrivateKey) 
 	s.muSigner.Lock()
 	s.pqKey = key
 	s.miningAddr = common.HexToAddress(config.Coinbase)
+	if key != nil {
+		s.miningAddr = pq.Address(key.PublicKey().Bytes())
+	}
 	s.muSigner.Unlock()
 	bftview.SetServerInfo(s.netService.serverAddress, config.Public)
 	if config.Coinbase != "" {
@@ -1397,7 +1484,7 @@ func (s *Service) printAllStatus() {
 	s.netService.muIdMap.Unlock()
 	for addr, a := range acks {
 		si := network.NewServerIdentity(addr)
-		log.Info("ackInfo", "addr", addr, "id", si.ID)
+		log.Info("ackInfo", "id", si.ID)
 		if a != nil {
 			var sending int32
 			if a.isSending != nil {

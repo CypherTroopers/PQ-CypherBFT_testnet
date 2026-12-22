@@ -81,6 +81,7 @@ func (h *Header) UnmarshalJSON(input []byte) error {
 		GasLimit      *hexutil.Uint64 `json:"gasLimit"         gencodec:"required"`
 		GasUsed       *hexutil.Uint64 `json:"gasUsed"          gencodec:"required"`
 		Time          *hexutil.Uint64 `json:"timestamp"        gencodec:"required"`
+		TimeMillis    *hexutil.Uint64 `json:"timestampMs"`
 		Extra         *hexutil.Bytes  `json:"extraData"        gencodec:"required"`
 		MixDigest     *common.Hash    `json:"mixHash"`
 		Nonce         *BlockNonce     `json:"nonce"`
@@ -142,6 +143,13 @@ func (h *Header) UnmarshalJSON(input []byte) error {
 		return errors.New("missing required field 'timestamp' for Header")
 	}
 	h.Time = uint64(*dec.Time)
+	// Newchain RPC exposes seconds plus the original value used in the hash.
+	if dec.TimeMillis != nil {
+		if uint64(*dec.TimeMillis)/1000 != h.Time {
+			return errors.New("inconsistent timestamp and timestampMs")
+		}
+		h.Time = uint64(*dec.TimeMillis)
+	}
 	if dec.Extra == nil {
 		return errors.New("missing required field 'extraData' for Header")
 	}

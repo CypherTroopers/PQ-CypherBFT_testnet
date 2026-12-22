@@ -1,27 +1,543 @@
 package eth
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"math/big"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/cypherium/cypher/accounts"
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/common/hexutil"
+	"github.com/cypherium/cypher/consensus/ethash"
+	"github.com/cypherium/cypher/console"
 	"github.com/cypherium/cypher/core"
 	"github.com/cypherium/cypher/core/rawdb"
 	"github.com/cypherium/cypher/core/state"
 	"github.com/cypherium/cypher/core/types"
 	"github.com/cypherium/cypher/core/vm"
+	"github.com/cypherium/cypher/crypto"
+	"github.com/cypherium/cypher/event"
 	"github.com/cypherium/cypher/internal/ethapi"
 	"github.com/cypherium/cypher/params"
+	"github.com/cypherium/cypher/reconfig/bftview"
 	"github.com/cypherium/cypher/rpc"
 	"github.com/cypherium/cypher/trie"
 
 	ethcommon "github.com/ethereum/go-ethereum/common"
 	eth "github.com/ethereum/go-ethereum/core/types"
+	"github.com/holiman/uint256"
 )
+
+// Exercise the real RPC decoder and both execution APIs, using only an
+// in-memory genesis database and net.Pipe. No node or keystore is started.
+func traceCallClient(t *testing.T) (*rpc.Client, *Ethereum) {
+	t.Helper()
+	data, err := os.ReadFile("../genesis.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tx core.Genesis
+	var key core.GenesisKey
+	if err = json.Unmarshal(data, &tx); err != nil {
+		t.Fatal(err)
+	}
+	if err = json.Unmarshal(data, &key); err != nil {
+		t.Fatal(err)
+	}
+	db := rawdb.NewMemoryDatabase()
+	t.Cleanup(func() { db.Close() })
+	t.Cleanup(func() { bftview.SetCommitteeConfig(nil, nil, nil) })
+	cfg, _, err := core.SetupGenesisBlocks(db, &key, &tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := ethash.NewTester()
+	t.Cleanup(func() { engine.Close() })
+	e := &Ethereum{engine: engine, chainDb: db, eventMux: new(event.TypeMux), config: &Config{RPCGasCap: 500000}}
+	t.Cleanup(e.eventMux.Stop)
+	e.keyBlockChain, err = core.NewKeyBlockChain(e, db, nil, cfg, engine, e.eventMux)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(e.keyBlockChain.Stop)
+	bftview.SetCommitteeConfig(db, e.keyBlockChain, nil)
+	e.blockchain, err = core.NewBlockChain(db, &core.CacheConfig{TrieDirtyDisabled: true}, cfg, engine, vm.Config{}, nil, nil, e.keyBlockChain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(e.blockchain.Stop)
+	e.APIBackend = &EthAPIBackend{eth: e}
+	server := rpc.NewServer()
+	t.Cleanup(server.Stop)
+	if err := server.RegisterName("debug", NewPrivateDebugAPI(e)); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.RegisterName("eth", ethapi.NewPublicBlockChainAPI(e.APIBackend)); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.RegisterName("eth", ethapi.NewPublicEthereumAPI(e.APIBackend)); err != nil {
+		t.Fatal(err)
+	}
+	client := rpc.DialInProc(server)
+	t.Cleanup(client.Close)
+	return client, e
+}
+
+func TestNewchainClock(t *testing.T) {
+	client, e := traceCallClient(t)
+	parent := e.blockchain.CurrentBlock()
+	if parent.Time() < 1_000_000_000_000 || e.keyBlockChain.Genesis().Time() != parent.Time()/1000 {
+		t.Errorf("unexpected genesis times tx=%d key=%d", parent.Time(), e.keyBlockChain.Genesis().Time())
+	}
+	var info struct {
+		Current struct{ ActivationTime uint64 }
+	}
+	if err := client.Call(&info, "eth_config"); err != nil || info.Current.ActivationTime != parent.Time()/1000 {
+		t.Errorf("eth_config: %d, err=%v", info.Current.ActivationTime, err)
+	}
+	h := parent.Header()
+	h.Number, h.ParentHash = big.NewInt(1), parent.Hash()
+	h.Time = (parent.Time()/1000+1)*1000 + 789
+	if _, ok := ethapi.RPCMarshalHeader(h, params.LegacyMainnetChainConfig)["timestampMs"]; ok {
+		t.Fatal("legacy header format changed")
+	}
+	h.SetExecutionFees(e.blockchain.Config(), parent.Header())
+	b := types.NewBlockWithHeader(h)
+	rawdb.WriteBlock(e.chainDb, b)
+	rawdb.WriteCanonicalHash(e.chainDb, b.Hash(), 1)
+	for _, tc := range []struct {
+		method string
+		args   []any
+	}{
+		{"eth_getHeaderByNumber", []any{"0x1"}},
+		{"eth_getHeaderByHash", []any{b.Hash()}},
+		{"eth_getBlockByNumber", []any{"0x1", false}},
+		{"eth_getBlockByHash", []any{b.Hash(), true}},
+	} {
+		var raw json.RawMessage
+		if err := client.Call(&raw, tc.method, tc.args...); err != nil {
+			t.Fatal(tc.method, err)
+		}
+		var stamp struct{ Timestamp, TimestampMs hexutil.Uint64 }
+		if err := json.Unmarshal(raw, &stamp); err != nil || uint64(stamp.Timestamp) != h.Time/1000 || uint64(stamp.TimestampMs) != h.Time {
+			t.Errorf("%s returned %+v, error %v", tc.method, stamp, err)
+		}
+		var hdr types.Header
+		if err := json.Unmarshal(raw, &hdr); err != nil || hdr.Time != h.Time || hdr.Hash() != h.Hash() {
+			t.Errorf("%s lost header or hash: %d %v", tc.method, hdr.Time, err)
+		}
+		bad := bytes.Replace(raw, []byte(hexutil.EncodeUint64(h.Time)), []byte(hexutil.EncodeUint64(h.Time+1000)), 1)
+		if err := json.Unmarshal(bad, &hdr); err == nil {
+			t.Fatal("accepted inconsistent timestampMs")
+		}
+	}
+	to := common.HexToAddress("0x9876").Hex()
+	args := map[string]string{"to": to, "gas": "0x10000"}
+	overrides := map[string]any{to: map[string]string{"code": "0x425f5260205ff3"}}
+	for _, tc := range []struct {
+		block string
+		want  uint64
+	}{
+		{"latest", parent.Time() / 1000}, {"pending", parent.Time() / 1000}, {b.Hash().Hex(), h.Time / 1000},
+	} {
+		want := common.BigToHash(new(big.Int).SetUint64(tc.want)).Hex()
+		var value string
+		if err := client.Call(&value, "eth_call", args, tc.block, overrides); err != nil || value != want {
+			t.Errorf("eth_call at %s: %s, want %s, error %v", tc.block, value, want, err)
+		}
+		var trace struct{ ReturnValue string }
+		if err := client.Call(&trace, "debug_traceCall", args, tc.block, map[string]any{"stateOverrides": overrides}); err != nil || trace.ReturnValue != want {
+			t.Errorf("trace at %s: %s, want %s, error %v", tc.block, trace.ReturnValue, want, err)
+		}
+	}
+	if e.blockchain.CurrentBlock().Hash() != parent.Hash() || parent.Header().Hash() != parent.Hash() {
+		t.Fatal("reading timestamps modified the canonical header")
+	}
+}
+
+func TestTraceCallRPC(t *testing.T) {
+	client, e := traceCallClient(t)
+	head := e.blockchain.CurrentBlock()
+	to := common.HexToAddress("0x1234").Hex()
+	args := map[string]any{"to": to, "input": "0x"}
+	opts := map[string]any{"stateOverrides": map[string]any{to: map[string]any{"code": "0x602a5f555f545f5260205ff3"}}}
+	var trace struct {
+		Gas         uint64
+		Failed      bool
+		ReturnValue string
+		StructLogs  []struct{ Op string }
+	}
+	if err := client.Call(&trace, "debug_traceCall", args, "latest", opts); err != nil {
+		t.Fatal(err)
+	}
+	var want string
+	if err := client.Call(&want, "eth_call", args, "latest", opts["stateOverrides"]); err != nil {
+		t.Fatal(err)
+	}
+	if trace.Failed || trace.Gas <= 21000 || trace.ReturnValue != want || !strings.HasSuffix(want, "2a") ||
+		len(trace.StructLogs) != 10 || trace.StructLogs[2].Op != "SSTORE" {
+		t.Fatalf("trace = %+v, eth_call = %s", trace, want)
+	}
+	var code string
+	if err := client.Call(&code, "eth_getCode", to, "latest"); err != nil || code != "0x" || head != e.blockchain.CurrentBlock() {
+		t.Fatalf("trace changed canonical state: %v %s", err, code)
+	}
+	t.Chdir("..") // The embedded console resolves source maps from the repository root.
+	var out bytes.Buffer
+	js, err := console.New(console.Config{DataDir: t.TempDir(), Client: client, Printer: &out})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer js.Stop(false)
+	out.Reset()
+	js.Evaluate("debug.traceCall({to:'0x0000000000000000000000000000000000000004', data:'0x1234', gas:100000},'latest',{tracer:'callTracer',timeout:'5s'}).output")
+	if !strings.Contains(out.String(), "0x1234") {
+		t.Fatalf("debug.traceCall unavailable in console: %s", out.String())
+	}
+	out.Reset()
+	js.Evaluate("debug.traceCall({to:'" + to + "'}, 0).gas")
+	if !strings.Contains(out.String(), "21000") {
+		t.Fatalf("numeric block with default tracer: %s", out.String())
+	}
+}
+
+func TestTraceCallSelectionAndOverrides(t *testing.T) {
+	client, e := traceCallClient(t)
+	head := e.blockchain.CurrentBlock()
+	addr := common.HexToAddress("0x1234").Hex()
+	args := map[string]any{"to": addr}
+	zero, val := common.Hash{}.Hex(), common.HexToHash("0x123").Hex()
+	for _, tc := range []struct {
+		name     string
+		block    any
+		code     string
+		override map[string]any
+		want     string
+	}{
+		{"number", "0x0", "43", nil, zero},
+		{"hash", head.Hash().Hex(), "46", nil, common.BigToHash(e.blockchain.Config().ChainID).Hex()},
+		{"canonical", map[string]any{"blockHash": head.Hash(), "requireCanonical": true}, "42", map[string]any{"time": "0x123"}, val},
+		{"parent", "latest", "5f40", map[string]any{"number": "0x1"}, head.Hash().Hex()},
+		{"pending", "pending", "43", nil, common.HexToHash("0x1").Hex()},
+		{"baseFee", "latest", "48", map[string]any{"baseFeePerGas": "0x123"}, val},
+		{"feeRecipient", "earliest", "41", map[string]any{"feeRecipient": common.HexToAddress("0x123")}, val},
+		{"balance", "latest", "47", nil, val},
+		{"stateDiff", "latest", "5f54", nil, val},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := map[string]any{"code": "0x" + tc.code + "5f5260205ff3", "balance": "0x123", "stateDiff": map[string]string{zero: val}}
+			opts := map[string]any{"stateOverrides": map[string]any{addr: account}, "blockOverrides": tc.override}
+			var got struct {
+				Failed      bool
+				ReturnValue string
+			}
+			if err := client.Call(&got, "debug_traceCall", args, tc.block, opts); err != nil || got.Failed || got.ReturnValue != tc.want {
+				t.Fatalf("got %+v, want %s, error %v", got, tc.want, err)
+			}
+		})
+	}
+	for _, params := range [][]any{{args}, {args, "latest"}, {args, nil, nil}} {
+		var got struct {
+			Gas    uint64
+			Failed bool
+		}
+		if err := client.Call(&got, "debug_traceCall", params...); err != nil || got.Gas != 21000 || got.Failed {
+			t.Fatalf("default trace: %+v %v", got, err)
+		}
+	}
+	st, err := e.blockchain.StateAt(head.Root())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Exist(common.HexToAddress(addr)) || head.Hash() != e.blockchain.CurrentBlock().Hash() {
+		t.Fatal("account or header override leaked")
+	}
+}
+
+func TestTraceCallTracers(t *testing.T) {
+	client, _ := traceCallClient(t)
+	to, child := common.HexToAddress("0x1234").Hex(), common.HexToAddress("0x4567").Hex()
+	args := map[string]any{"to": to, "gas": "0x100000", "data": "0x12345678"}
+	// Nested CALL. The callee writes a slot, emits two logs and returns 42.
+	overrides := map[string]any{
+		to:    map[string]any{"code": "0x60205f5f5f5f6145675af15060205ff3"},
+		child: map[string]any{"code": "0x602a5f555f5fa05f5fa05f545f5260205ff3"},
+	}
+	var frame struct {
+		Type, Gas, Output string
+		Calls             []struct {
+			To            string
+			Logs          []struct{ Index string }
+			UsedOpcodes   map[string]uint64
+			AccessedSlots map[string]any
+		}
+	}
+	for _, name := range []string{"callTracer", "erc7562Tracer"} {
+		frame.Calls = nil
+		cfg := map[string]any{"stateOverrides": overrides, "tracer": name, "tracerConfig": map[string]bool{"withLog": true}}
+		if err := client.Call(&frame, "debug_traceCall", args, "latest", cfg); err != nil {
+			t.Fatal(name, err)
+		}
+		if frame.Type != "CALL" || frame.Gas != "0x7a120" || !strings.HasSuffix(frame.Output, "2a") || len(frame.Calls) != 1 ||
+			frame.Calls[0].To != child || len(frame.Calls[0].Logs) != 2 ||
+			frame.Calls[0].Logs[0].Index != "0x0" || frame.Calls[0].Logs[1].Index != "0x1" {
+			t.Fatalf("%s: %+v", name, frame)
+		}
+		if name == "erc7562Tracer" && (len(frame.Calls[0].UsedOpcodes) == 0 || len(frame.Calls[0].AccessedSlots) == 0) {
+			t.Fatal("missing validation data")
+		}
+	}
+	js := `{
+	  setup: function(cfg) {this.tag=JSON.parse(cfg).tag;},
+	  started:0, ended:0, writes:0,
+	  enter:function(frame){if(frame.getType()==="CALL")this.started++;},
+	  exit:function(frame){if(!frame.getError())this.ended++;},
+	  step:function(log, db){if(log.op.toString()==="SSTORE" && log.getDepth()===2 && log.stack.peek(1).toString()==="42")this.writes++;},
+	  fault:function(){},
+	  result:function(ctx,db){return [this.tag,this.started,this.ended,this.writes,ctx.gas];}
+	}`
+	opts := map[string]any{"tracer": js, "stateOverrides": overrides, "tracerConfig": map[string]int{"tag": 123}}
+	var counts [5]int
+	if err := client.Call(&counts, "debug_traceCall", args, "latest", opts); err != nil || counts != [5]int{123, 1, 1, 1, 500000} {
+		t.Fatalf("custom trace %v: %v", counts, err)
+	}
+	opts["tracer"] = "prestateTracer"
+	opts["tracerConfig"] = map[string]bool{"diffMode": true}
+	var diff struct {
+		Post map[string]struct{ Storage map[string]string }
+	}
+	if err := client.Call(&diff, "debug_traceCall", args, "latest", opts); err != nil || diff.Post[child].Storage[common.Hash{}.Hex()] != common.HexToHash("0x2a").Hex() {
+		t.Fatalf("prestate trace %+v: %v", diff, err)
+	}
+}
+
+func TestTraceCallAuthorization(t *testing.T) {
+	client, e := traceCallClient(t)
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	authority := crypto.PubkeyToAddress(key.PublicKey)
+	impl := ethcommon.HexToAddress("0x1234")
+	auth, err := eth.SignSetCode(key, eth.SetCodeAuthorization{
+		ChainID: *uint256.MustFromBig(e.blockchain.Config().ChainID), Address: impl,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := map[string]any{"to": authority, "gas": "0x50000", "authorizationList": []eth.SetCodeAuthorization{auth}}
+	cfg := map[string]any{"tracer": "callTracer", "stateOverrides": map[string]any{impl.Hex(): map[string]any{"code": "0x602a5f5260205ff3"}}}
+	var result struct{ Output string }
+	if err := client.Call(&result, "debug_traceCall", args, "latest", cfg); err != nil || !strings.HasSuffix(result.Output, "2a") {
+		t.Fatalf("delegated call output %q, err %v", result.Output, err)
+	}
+	st, err := e.blockchain.State()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.GetNonce(authority) != 0 || len(st.GetCode(authority)) != 0 {
+		t.Fatal("delegation persisted after tracing")
+	}
+}
+
+func TestTraceCallPrecompileOverride(t *testing.T) {
+	client, _ := traceCallClient(t)
+	from, to := common.HexToAddress("0x4").Hex(), common.HexToAddress("0x1234").Hex()
+	cfg := map[string]any{"stateOverrides": map[string]any{from: map[string]string{"movePrecompileToAddress": to}}}
+	for _, tc := range []struct {
+		addr   string
+		config any
+		want   string
+	}{
+		{to, cfg, "0x1234"}, {from, cfg, "0x"}, {from, nil, "0x1234"}, {to, nil, "0x"},
+	} {
+		var result struct{ ReturnValue string }
+		args := map[string]string{"to": tc.addr, "input": "0x1234"}
+		if err := client.Call(&result, "debug_traceCall", args, "latest", tc.config); err != nil || result.ReturnValue != tc.want {
+			t.Fatalf("identity at %s: %v, want %s, error %v", tc.addr, result, tc.want, err)
+		}
+	}
+}
+
+func TestTraceCallFailures(t *testing.T) {
+	client, e := traceCallClient(t)
+	addr := common.HexToAddress("0x1234").Hex()
+	args := map[string]any{"to": addr}
+	overrides := func(account map[string]any) map[string]any {
+		return map[string]any{"stateOverrides": map[string]any{addr: account}}
+	}
+	for _, tc := range []struct {
+		name                string
+		call, block, config any
+		contains            string
+	}{
+		{"missingHash", args, common.HexToHash("0xdead"), nil, "header"},
+		{"unknownNumber", args, "0x1", nil, "header"},
+		{"invalidIndex", args, "latest", map[string]string{"txIndex": "0x0"}, "out of range"},
+		{"pendingIndex", args, "pending", map[string]string{"txIndex": "0x0"}, "mined block"},
+		{"invalidInput", map[string]string{"to": addr, "input": "0x01", "data": "0x02"}, "latest", nil, "data and input"},
+		{"mixedFees", map[string]string{"to": addr, "gasPrice": "0x0", "maxFeePerGas": "0x1"}, "latest", nil, "gasPrice"},
+		{"gas", map[string]string{"to": addr, "gas": "0x1"}, "latest", nil, "intrinsic gas"},
+		{"stateConflict", args, "latest", overrides(map[string]any{"state": map[string]string{}, "stateDiff": map[string]string{}}), "stateDiff"},
+		{"invalidPrecompile", args, "latest", overrides(map[string]any{"movePrecompileToAddress": common.HexToAddress("0x4567")}), "not a precompile"},
+		{"invalidNumber", args, "latest", map[string]any{"blockOverrides": map[string]string{"number": "0x10000000000000000"}}, "uint64"},
+		{"invalidTimeout", args, "latest", map[string]string{"timeout": "bad"}, "positive duration"},
+		{"negativeTimeout", args, "latest", map[string]string{"timeout": "-1s"}, "positive duration"},
+		{"timeout", args, "latest", map[string]string{"timeout": "1ns"}, "deadline exceeded"},
+		{"invalidTracer", args, "latest", map[string]string{"tracer": "{}"}, "function"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out json.RawMessage
+			err := client.Call(&out, "debug_traceCall", tc.call, tc.block, tc.config)
+			if err == nil || !strings.Contains(err.Error(), tc.contains) {
+				t.Fatalf("want %q, got %v", tc.contains, err)
+			}
+		})
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := NewPrivateDebugAPI(e).TraceCall(ctx, ethapi.CallArgs{}, nil, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled trace: %v", err)
+	}
+	cfg := overrides(map[string]any{"code": "0x63deadbeef5f526004601cfd"})
+	var reverted struct {
+		Failed      bool
+		ReturnValue string
+	}
+	if err := client.Call(&reverted, "debug_traceCall", args, "latest", cfg); err != nil || !reverted.Failed || reverted.ReturnValue != "0xdeadbeef" {
+		t.Fatalf("revert: %+v %v", reverted, err)
+	}
+}
+
+func TestTraceCallRevertAndFees(t *testing.T) {
+	client, _ := traceCallClient(t)
+	addr, child := common.HexToAddress("0x1234").Hex(), common.HexToAddress("0x4567").Hex()
+	args := map[string]any{"to": addr}
+	// The nested DELEGATECALL changes slot 0, then reverts. The caller must
+	// still see the original slot, including with a full storage override.
+	account := map[string]any{"code": "0x5f5f5f5f6145675af4505f545f5260205ff3"}
+	opts := map[string]any{"stateOverrides": map[string]any{addr: account, child: map[string]string{"code": "0x602a5f555f5ffd"}}}
+	for _, name := range []string{"state", "stateDiff"} {
+		t.Run(name, func(t *testing.T) {
+			want := common.HexToHash("0x123").Hex()
+			account[name] = map[string]string{common.Hash{}.Hex(): want}
+			defer delete(account, name)
+			var result struct {
+				Failed      bool
+				ReturnValue string
+			}
+			if err := client.Call(&result, "debug_traceCall", args, "latest", opts); err != nil || result.Failed || result.ReturnValue != want {
+				t.Fatalf("slot after revert: %+v, want %s, error %v", result, want, err)
+			}
+		})
+	}
+	t.Run("gasPrice", func(t *testing.T) {
+		sender := common.HexToAddress("0x6789").Hex()
+		args["from"], args["maxFeePerGas"], args["maxPriorityFeePerGas"] = sender, "0x10000", "0x3"
+		opts["blockOverrides"] = map[string]string{"baseFeePerGas": "0x123"}
+		opts["stateOverrides"] = map[string]any{sender: map[string]string{"balance": "0x1000000000000"}, addr: map[string]string{"code": "0x3a5f5260205ff3"}}
+		var result struct {
+			Failed      bool
+			ReturnValue string
+		}
+		if err := client.Call(&result, "debug_traceCall", args, "latest", opts); err != nil || result.Failed || result.ReturnValue != common.HexToHash("0x126").Hex() {
+			t.Fatalf("effective price: %+v %v", result, err)
+		}
+	})
+}
+
+func TestTraceCallHistoricalState(t *testing.T) {
+	client, e := traceCallClient(t)
+	bc := e.blockchain
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := bc.CurrentBlock()
+	st, err := bc.StateAt(parent.Root())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.SetBalance(crypto.PubkeyToAddress(key.PublicKey), big.NewInt(params.Ether))
+	h := parent.Header()
+	h.Number, h.ParentHash = big.NewInt(1), parent.Hash()
+	h.Time++
+	h.SetExecutionFees(bc.Config(), parent.Header())
+	core.PrepareExecutionState(bc.Config(), h, st)
+	h.Root, err = st.Commit(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := types.NewBlockWithHeader(h)
+	rawdb.WriteBlock(e.chainDb, base)
+	rawdb.WriteCanonicalHash(e.chainDb, base.Hash(), 1)
+
+	recipient := common.HexToAddress("0x9876")
+	txs := make(types.Transactions, 2)
+	for i := range txs {
+		tx := types.NewTransaction(uint64(i), recipient, big.NewInt(10), 21000, big.NewInt(params.TransferGasPrice), nil)
+		txs[i], err = types.SignTx(tx, types.NewEIP155Signer(bc.Config().ChainID), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	h = base.Header()
+	h.Number, h.ParentHash = big.NewInt(2), base.Hash()
+	h.Time++
+	h.SetExecutionFees(bc.Config(), base.Header())
+	st, err = bc.StateAt(base.Root())
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := types.NewBlock(h, txs, nil, nil, new(trie.Trie))
+	receipts, _, gas, err := bc.Processor().Process(block, st, vm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Keep the block but deliberately leave its state unavailable.
+	h.Root, h.GasUsed = st.IntermediateRoot(true), gas
+	block = types.NewBlock(h, txs, nil, receipts, new(trie.Trie))
+	rawdb.WriteBlock(e.chainDb, block)
+	rawdb.WriteCanonicalHash(e.chainDb, block.Hash(), 2)
+	args := map[string]any{"to": recipient}
+	for _, tc := range []struct {
+		name  string
+		ref   any
+		index string
+		want  int64
+	}{
+		{"beforeFirst", block.Hash(), "0x0", 0},
+		{"beforeSecond", "0x2", "0x1", 10},
+		{"emptyBlock", base.Hash(), "0x0", 0},
+		{"afterBlock", block.Hash(), "", 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := map[string]any{"stateOverrides": map[string]any{recipient.Hex(): map[string]string{"code": "0x475f5260205ff3"}}}
+			if tc.index != "" {
+				cfg["txIndex"] = tc.index
+			}
+			var got struct {
+				Failed      bool
+				ReturnValue string
+			}
+			if err := client.Call(&got, "debug_traceCall", args, tc.ref, cfg); err != nil || got.Failed || got.ReturnValue != common.BigToHash(big.NewInt(tc.want)).Hex() {
+				t.Fatalf("balance trace %+v, want %d, error %v", got, tc.want, err)
+			}
+		})
+	}
+	var out json.RawMessage
+	if err := client.Call(&out, "debug_traceCall", args, block.Hash(), map[string]int{"reexec": 0}); err == nil {
+		t.Fatal("replay committed a missing root or ignored reexec=0")
+	}
+	if bc.CurrentBlock() != parent {
+		t.Fatal("historical replay changed head")
+	}
+}
 
 func TestPendingExecutionAtEIP2565(t *testing.T) {
 	cfg := params.LegacyMainnetChainConfig

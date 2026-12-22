@@ -41,6 +41,7 @@ import (
 	"github.com/cypherium/cypher/log"
 	"github.com/cypherium/cypher/miner"
 	"github.com/cypherium/cypher/params"
+	"github.com/cypherium/cypher/reconfig"
 	"github.com/cypherium/cypher/reconfig/bftview"
 	"github.com/cypherium/cypher/rpc"
 )
@@ -80,10 +81,11 @@ func (b *EthAPIBackend) CommitteeMembers(ctx context.Context, blockNr rpc.BlockN
 		return nil, errors.New("No pending block for Cypherium")
 	}
 	// Otherwise resolve and return the block
+	chain := b.eth.keyBlockChain
 	if blockNr == rpc.LatestBlockNumber {
-		return b.eth.keyBlockChain.CurrentCommittee(), nil
+		return reconfig.PublicCommittee(chain, chain.CurrentCommittee()), nil
 	}
-	return b.eth.keyBlockChain.GetCommitteeByNumber(uint64(blockNr)), nil
+	return reconfig.PublicCommittee(chain, chain.GetCommitteeByNumber(uint64(blockNr))), nil
 }
 
 func (b *EthAPIBackend) RescueCommittee(configPath string) (*bftview.Committee, common.Hash, error) {
@@ -121,21 +123,12 @@ func (b *EthAPIBackend) RescueCommittee(configPath string) (*bftview.Committee, 
 		return nil, common.Hash{}, errors.New("keynumber not in trusted heights")
 	}
 
-	// Verify that all CoinBase addresses are in the trusted list
-	trustedSet := make(map[common.Address]bool)
-	for _, addr := range params.TrustedAddressList {
-		trustedSet[addr] = true
-	}
-
-	// Check each committee member's coinbase address
-	for _, cnode := range config.Committee {
-		// Convert CoinBase string to common.Address (case-insensitive)
-		coinbaseAddr := common.HexToAddress(cnode.CoinBase)
-		if !trustedSet[coinbaseAddr] {
-			return nil, common.Hash{}, fmt.Errorf("coinbase address %s is not in trusted list", cnode.CoinBase)
+	// Rescue and candidate admission must use the same chain-specific identity.
+	for _, member := range config.Committee {
+		if !b.eth.keyBlockChain.IsTrustedMember(member) {
+			return nil, common.Hash{}, errors.New("committee member is not in the trusted list")
 		}
 	}
-	log.Info("equal all trustAdress!")
 	keyblock := b.eth.keyBlockChain.GetBlockByNumber(config.KeyBlockNumber)
 	if keyblock == nil {
 		return nil, common.Hash{}, errors.New("key block not found")

@@ -130,9 +130,9 @@ func TestPQCommitteeStatusSnapshot(t *testing.T) {
 }
 
 func TestPQWindow(t *testing.T) {
-	off := *params.MainnetChainConfig
+	off := *params.LegacyMainnetChainConfig
 	if off.RNetQUICKeyHeight != nil || off.RNetQUICActive(^uint64(0)) || off.HasPQRegistration() || off.PQRegistrationOpen(1) || off.PQMiningActive(^uint64(0)) {
-		t.Fatal("enabled in mainnet defaults")
+		t.Fatal("enabled in legacy mainnet defaults")
 	}
 	cfg := off
 	cfg.PQRegistrationStartKeyHeight = big.NewInt(9)
@@ -1426,7 +1426,7 @@ func signPQBlock(t *testing.T, bc *core.BlockChain, post *types.Block, native *b
 	raw := post.EncodeToBytes()
 	sigs := make([][]byte, n)
 	for i, member := range native.List[:q] {
-		_, sigs[i], err = group.Sign(keys[member.Public], member.Address, pq.Prepare, raw, nil)
+		_, sigs[i], err = group.Sign(keys[member.Public], pq.NodeID(bc.Config(), member.Address, member.Public), pq.Prepare, raw, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1442,7 +1442,7 @@ func signPQBlock(t *testing.T, bc *core.BlockChain, post *types.Block, native *b
 type candidateTestAPI struct{ backend *ReconfigBackend }
 
 func (a *candidateTestAPI) Open(ctx context.Context, address common.Address, password string) ([]byte, error) {
-	return a.backend.StartPQCandidate(ctx, address, password)
+	return a.backend.StartPQCandidate(ctx, address, password, address)
 }
 
 func exercisePQCandidate(t *testing.T, b *ReconfigBackend, server *rpc.Server, client *rpc.Client, registrations []types.PQRegistration, old, incumbent common.Address, keys map[string]*mldsa.PrivateKey) {
@@ -1464,7 +1464,7 @@ func exercisePQCandidate(t *testing.T, b *ReconfigBackend, server *rpc.Server, c
 	open := func(a common.Address, password string) error {
 		return client.Call(&pub, "candidateTest_open", a, password)
 	}
-	if _, err := b.StartPQCandidate(context.Background(), addr, "candidate"); err == nil {
+	if _, err := b.StartPQCandidate(context.Background(), addr, "candidate", addr); err == nil {
 		t.Fatal("PQ mining should require local IPC")
 	}
 	current := chain.CurrentBlock()

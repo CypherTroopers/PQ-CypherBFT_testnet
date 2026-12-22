@@ -30,14 +30,16 @@ import (
 	"github.com/cypherium/cypher/reconfig/bftview"
 )
 
-var maxPaceMakerTime time.Time
+// Stopped timers may still be polling when another service starts.
+// Initialize the shared sentinel once so new timers never overwrite it.
+var maxPaceMakerTime = time.Now().AddDate(200, 0, 0)
 
 type paceMakerTimer struct {
 	startTime     time.Time
 	lastKeyTime   time.Time
 	beStop        bool
 	beClose       bool
-	service       serviceI
+	service       *Service
 	txPool        *core.TxPool
 	candidatepool *core.CandidatePool
 	retryNumber   int
@@ -49,8 +51,7 @@ type paceMakerTimer struct {
 	//	txsSub event.Subscription
 }
 
-func newPaceMakerTimer(config *params.ChainConfig, s serviceI, backend *ReconfigBackend) *paceMakerTimer {
-	maxPaceMakerTime = time.Now().AddDate(200, 0, 0) //200 years
+func newPaceMakerTimer(config *params.ChainConfig, s *Service, backend *ReconfigBackend) *paceMakerTimer {
 	t := &paceMakerTimer{
 		service:       s,
 		txPool:        backend.TxPool(),
@@ -136,29 +137,60 @@ func (t *paceMakerTimer) loopTimer() {
 		now := time.Now()
 		diff := now.Sub(startTime)
 		if diff > params.AckTimeout && now.Sub(t.service.LeaderAckTime()) > params.AckTimeout && bftview.IamMember() >= 0 {
-			log.Warn("paceMakerTimer Viewchange AckTimeout")
-			t.setNextLeader(false)
-			t.service.ResetLeaderAckTime()
-		} else if diff > params.PaceMakerTimeout /**time.Duration(retryNumber+1)*/ && bftview.IamMember() >= 0 { //timeout
-			log.Warn("paceMakerTimer Viewchange PaceMakerTimeout Event is coming", "retryNumber", retryNumber)
-			/*
-				switchLen := bftview.GetServerCommitteeLen()/2 + 1
-				if t.retryNumber > switchLen && t.retryNumber%switchLen == 0 {
-					log.Warn("Viewchange Event is coming", "double wait, retryNumber", retryNumber, "committee len", bftview.GetServerCommitteeLen())
-					t.start()
-					continue
-				}
-			*/
-			t.setNextLeader(false)
-			t.retryNumber++
+			if t.expire(startTime, true) {
+				log.Warn("paceMakerTimer Viewchange AckTimeout")
+				t.service.ResetLeaderAckTime()
+			}
+		} else if diff > params.PaceMakerTimeout && bftview.IamMember() >= 0 {
+			if t.expire(startTime, false) {
+				log.Warn("paceMakerTimer Viewchange PaceMakerTimeout Event is coming", "retryNumber", retryNumber)
+			}
 		}
 	}
 }
 
+// A quorum for the next key leader can arrive before our local timeout.
+// The caller holds muCurrentView, just as expire does when checking the clock.
+func (t *paceMakerTimer) refreshActive() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.beStop && !t.beClose {
+		t.startTime = time.Now()
+	}
+}
+
+// A poll can already have read the old deadline when NewView, a proposal or
+// stop resets the timer. Check it again under the same lock as leader changes.
+// Always take muCurrentView before t.mu and release both before enqueueing.
+func (t *paceMakerTimer) expire(start time.Time, ackTimeout bool) bool {
+	s := t.service
+	s.muCurrentView.Lock()
+	t.mu.Lock()
+	if t.beStop || t.beClose || t.startTime != start {
+		t.mu.Unlock()
+		s.muCurrentView.Unlock()
+		return false
+	}
+	t.startTime = time.Now()
+	if !ackTimeout {
+		t.retryNumber++
+	}
+	t.mu.Unlock()
+
+	n := s.currentView.TxNumber
+	changed := s.setNextLeaderLocked(false)
+	s.muCurrentView.Unlock()
+	if changed {
+		s.sendNewViewMsg(n)
+	}
+	return true
+}
+
 func (t *paceMakerTimer) setNextLeader(isDone bool) {
 	curView := t.service.GetCurrentView()
-	t.service.setNextLeader(isDone)
-	t.service.sendNewViewMsg(curView.TxNumber)
+	if t.service.setNextLeader(isDone) {
+		t.service.sendNewViewMsg(curView.TxNumber)
+	}
 	t.start()
 }
 
@@ -185,7 +217,8 @@ func (t *paceMakerTimer) procBlockDone(curBlock *types.Block, curKeyBlock *types
 					m_totalTxs = 0
 					m_tps10StartTm = now
 				}
-				tps := float64(txs) / now.Sub(t.startTime).Seconds()
+				start, _, _, _ := t.get()
+				tps := float64(txs) / now.Sub(start).Seconds()
 				log.Debug("@TPS", "txs/s", tps)
 			}
 		}

@@ -29,19 +29,21 @@ import (
 	//	"runtime"
 	"strings"
 
+	"github.com/cypherium/cypher/PQ"
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/common/hexutil"
+	"github.com/cypherium/cypher/consensus/ethash"
 	"github.com/cypherium/cypher/core"
 	"github.com/cypherium/cypher/core/rawdb"
 	"github.com/cypherium/cypher/core/state"
 	"github.com/cypherium/cypher/core/types"
 	"github.com/cypherium/cypher/internal/ethapi"
 	"github.com/cypherium/cypher/log"
+	"github.com/cypherium/cypher/params"
+	"github.com/cypherium/cypher/reconfig/bftview"
 	"github.com/cypherium/cypher/rlp"
 	"github.com/cypherium/cypher/rpc"
 	"github.com/cypherium/cypher/trie"
-	//"github.com/cypherium/cypher/params"
-	"github.com/cypherium/cypher/reconfig/bftview"
 	"golang.org/x/crypto/ed25519"
 )
 
@@ -109,6 +111,124 @@ func (api *PublicEthereumAPI) CommitteeMembers(ctx context.Context, blockNr rpc.
 	return c, err
 }
 
+// BFTSupply reports cumulative issuance in whole CPH, before burns.
+// The remaining PoW budget includes the unpaid carry.
+type BFTSupply struct {
+	Unit                 string `json:"unit"`
+	TotalSupply          uint64 `json:"totalSupply"`
+	MaxSupply            uint64 `json:"maxSupply"`
+	Premint              uint64 `json:"premint"`
+	PoWRewardPerKeyBlock uint64 `json:"powRewardPerKeyBlock"`
+	PoWCap               uint64 `json:"powCap"`
+	PoWPaid              uint64 `json:"powPaid"`
+	PoWRemaining         uint64 `json:"powRemaining"`
+	PoWCarry             uint64 `json:"powCarry"`
+	AICap                uint64 `json:"aiCap"`
+	AIPaid               uint64 `json:"aiPaid"`
+	AIRemaining          uint64 `json:"aiRemaining"`
+
+	ChainID           uint64      `json:"chainId"`
+	GenesisHash       common.Hash `json:"genesisHash"`
+	KeyGenesisHash    common.Hash `json:"keyGenesisHash"`
+	BlockNumber       uint64      `json:"blockNumber"`
+	BlockHash         common.Hash `json:"blockHash"`
+	KeyBlockNumber    uint64      `json:"keyBlockNumber"`
+	KeyBlockHash      common.Hash `json:"keyBlockHash"`
+	CommitteeHash     common.Hash `json:"committeeHash"`
+	CommitteeSize     int         `json:"committeeSize"`
+	NonTrustedMembers int         `json:"nonTrustedMembers"`
+	NonTrustedLimit   int         `json:"nonTrustedLimit"`
+
+	PoWSubmissions int `json:"powSubmissions"`
+	PoWSubmitters  int `json:"powSubmitters"`
+	PoWCandidates  int `json:"powCandidates"`
+}
+
+func supplyAt(db *state.StateDB, height uint64) (*BFTSupply, error) {
+	paid, allocation := ethash.NewchainPoWAmounts(db, height)
+	if err := db.Error(); err != nil {
+		return nil, err
+	}
+	// All current installments are whole CPH. Validate the stored value in
+	// wei before converting, so a bad state cannot wrap a remaining balance.
+	unit := big.NewInt(params.Ether)
+	if paid.Cmp(allocation) > 0 || new(big.Int).Mod(paid, unit).Sign() != 0 {
+		return nil, errors.New("inconsistent Newchain PoW issuance")
+	}
+	report := &BFTSupply{
+		Unit:                 "CPH",
+		MaxSupply:            params.NewchainMaxSupplyCPH,
+		Premint:              params.NewchainPremintCPH,
+		PoWRewardPerKeyBlock: params.NewchainPoWRewardCPH,
+		PoWCap:               params.NewchainPoWCapCPH,
+		PoWPaid:              paid.Div(paid, unit).Uint64(),
+		AICap:                params.NewchainAIReserveCPH,
+		// The AI reserve has no issuance path yet.
+		AIPaid:         0,
+		KeyBlockNumber: height,
+	}
+	report.PoWCarry = allocation.Div(allocation, unit).Uint64() - report.PoWPaid
+	report.PoWRemaining = report.PoWCap - report.PoWPaid
+	report.AIRemaining = report.AICap - report.AIPaid
+	report.TotalSupply = report.Premint + report.PoWPaid + report.AIPaid
+	return report, nil
+}
+
+// BFTSupply returns a snapshot for the current full block. Candidate counts
+// are node-local observations for work on top of that block's key head.
+func (api *PublicEthereumAPI) BFTSupply() (*BFTSupply, error) {
+	bc, keys := api.e.BlockChain(), api.e.KeyBlockChain()
+	if bc == nil || keys == nil || api.e.CandidatePool() == nil || !bc.Config().PQFromGenesis() ||
+		bc.Config().ChainID.Cmp(params.MainnetChainConfig.ChainID) != 0 ||
+		bc.Genesis().Hash() != params.MainnetGenesisHash || keys.Genesis().Hash() != params.MainnetKeyGenesisHash {
+		return nil, errors.New("BFT supply is only available on Newchain")
+	}
+	head, key := bc.CurrentBlock(), keys.CurrentBlock()
+	// A key-carrying transaction block refers to its parent in KeyHash.
+	// Its state already includes the new key and its reward.
+	expected := head.KeyHash()
+	switch {
+	case head.NumberU64() == 0:
+		expected = keys.Genesis().Hash()
+	case head.BlockType() == types.Key_Block:
+		next := types.DecodeToKeyBlock(head.KeyInfo())
+		if next == nil {
+			return nil, errors.New("missing key block in transaction head")
+		}
+		expected = next.Hash()
+	}
+	if key.Hash() != expected {
+		return nil, errors.New("transaction and key heads are not aligned")
+	}
+	db, err := bc.StateAt(head.Root())
+	if err != nil {
+		return nil, err
+	}
+	report, err := supplyAt(db, key.NumberU64())
+	if err != nil {
+		return nil, err
+	}
+	cm, err := keys.PQMiningCommittee(key)
+	if err != nil {
+		return nil, err
+	}
+	report.ChainID = bc.Config().ChainID.Uint64()
+	report.GenesisHash, report.KeyGenesisHash = bc.Genesis().Hash(), keys.Genesis().Hash()
+	report.BlockNumber, report.BlockHash = head.NumberU64(), head.Hash()
+	report.KeyBlockHash, report.CommitteeHash = key.Hash(), key.CommitteeHash()
+	report.CommitteeSize, report.NonTrustedLimit = len(cm.List), params.NonTrustedCountThresold
+	for _, seat := range cm.List {
+		if !keys.IsTrustedMember(seat) {
+			report.NonTrustedMembers++
+		}
+	}
+	report.PoWSubmissions, report.PoWSubmitters, report.PoWCandidates = api.e.CandidatePool().PoWCounts(key)
+	if keys.CurrentBlock().Hash() != expected {
+		return nil, errors.New("key head changed during supply query")
+	}
+	return report, nil
+}
+
 // PublicMinerAPI provides an API to control the miner.
 // It offers only methods that operate on data that pose no security risk when it is publicly accessible.
 type PublicMinerAPI struct {
@@ -152,7 +272,7 @@ func (api *PrivateMinerAPI) Start(threads *int) error {
 */
 
 // Start reports whether the consensus service and miner accepted the start request.
-func (api *PrivateMinerAPI) Start(ctx context.Context, threads *int, addr common.Address, password string) (string, error) {
+func (api *PrivateMinerAPI) Start(ctx context.Context, threads *int, addr common.Address, password string, payout *common.Address) (string, error) {
 	const started = "Mining started"
 	api.e.miningMu.Lock()
 	defer api.e.miningMu.Unlock()
@@ -166,18 +286,27 @@ func (api *PrivateMinerAPI) Start(ctx context.Context, threads *int, addr common
 	if api.e.IsMining() || api.e.ServiceIsRunning() {
 		return "", fmt.Errorf("Miner is running...")
 	}
-	//log.Info("miner.start", "threads", threads, "addr", addr, "passwd", password)
 
 	kbc := api.e.KeyBlockChain()
+	if kbc.Config().PQFromGenesis() {
+		if payout == nil || !pq.ValidPayout(addr, *payout) {
+			return "", errors.New("Newchain requires a separate nonzero EVM reward address")
+		}
+		eb = *payout
+	} else if payout != nil {
+		return "", errors.New("this chain uses miner.setEtherbase after start")
+	} else {
+		eb = addr
+	}
 	if kbc.Config().PQMiningActive(kbc.CurrentBlockN()) {
 		if err := api.e.WaitForConsensusSync(consensusSyncWaitTimeout); err != nil {
 			return "", err
 		}
-		public, err := api.e.reconfig.StartPQCandidate(ctx, addr, password)
+		public, err := api.e.reconfig.StartPQCandidate(ctx, addr, password, eb)
 		if err != nil {
 			return "", err
 		}
-		if err := api.e.StartMining(true, addr, public); err != nil {
+		if err := api.e.StartMining(true, eb, public); err != nil {
 			api.e.reconfig.MinerStop()
 			return "", err
 		}
@@ -185,10 +314,6 @@ func (api *PrivateMinerAPI) Start(ctx context.Context, threads *int, addr common
 	}
 
 	server := &common.NodeConfig{}
-
-	if addr != (common.Address{}) {
-		eb = addr
-	}
 
 	for _, wallet := range api.e.AccountManager().Wallets() {
 		for _, account := range wallet.Accounts() {
@@ -301,8 +426,7 @@ func (api *PrivateMinerAPI) SetGasPrice(gasPrice hexutil.Big) bool {
 
 // SetEtherbase sets the etherbase of the miner
 func (api *PrivateMinerAPI) SetEtherbase(etherbase common.Address) bool {
-	api.e.SetEtherbase(etherbase)
-	return true
+	return api.e.SetEtherbase(etherbase)
 }
 
 // SetRecommitInterval updates the interval for miner sealing work recommitting.
@@ -323,7 +447,7 @@ type RPCCandidate struct {
 	Time      uint64           `json:"time"`
 	Nonce     types.BlockNonce `json:"nonce"`
 	MixDigest common.Hash      `json:"mixDigest"`
-	Ip        net.IP           `json:"ip"`
+	Ip        net.IP           `json:"ip,omitempty"`
 	PubKey    string           `json:"pubKey"`
 	Coinbase  string           `json:"coinbase"`
 }
@@ -340,11 +464,13 @@ func (api *PrivateMinerAPI) Content() []RPCCandidate {
 			Time:       candidate.KeyCandidate.Time,
 			Nonce:      candidate.KeyCandidate.Nonce,
 			MixDigest:  candidate.KeyCandidate.MixDigest,
-			Ip:         candidate.IP,
 			PubKey:     candidate.PubKey,
 			Coinbase:   candidate.Coinbase,
 		}
 
+		if !api.e.KeyBlockChain().Config().PQFromGenesis() {
+			rpcCandidate.Ip = candidate.IP
+		}
 		result = append(result, rpcCandidate)
 	}
 
@@ -541,7 +667,7 @@ func (api *PrivateDebugAPI) GetBadBlocks(ctx context.Context) ([]*BadBlockArgs, 
 		} else {
 			results[i].RLP = fmt.Sprintf("0x%x", rlpBytes)
 		}
-		if results[i].Block, err = ethapi.RPCMarshalBlock(block, true, true); err != nil {
+		if results[i].Block, err = ethapi.RPCMarshalBlock(block, true, true, api.eth.BlockChain().Config()); err != nil {
 			results[i].Block = map[string]interface{}{"error": err.Error()}
 		}
 	}

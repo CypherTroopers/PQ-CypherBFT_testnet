@@ -82,10 +82,30 @@ func (keyS *keyService) verifyKeyBlock(keyblock *types.KeyBlock, bestCandi *type
 			keyblock.ParentHash() != parent.Hash() || keyblock.T_Number() != keyS.bc.CurrentBlockN() {
 			return types.ErrInvalidCommittee
 		}
-		var err error
-		prepareCommittee, err = kbc.PQRotationCommittee(parent)
-		if err != nil {
-			return err
+		if keyS.config.PQFromGenesis() {
+			tip := keyS.bc.CurrentBlock()
+			if prepareView.TxHash != tip.Hash() || prepareView.TxNumber != tip.NumberU64() {
+				return types.ErrInvalidCommittee
+			}
+			p, err := keyS.pqRotation(parent, tip, prepareView.LeaderIndex)
+			if err != nil {
+				return err
+			}
+			prepareCommittee = p.committee
+			// A proposer cannot opt out of the selected replacement by
+			// dropping the marker and recomputing a default committee.
+			if keyblock.HasNewNode() {
+				marked := keyblock.OutAddress(0) != keyblock.OutAddress(1)
+				if marked != (p.target != "") || (marked && keyblock.OutPubKey() != p.target) {
+					return types.ErrInvalidCommittee
+				}
+			}
+		} else {
+			var err error
+			prepareCommittee, err = kbc.PQRotationCommittee(parent)
+			if err != nil {
+				return err
+			}
 		}
 	} else if prepareView != nil {
 		prepareCommittee = bftview.LoadMember(prepareView.KeyNumber, prepareView.KeyHash, false)
@@ -228,9 +248,9 @@ func (keyS *keyService) verifyKeyBlock(keyblock *types.KeyBlock, bestCandi *type
 		if outer.CoinBase != outAddress || outer.Public != keyblock.OutPubKey() {
 			return fmt.Errorf("keyblock verify failed, outer is not correct,outer=%s,my outer=%s", outAddress, outer.CoinBase)
 		}
-		if isBadAddress {
+		if isBadAddress && !keyS.config.PQFromGenesis() {
 			badAddress := keyS.getBadAddress()
-			if outAddress != badAddress {
+			if outer.CoinBase != badAddress {
 				return fmt.Errorf("keyblock verify failed, outer is not correct,outer =%s, badAddress=%s", outAddress, badAddress)
 			}
 		}
@@ -285,11 +305,22 @@ func (keyS *keyService) tryProposalChangeCommittee(leaderIndex uint, isDone bool
 	curKeyBlock := keyS.kbc.CurrentBlock()
 	curKNumber := curKeyBlock.Number()
 	curKHash := curKeyBlock.Hash()
-	mb := bftview.GetCurrentMember()
-	if mb == nil {
-		return nil, nil, nil, fmt.Errorf("not found committee in keyblock number=%d", curKNumber)
+	var mb *bftview.Committee
+	var badAddress string
+	tip := keyS.bc.CurrentBlock()
+	if keyS.config.PQFromGenesis() {
+		p, err := keyS.pqRotation(curKeyBlock, tip, leaderIndex)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		mb, badAddress = p.committee, p.target
+	} else {
+		mb = bftview.GetCurrentMember()
+		if mb == nil {
+			return nil, nil, nil, fmt.Errorf("not found committee in keyblock number=%d", curKNumber)
+		}
 	}
-	if keyS.config.PQConsensusActive(curKeyBlock.NumberU64(), true) {
+	if !keyS.config.PQFromGenesis() && keyS.config.PQConsensusActive(curKeyBlock.NumberU64(), true) {
 		eligible, err := keyS.kbc.PQSigningCommittee(curKeyBlock)
 		if err != nil {
 			return nil, nil, nil, err
@@ -345,13 +376,18 @@ func (keyS *keyService) tryProposalChangeCommittee(leaderIndex uint, isDone bool
 			Public:   best.PubKey,
 		}
 
-		badAddress := keyS.getBadAddress()
-		outer := mb.Add(newNode, int(leaderIndex), badAddress)
+		var outer *common.Cnode
+		if keyS.config.PQFromGenesis() {
+			outer = mb.AddByPublicKey(newNode, int(leaderIndex), badAddress)
+		} else {
+			badAddress = keyS.getBadAddress()
+			outer = mb.Add(newNode, int(leaderIndex), badAddress)
+		}
 		if outer == nil { //not new add
 			return nil, nil, nil, fmt.Errorf("not new best candidate")
 		}
 		outerPublic, outerCoinBase = outer.Public, outer.CoinBase
-		if badAddress != "" && outerCoinBase == badAddress {
+		if badAddress != "" && keyS.seatID(outer) == badAddress {
 			outerCoinBase = "*" + outerCoinBase
 		}
 
@@ -362,6 +398,12 @@ func (keyS *keyService) tryProposalChangeCommittee(leaderIndex uint, isDone bool
 
 	header.CommitteeHash = mb.RlpHash()
 	header.T_Number = keyS.bc.CurrentBlockN()
+	if keyS.config.PQFromGenesis() {
+		if keyS.kbc.CurrentBlock().Hash() != curKHash || keyS.bc.CurrentBlock().Hash() != tip.Hash() {
+			return nil, nil, nil, types.ErrUnknownAncestor
+		}
+		header.T_Number = tip.NumberU64()
+	}
 	keyblock := types.NewKeyBlock(header)
 	keyblock = keyblock.WithBody(mb.In().Public, mb.In().CoinBase, outerPublic, outerCoinBase, mb.Leader().Public, mb.Leader().CoinBase)
 	log.Info("tryProposalChangeCommittee", "committeeHash", header.CommitteeHash, "leader", keyblock.LeaderPubKey(), "outerCoinBase", outerCoinBase)
@@ -371,7 +413,172 @@ func (keyS *keyService) tryProposalChangeCommittee(leaderIndex uint, isDone bool
 	return keyblock, mb, best, nil
 }
 
+const pqMissLimit = 3
+
+// The last three certificates govern liveness, even across a rotation.
+// The replacement score covers only the current key's original window.
+type pqParticipation struct {
+	committee      *bftview.Committee
+	recent         map[string]int
+	target         string
+	previousLeader string
+}
+
+func (p *pqParticipation) canLead(index uint) bool {
+	if index >= uint(len(p.committee.List)) {
+		return false
+	}
+	pub := p.committee.List[index].Public
+	if pq.Inactive(pub) || p.recent[pub] >= pqMissLimit {
+		return false
+	}
+	// Seat zero proposes ordinary transactions. Only a new key leader
+	// competes with the member reserved for replacement.
+	return index == 0 || (pub != p.target && pub != p.previousLeader)
+}
+
+func (p *pqParticipation) nextLeader(after uint) uint {
+	n := uint(len(p.committee.List))
+	for offset := uint(1); offset <= n; offset++ {
+		i := (after + offset) % n
+		if i != 0 && p.canLead(i) {
+			return i
+		}
+	}
+	return 0
+}
+
+func (ks *keyService) pqRotation(key *types.KeyBlock, tip *types.Block, leader uint) (*pqParticipation, error) {
+	p, err := ks.pqParticipation(key, tip, true)
+	if err != nil {
+		return nil, err
+	}
+	if leader == 0 || !p.canLead(leader) {
+		return nil, types.ErrInvalidCommittee
+	}
+	return p, nil
+}
+
+// Start from an ordinary view unless it is time to rotate or the current
+// leader has missed all three certificates. This also applies at restart.
+func (ks *keyService) initialPQLeader(key *types.KeyBlock, tip *types.Block, scheduled bool) (uint, error) {
+	p, err := ks.pqParticipation(key, tip, scheduled)
+	if err != nil {
+		return 0, err
+	}
+	if !scheduled {
+		if p.canLead(0) {
+			return 0, nil
+		}
+		p, err = ks.pqParticipation(key, tip, true)
+		if err != nil {
+			return 0, err
+		}
+	}
+	next := p.nextLeader(0)
+	if next == 0 {
+		return 0, types.ErrInvalidCommittee
+	}
+	return next, nil
+}
+
+// Follow the committed transaction ancestry, using each header's signing
+// roster. In particular the block carrying a key is signed by its parent.
+// Ordinary views only need three headers. A key view also needs the term.
+func (ks *keyService) pqParticipation(key *types.KeyBlock, tip *types.Block, rotation bool) (*pqParticipation, error) {
+	cm, err := ks.kbc.PQMiningCommittee(key)
+	if err != nil {
+		return nil, err
+	}
+	if tip == nil || tip.NumberU64() < key.T_Number() {
+		return nil, types.ErrUnknownAncestor
+	}
+	p := &pqParticipation{committee: cm, recent: make(map[string]int)}
+	term := tip.NumberU64() - key.T_Number()
+	window := min(tip.NumberU64(), uint64(pqMissLimit))
+	if rotation {
+		window = max(window, term)
+	}
+	misses := make(map[string]int)
+	rosters := map[common.Hash]*bftview.Committee{key.Hash(): cm}
+	h := tip.Header()
+	for offset := uint64(0); offset < window; offset++ {
+		if offset > 0 {
+			h = ks.bc.GetHeader(h.ParentHash, tip.NumberU64()-offset)
+			if h == nil {
+				return nil, types.ErrUnknownAncestor
+			}
+		}
+		voters := rosters[h.KeyHash]
+		if voters == nil {
+			signingKey := ks.kbc.GetBlockByHash(h.KeyHash)
+			if signingKey == nil || signingKey.Hash() != h.KeyHash {
+				return nil, types.ErrUnknownAncestor
+			}
+			voters, err = ks.kbc.PQMiningCommittee(signingKey)
+			if err != nil {
+				return nil, err
+			}
+			rosters[h.KeyHash] = voters
+		}
+		mask := h.SignInfo.Exceptions
+		if len(mask) != (len(voters.List)+7)/8 {
+			return nil, types.ErrInvalidSignature
+		}
+		for _, i := range hotstuff.MaskToExceptionIndexs(mask, len(voters.List)) {
+			pub := voters.List[i].Public
+			if offset < pqMissLimit {
+				p.recent[pub]++
+			}
+			if rotation && offset < term {
+				misses[pub]++
+			}
+		}
+	}
+	if !rotation {
+		return p, nil
+	}
+	if term <= 10 {
+		for _, member := range ks.config.GenCommittee {
+			if misses[member.Public] > 0 {
+				misses[member.Public]--
+			}
+		}
+	}
+	// Reserve the outgoing seat before choosing a leader, even when the
+	// winner is not known yet. At the limit only a trusted miner can win,
+	// so an outside seat must be reserved even if nobody missed a vote.
+	eligible, highest := cm.List, 0
+	if outside := ks.kbc.NonTrustedAtLimit(cm); len(outside) != 0 {
+		eligible, highest = outside, -1
+	}
+	// A strict comparison breaks ties in current roster order.
+	for _, member := range eligible {
+		if score := misses[member.Public]; score > highest {
+			highest = score
+			p.target = member.Public
+		}
+	}
+	// Preserve the pacemaker's exclusion of the preceding timed-out leader.
+	if key.BlockType() == types.PaceReconfig || key.BlockType() == types.PacePowReconfig {
+		parent := ks.kbc.GetBlockByHash(key.ParentHash())
+		if parent == nil {
+			return nil, types.ErrUnknownAncestor
+		}
+		p.previousLeader = parent.LeaderPubKey()
+	}
+	return p, nil
+}
+
 func (keyS *keyService) getNextLeaderIndex(leaderIndex uint) uint {
+	if keyS.config.PQFromGenesis() {
+		p, err := keyS.pqParticipation(keyS.kbc.CurrentBlock(), keyS.bc.CurrentBlock(), true)
+		if err != nil {
+			log.Warn("Cannot select PQ leader", "err", err)
+			return 0
+		}
+		return p.nextLeader(leaderIndex)
+	}
 	mb := bftview.GetCurrentMember()
 	if mb == nil {
 		return 1
@@ -408,7 +615,7 @@ func (keyS *keyService) getNextLeaderIndex(leaderIndex uint) uint {
 		curNodes := kbc.GetCommitteeByNumber(curNumber)
 		for i, r := range curNodes {
 			if leaderIndex == uint(i) {
-				if badNodes[r.CoinBase] {
+				if badNodes[keyS.seatID(r)] {
 					leaderIndex = uint(i) + 1
 					if leaderIndex == uint(committeeSize) {
 						leaderIndex = 0
@@ -435,7 +642,23 @@ func (keyS *keyService) getNextLeaderIndex(leaderIndex uint) uint {
 	return leaderIndex
 }
 
+func (keyS *keyService) seatID(m *common.Cnode) string {
+	if keyS.config.PQFromGenesis() {
+		return m.Public
+	}
+	return m.CoinBase
+}
+
+// Newchain identifies a seat by PQ key. Proposal and Prepare use the same
+// calculation with an explicit tip, propagating missing-history errors.
 func (keyS *keyService) getBadAddress() string {
+	if keyS.config.PQFromGenesis() {
+		p, err := keyS.pqParticipation(keyS.kbc.CurrentBlock(), keyS.bc.CurrentBlock(), true)
+		if err != nil {
+			return ""
+		}
+		return p.target
+	}
 	mb := bftview.GetCurrentMember()
 	if mb == nil {
 		return ""
@@ -466,7 +689,7 @@ func (keyS *keyService) getBadAddress() string {
 	genesisCm := keyS.config.GenCommittee
 	isGenesis := func(addr string) bool {
 		for _, r := range genesisCm {
-			if r.CoinBase == addr {
+			if keyS.seatID(&r) == addr {
 				return true
 			}
 		}
@@ -481,7 +704,7 @@ func (keyS *keyService) getBadAddress() string {
 			continue
 		}
 
-		if ToN-fromN < 10 && isGenesis(mb.List[i].CoinBase) {
+		if ToN-fromN < 10 && isGenesis(keyS.seatID(mb.List[i])) {
 			v = v - 1
 		}
 
@@ -490,7 +713,7 @@ func (keyS *keyService) getBadAddress() string {
 			ii = i
 		}
 	}
-	return mb.List[ii].CoinBase
+	return keyS.seatID(mb.List[ii])
 }
 
 // Clear candidate in cache

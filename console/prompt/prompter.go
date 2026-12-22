@@ -119,6 +119,9 @@ func (p *terminalPrompter) PromptInput(prompt string) (string, error) {
 	return p.State.Prompt(prompt)
 }
 
+// SupportsPasswordPrompt reports whether input can be hidden on this terminal.
+func (p *terminalPrompter) SupportsPasswordPrompt() bool { return p.supported }
+
 // PromptPassword displays the given prompt to the user and requests some textual
 // data to be entered, but one which must not be echoed out into the terminal.
 // The method returns the input provided by the user.

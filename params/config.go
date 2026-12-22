@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"time"
 
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/crypto"
@@ -30,7 +31,8 @@ import (
 
 // Genesis hashes to enforce below configs on.
 var (
-	MainnetGenesisHash       = common.HexToHash("0xde869f6e75684a5d012bf5fff052d835443fc6e615eb46624b10e950d03c3523")
+	MainnetGenesisHash       = common.HexToHash("0x5fff170bd0245ddd2b5acee43d7ff1c41dc4b34984560a010a3edd07f77c4a3c")
+	MainnetKeyGenesisHash    = common.HexToHash("0x380168395733cd8f00e58a9b1b326a85e4bad8289b0aeb0e8b0b15747585675c")
 	LegacyMainnetGenesisHash = common.HexToHash("0xe8186a2e15328b38547348dec5d25b051bc1d17681c66b8c8ac15c06afa223c6")
 	RopstenGenesisHash       = common.HexToHash("0x1d2bc30c28ad041bc4e426dfe92327d5dff58d442d671106e32309d4e374bd85")
 	RinkebyGenesisHash       = common.HexToHash("0x6341fd3daf94b748c72ced5a5b26028f2474f5f00d824504e4fa37a75767e177")
@@ -69,6 +71,7 @@ var (
 	// MainnetChainConfig activates all scheduled Newchain execution rules at genesis.
 	MainnetChainConfig = &ChainConfig{
 		ChainID:             big.NewInt(1616666),
+		TxTimeMillis:        true,
 		HomesteadBlock:      big.NewInt(0),
 		DAOForkBlock:        nil,
 		DAOForkSupport:      false,
@@ -91,16 +94,12 @@ var (
 		OsakaBlock:          big.NewInt(0),
 		AmsterdamBlock:      nil,
 
-		// BLS only through end. Both signatures from end+1 until the
-		// first ML-DSA-only key. A nil activation keeps dual signing.
-		// Optional RNet cutover: start < QUIC <= end.
-		// After the start key is confirmed, check both directions with
-		// eth.pqCommitteeStatus().transport before the QUIC key is confirmed.
-		// Reserve both UDP ports (rnetport and rnetport + 10) on every host.
+		// Newchain starts with ML-DSA-44 seats and QUIC. There is no
+		// registration window, BLS parent or dual-signed key block.
 		PQRegistrationStartKeyHeight: nil,
-		RNetQUICKeyHeight:            nil,
+		RNetQUICKeyHeight:            big.NewInt(0),
 		PQRegistrationEndKeyHeight:   nil,
-		PQActivationKeyHeight:        nil,
+		PQActivationKeyHeight:        big.NewInt(0),
 
 		Ethash: new(EthashConfig),
 	}
@@ -291,7 +290,7 @@ var (
 	AllEthashProtocolChanges = &ChainConfig{big.NewInt(1337), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0),
 		nil, nil, nil, // Muir Glacier, EIP-2565, fixed transfers
 		nil, nil, nil, nil, nil, nil, nil, // Berlin through Osaka, including optional blobs
-		nil, nil, nil, // BPO1, BPO2, Amsterdam
+		nil, nil, nil, false, // BPO1, BPO2, Amsterdam, TxTimeMillis
 		nil, nil, // YOLO, eWASM
 		new(EthashConfig), nil, nil, false, 32, 35, big.NewInt(0), nil, nil, "", false, nil, nil, nil, nil}
 
@@ -303,14 +302,14 @@ var (
 	AllCliqueProtocolChanges = &ChainConfig{big.NewInt(1337), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0),
 		nil, nil, nil, // Muir Glacier, EIP-2565, fixed transfers
 		nil, nil, nil, nil, nil, nil, nil, // Berlin through Osaka, including optional blobs
-		nil, nil, nil, // BPO1, BPO2, Amsterdam
+		nil, nil, nil, false, // BPO1, BPO2, Amsterdam, TxTimeMillis
 		nil, nil, // YOLO, eWASM
 		nil, &CliqueConfig{Period: 0, Epoch: 30000}, nil, false, 32, 32, big.NewInt(0), nil, nil, "", false, nil, nil, nil, nil}
 
 	TestChainConfig = &ChainConfig{big.NewInt(10), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0),
 		nil, nil, nil, // Muir Glacier, EIP-2565, fixed transfers
 		nil, nil, nil, nil, nil, nil, nil, // Berlin through Osaka, including optional blobs
-		nil, nil, nil, // BPO1, BPO2, Amsterdam
+		nil, nil, nil, false, // BPO1, BPO2, Amsterdam, TxTimeMillis
 		nil, nil, // YOLO, eWASM
 		new(EthashConfig), nil, nil, false, 32, 32, big.NewInt(0), nil, nil, "", false, nil, nil, nil, nil}
 	TestRules = TestChainConfig.Rules(new(big.Int))
@@ -318,7 +317,7 @@ var (
 	CypherTestChainConfig = &ChainConfig{big.NewInt(10), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0),
 		nil, nil, nil, // Muir Glacier, EIP-2565, fixed transfers
 		nil, nil, nil, nil, nil, nil, nil, // Berlin through Osaka, including optional blobs
-		nil, nil, nil, // BPO1, BPO2, Amsterdam
+		nil, nil, nil, false, // BPO1, BPO2, Amsterdam, TxTimeMillis
 		nil, nil, // YOLO, eWASM
 		new(EthashConfig), nil, nil, true, 64, 32, big.NewInt(0), nil, nil, "", false, nil, nil, nil, nil}
 )
@@ -407,6 +406,10 @@ type ChainConfig struct {
 	BPO1Block           *big.Int `json:"bpo1Block,omitempty"` // optional EIP-7892 parameter-only changes
 	BPO2Block           *big.Int `json:"bpo2Block,omitempty"`
 	AmsterdamBlock      *big.Int `json:"amsterdamBlock,omitempty"`
+
+	// TxTimeMillis keeps millisecond transaction headers and genesis input,
+	// while key blocks, EVM time and standard RPC timestamps use Unix seconds.
+	TxTimeMillis bool `json:"txTimeMillis,omitempty"`
 
 	YoloV1Block *big.Int `json:"yoloV1Block,omitempty"` // YOLO v1: https://github.com/ethereum/EIPs/pull/2657 (Ephemeral testnet)
 	EWASMBlock  *big.Int `json:"ewasmBlock,omitempty"`  // EWASM switch block (nil = no fork, 0 = already activated)
@@ -707,7 +710,24 @@ func (c *ChainConfig) HasPQRegistration() bool {
 	return c != nil && (c.PQRegistrationStartKeyHeight != nil || c.PQRegistrationEndKeyHeight != nil)
 }
 
+// PQFromGenesis is a separate mode from migrating a BLS committee. Both
+// heights must be explicitly zero. Nil heights still mean disabled.
+func (c *ChainConfig) PQFromGenesis() bool {
+	return c != nil && !c.HasPQRegistration() && c.ChainID != nil && c.ChainID.Sign() > 0 &&
+		c.PQActivationKeyHeight != nil && c.PQActivationKeyHeight.Sign() == 0 &&
+		c.RNetQUICKeyHeight != nil && c.RNetQUICKeyHeight.Sign() == 0
+}
+
+// HasPQSchedule includes partial schedules so callers validate them before
+// selecting a verifier or installing a new chain configuration.
+func (c *ChainConfig) HasPQSchedule() bool {
+	return c != nil && (c.HasPQRegistration() || c.PQActivationKeyHeight != nil || c.RNetQUICKeyHeight != nil)
+}
+
 func (c *ChainConfig) CheckPQWindow() error {
+	if c.PQFromGenesis() {
+		return nil
+	}
 	if c != nil && c.RNetQUICKeyHeight != nil && !c.HasPQRegistration() {
 		return errors.New("RNet QUIC requires a PQ registration window")
 	}
@@ -734,8 +754,15 @@ func (c *ChainConfig) CheckPQWindow() error {
 // RNetQUICPortOffset keeps the canonical RNet address in candidate and committee data.
 const RNetQUICPortOffset = 10
 
-// RNetQUICActive uses the confirmed key head. The cutover key block itself
-// is decided over KCP. All later traffic, including recovery, uses QUIC.
+// RNetQUICReady permits authenticated traffic during a migration's preflight
+// and immediately on a native PQ chain. A migration switches votes only once
+// the cutover key has been confirmed.
+func (c *ChainConfig) RNetQUICReady(confirmed uint64) bool {
+	return c.PQFromGenesis() || (c != nil && c.RNetQUICKeyHeight != nil && c.PQRegistrationStartKeyHeight != nil &&
+		c.CheckPQWindow() == nil && confirmed >= c.PQRegistrationStartKeyHeight.Uint64())
+}
+
+// RNetQUICActive uses the confirmed key head, including genesis.
 func (c *ChainConfig) RNetQUICActive(confirmed uint64) bool {
 	return c != nil && c.RNetQUICKeyHeight != nil && c.RNetQUICKeyHeight.IsUint64() &&
 		confirmed >= c.RNetQUICKeyHeight.Uint64()
@@ -750,17 +777,30 @@ func (c *ChainConfig) PQMiningActive(parent uint64) bool {
 // PQTransitionParent identifies the last BLS roster. Ordinary blocks on
 // this parent still require both signatures. The next key uses ML-DSA only.
 func (c *ChainConfig) PQTransitionParent(parent uint64) bool {
-	return c != nil && c.PQActivationKeyHeight != nil && c.CheckPQWindow() == nil && parent == c.PQActivationKeyHeight.Uint64()-1
+	return c != nil && c.PQActivationKeyHeight != nil && c.PQActivationKeyHeight.Sign() > 0 &&
+		c.CheckPQWindow() == nil && parent == c.PQActivationKeyHeight.Uint64()-1
+}
+
+// FirstPQKeyBlock returns the first rotation with a PQ certificate, or zero
+// if disabled. Genesis defines the voters but has no certificate to audit.
+func (c *ChainConfig) FirstPQKeyBlock() uint64 {
+	if c.PQFromGenesis() {
+		return 1
+	}
+	if !c.HasPQRegistration() || c.CheckPQWindow() != nil {
+		return 0
+	}
+	return c.PQRegistrationEndKeyHeight.Uint64() + 1
 }
 
 // PQConsensusActive selects every vote requiring ML-DSA. A key proposal
 // signs for parent+1. Ordinary blocks follow their confirmed key parent.
 func (c *ChainConfig) PQConsensusActive(parent uint64, keyBlock bool) bool {
-	if !c.HasPQRegistration() || c.CheckPQWindow() != nil {
-		return false
+	if c.PQFromGenesis() {
+		return true
 	}
-	end := c.PQRegistrationEndKeyHeight.Uint64()
-	return parent > end || (keyBlock && parent == end)
+	first := c.FirstPQKeyBlock()
+	return first != 0 && (parent >= first || (keyBlock && parent == first-1))
 }
 
 // PQDualActive also requires the BLS key of the same authenticated seat.
@@ -781,6 +821,10 @@ func (c *ChainConfig) CheckPQCompatibility(next *ChainConfig, keyHeight uint64) 
 	}
 	if err := next.CheckPQWindow(); err != nil {
 		return err
+	}
+	if (c.PQFromGenesis() || next.PQFromGenesis()) &&
+		(c.PQFromGenesis() != next.PQFromGenesis() || !configNumEqual(c.ChainID, next.ChainID)) {
+		return errors.New("incompatible PQ genesis configuration, initialize a separate data directory")
 	}
 	started := func(cfg *ChainConfig) bool {
 		return cfg.HasPQRegistration() && keyHeight >= cfg.PQRegistrationStartKeyHeight.Uint64()
@@ -861,8 +905,29 @@ func (c *ChainConfig) CheckConfigForkOrder() error {
 	return nil
 }
 
+// TimestampSeconds converts a raw transaction header or genesis timestamp.
+// Existing chains retain their original semantics. Never pass a key header or
+// an RPC block override, which already carries execution time.
+func (c *ChainConfig) TimestampSeconds(raw uint64) uint64 {
+	if c != nil && c.TxTimeMillis {
+		return raw / 1000
+	}
+	return raw
+}
+
+// TxHeaderTime returns the wall clock time used in sync checks and logs.
+func (c *ChainConfig) TxHeaderTime(raw uint64) time.Time {
+	if c != nil && c.TxTimeMillis {
+		return time.UnixMilli(int64(raw))
+	}
+	return time.Unix(int64(raw), 0)
+}
+
 // CheckExecutionCompatibility prevents reinterpretation of imported transaction blocks.
 func (c *ChainConfig) CheckExecutionCompatibility(next *ChainConfig, height uint64) error {
+	if c.TxTimeMillis != next.TxTimeMillis {
+		return errors.New("incompatible transaction timestamp units, initialize a separate data directory")
+	}
 	head := new(big.Int).SetUint64(height)
 	for _, f := range []struct {
 		name       string

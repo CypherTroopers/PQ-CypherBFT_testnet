@@ -141,6 +141,7 @@ type netService struct {
 	recoveryPeers          map[string]uint64
 	boundaryPeers          map[network.QUICIdentity]quicHello
 	boundaryWake           chan struct{}
+	routes                 *validatorRoutes
 	serverAddress          string
 	serverID               string
 	gossipMsg              map[common.Hash]*msgHeadInfo
@@ -212,7 +213,14 @@ func newNetService(sName, sIp string, chainConfig *params.ChainConfig, backend *
 	s.candidatepool = backend.CandidatePool()
 	s.bc = backend.BlockChain()
 	s.kbc = backend.KeyBlockChain()
-	if chainConfig.HasPQRegistration() {
+	if chainConfig.PQFromGenesis() {
+		var err error
+		s.routes, err = newValidatorRoutes(backend.ChainDb(), chainConfig, s.kbc.Genesis().Hash(), sIp, backend.rnetPeers)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if chainConfig.HasPQSchedule() {
 		s.audit = newQCAuditor()
 	}
 	atomic.StoreInt32(&s.isStoping, 1)
@@ -283,6 +291,9 @@ func (s *netService) StartStop(isStart bool) {
 		s.running = true
 		atomic.StoreInt32(&s.isStoping, 0)
 		if s.quic != nil {
+			if s.routes != nil {
+				s.workers.Go(func() { s.routeLoop(ctx) })
+			}
 			s.workers.Go(func() { s.quicLoop(ctx) })
 		}
 		if s.audit != nil {
@@ -316,7 +327,7 @@ func (s *netService) StartStop(isStart bool) {
 // ----------------------------------------------------------------------------------------------------
 func (s *netService) CheckMinerPort(addr string, blockN uint64, keyblockN uint64, ackFlag uint64) {
 	msg := &checkMinerMsg{BlockN: blockN, KeyblockN: keyblockN, AckFlag: ackFlag}
-	log.Info("CheckMinerPort", "addr", addr, "msg", msg)
+	log.Info("CheckMinerPort", "msg", msg)
 	si := network.NewServerIdentity(addr)
 	// Candidate probes also run before mining. Preserve those standalone
 	// checks, but cancel any probes issued by an active mining run.
@@ -345,7 +356,7 @@ func (s *netService) handleCheckMinerMsgAck(env *network.Envelope) {
 	}
 	si := env.ServerIdentity
 	address := si.Address.String()
-	log.Debug("handleCheckMinerMsgAck Recv", "from address", address, "blockN", msg.BlockN, "keyblockN", msg.KeyblockN, "ackFlag", msg.AckFlag)
+	log.Debug("handleCheckMinerMsgAck Recv", "blockN", msg.BlockN, "keyblockN", msg.KeyblockN, "ackFlag", msg.AckFlag)
 	if msg.AckFlag == 111 {
 		s.CheckMinerPort(address, s.bc.CurrentBlockN(), s.kbc.CurrentBlockN(), 0)
 	} else {
@@ -471,7 +482,7 @@ func (s *netService) broadcast(fromAddr string, msg *networkMsg) []error {
 	if fromAddr != "" {
 		p, _ := mb.Get(fromAddr, bftview.Address)
 		if p == nil {
-			err := fmt.Errorf("%w: %s", errGossipRoster, fromAddr)
+			err := errGossipRoster
 			log.Error("broadcast", "error", err)
 			return []error{err}
 		}
@@ -535,7 +546,7 @@ func (s *netService) sendRawDataParallel(addresses []string, msg *networkMsg) []
 			defer wg.Done()
 			err := s.sendRawData(run, deadline, address, msg)
 			if err != nil {
-				err = fmt.Errorf("send gossip to %s: %w", address, err)
+				err = fmt.Errorf("send gossip to recipient %d: %w", i, err)
 			}
 			results[i] = err
 		}(i, address)
@@ -875,7 +886,7 @@ func (s *netService) heartBeat_Loop(run context.Context) {
 			if channelClosed(stopCh) {
 				return
 			}
-			if IsSelf(node.Address) {
+			if node.Address == "" || IsSelf(node.Address) {
 				continue
 			}
 			addr := node.Address
@@ -898,7 +909,7 @@ func (s *netService) heartBeat_Loop(run context.Context) {
 				defer atomic.StoreInt32(a.isSending, 0)
 				defer cancel()
 				if err := s.sendRaw(ctx, si, msg, false); err != nil && run.Err() == nil {
-					log.Debug("Heartbeat send failed", "address", addr, "err", err)
+					log.Debug("Heartbeat send failed", "err", err)
 				}
 			})
 		}
@@ -986,7 +997,13 @@ func (s *Service) startQUIC() error {
 	}
 	socket, err := net.ListenUDP("udp", addr)
 	if err != nil {
+		if n.routes != nil {
+			return fmt.Errorf("RNet QUIC (rnetport + 10): %w", privateTransportError{err})
+		}
 		return fmt.Errorf("RNet QUIC (rnetport + 10): %w", err)
+	}
+	if n.routes != nil {
+		network.RegisterMessage(&routeFrame{})
 	}
 	network.RegisterMessage(&quicHello{})
 	network.RegisterMessage(&qcAuditFrame{})
@@ -999,7 +1016,7 @@ func (s *Service) startQUIC() error {
 	n.quic, err = network.NewQUIC(socket, network.QUICPolicy{
 		Network: domain, CommitteeSize: bftview.GetServerCommitteeLen(), Local: n.quicIdentity,
 		Sign: func(id network.QUICIdentity, digest []byte) ([]byte, error) {
-			if n.kbc.CurrentBlockN() < cfg.PQRegistrationStartKeyHeight.Uint64() {
+			if !cfg.RNetQUICReady(n.kbc.CurrentBlockN()) {
 				return nil, errors.New("RNet QUIC preflight has not started")
 			}
 			return s.signQUIC(id, digest)
@@ -1011,6 +1028,9 @@ func (s *Service) startQUIC() error {
 		Member: n.quicMember, Allow: n.allowQUIC, Reauthenticate: n.reauthenticateQUIC,
 		Lane: quicLane, Deliver: n.deliverQUIC,
 	})
+	if err == nil && n.routes != nil {
+		bftview.SetRouteResolver(n.routes.resolve)
+	}
 	return err
 }
 
@@ -1037,7 +1057,21 @@ func inRoster(cm *bftview.Committee, id network.QUICIdentity, syncing bool) bool
 func (s *netService) quicMember(id network.QUICIdentity) bool {
 	head := s.kbc.CurrentBlock()
 	h := head.NumberU64()
-	if inRoster(bftview.LoadMember(h, head.Hash(), false), id, true) {
+	cm := bftview.LoadMember(h, head.Hash(), false)
+	if s.routes != nil {
+		if cm == nil || !s.routes.validAddress(id.Address) {
+			return false
+		}
+		if m, _ := cm.Get(id.Public, bftview.PublicKey); m != nil {
+			// A changed endpoint gets TLS for route exchange only.
+			return s.routes.member(cm, id)
+		}
+		if owner, _ := cm.Get(id.Address, bftview.Address); owner != nil {
+			return false
+		}
+		return h > 0 && inRoster(bftview.LoadMember(h-1, head.ParentHash(), false), id, false)
+	}
+	if inRoster(cm, id, true) {
 		return true
 	}
 	if h > 0 && inRoster(bftview.LoadMember(h-1, head.ParentHash(), false), id, true) {
@@ -1054,7 +1088,8 @@ func (s *netService) verifyQUIC(id network.QUICIdentity, digest, sig []byte) boo
 	head := s.kbc.CurrentBlock()
 	h := head.NumberU64()
 	cfg := s.kbc.Config()
-	if h < cfg.PQRegistrationStartKeyHeight.Uint64() || !verifyQUICSignature(id.Public, digest, sig) {
+	if !cfg.RNetQUICReady(h) || (cfg.PQFromGenesis() && id.Public != "" && !pq.ValidPublicKey(id.Public)) ||
+		!verifyQUICSignature(id.Public, digest, sig) {
 		return false
 	}
 	if s.quicMember(id) {
@@ -1076,7 +1111,7 @@ func quicLane(message network.Message) network.QUICLane {
 	switch m := message.(type) {
 	case *heartBeatMsg:
 		return network.QUICControl
-	case *quicHello, *checkMinerMsg:
+	case *quicHello, *checkMinerMsg, *routeFrame:
 		return network.QUICCommittee
 	case *qcAuditFrame:
 		return network.QUICBulk
@@ -1124,6 +1159,13 @@ func (s *netService) useQUIC(addr string, msg network.Message) bool {
 	return s.recoveryPeers[addr] == m.Hmsg.Number
 }
 
+// Transport errors can include both socket endpoints. Keep errors.Is/As
+// useful to the caller without passing addresses up to consensus logs.
+type privateTransportError struct{ cause error }
+
+func (e privateTransportError) Error() string { return fmt.Sprintf("RNet transport failure (%T)", e.cause) }
+func (e privateTransportError) Unwrap() error { return e.cause }
+
 func (s *netService) sendQUIC(ctx context.Context, address string, msg network.Message) error {
 	if s.quic == nil {
 		return errors.New("RNet QUIC is required but unavailable")
@@ -1139,7 +1181,11 @@ func (s *netService) sendQUIC(ctx context.Context, address string, msg network.M
 			return err
 		}
 	}
-	return s.quic.Send(ctx, address, msg)
+	err := s.quic.Send(ctx, address, msg)
+	if err != nil && s.routes != nil {
+		return privateTransportError{err}
+	}
+	return err
 }
 
 // Only the first NewView after KCP retirement can reach a leader which still
@@ -1148,7 +1194,7 @@ func (s *netService) sendQUIC(ctx context.Context, address string, msg network.M
 func (s *netService) waitQUICBoundary(ctx context.Context, address string, number uint64) error {
 	head := s.kbc.CurrentBlock()
 	h := head.NumberU64()
-	if h != s.kbc.Config().RNetQUICKeyHeight.Uint64() || number < 2 || number-2 != head.T_Number() {
+	if h == 0 || h != s.kbc.Config().RNetQUICKeyHeight.Uint64() || number < 2 || number-2 != head.T_Number() {
 		return nil
 	}
 	cm := bftview.LoadMember(h, head.Hash(), false)
@@ -1211,7 +1257,7 @@ func (s *netService) allowQUIC(id network.QUICIdentity, message network.Message,
 	head := s.kbc.CurrentBlock()
 	h := head.NumberU64()
 	cfg := s.kbc.Config()
-	if h < cfg.PQRegistrationStartKeyHeight.Uint64() {
+	if !cfg.RNetQUICReady(h) {
 		return false
 	}
 	active := cfg.RNetQUICActive(h)
@@ -1229,20 +1275,29 @@ func (s *netService) allowQUIC(id network.QUICIdentity, message network.Message,
 		return false
 	}
 	cm := bftview.LoadMember(h, head.Hash(), false)
+	if f, ok := message.(*routeFrame); ok {
+		return s.routes != nil && active && f.Head == head.Hash() && len(f.Records) > 0 && len(f.Records) <= routeFrameLimit &&
+			(!f.Request || len(f.Records) <= routeRecordLimit) && id.Public != local.Public && inRoster(cm, local, false) && s.routes.member(cm, id)
+	}
+	if s.routes != nil && cm != nil {
+		if m, _ := cm.Get(id.Public, bftview.PublicKey); m != nil && m.Address != id.Address {
+			return false
+		}
+	}
 	current := inRoster(cm, id, false) && inRoster(cm, local, false)
 	if _, hello := message.(*quicHello); hello {
 		if current {
 			return true
 		}
 		// Include a replaced member for the cutover block's final replay.
-		if h == cfg.RNetQUICKeyHeight.Uint64() {
+		if h > 0 && h == cfg.RNetQUICKeyHeight.Uint64() {
 			old := bftview.LoadMember(h-1, head.ParentHash(), false)
 			return inRoster(old, id, false) && inRoster(old, local, false)
 		}
 		return false
 	}
 	if f, ok := message.(*qcAuditFrame); ok {
-		return active && current && s.audit != nil && id.Public != local.Public && cfg.PQConsensusActive(h, false) &&
+		return active && current && s.audit != nil && id.Public != local.Public && h > 0 && cfg.PQConsensusActive(h, false) &&
 			f.Height == h && f.KeyHash == head.Hash() && len(f.Proof) > 0 && len(f.Proof) <= pq.MaxAuditProof
 	}
 	if _, heartbeat := message.(*heartBeatMsg); heartbeat {
@@ -1339,10 +1394,15 @@ func allowQUICRoster(cm *bftview.Committee, height uint64, local, peer network.Q
 func (s *netService) deliverQUIC(id network.QUICIdentity, message network.Message) {
 	env := &network.Envelope{ServerIdentity: network.NewServerIdentity(id.Address), Msg: message}
 	switch msg := message.(type) {
+	case *routeFrame:
+		select {
+		case s.routes.inbox <- routeInput{id, msg}:
+		default: // The next preflight retries without blocking a vote.
+		}
 	case *quicHello:
 		head := s.kbc.CurrentBlock()
 		q := s.kbc.Config().RNetQUICKeyHeight.Uint64()
-		if msg.KeyHeight != q || msg.BoundaryTx == 0 {
+		if q == 0 || msg.KeyHeight != q || msg.BoundaryTx == 0 {
 			return
 		}
 		before := head.NumberU64()+1 == q && msg.ParentHash == head.Hash() && msg.BoundaryTx-1 == s.bc.CurrentBlockN()
@@ -1381,13 +1441,16 @@ func (s *netService) deliverQUIC(id network.QUICIdentity, message network.Messag
 }
 
 func (s *netService) quicLoop(ctx context.Context) {
+	if s.routes != nil && s.routes.discovery != nil {
+		defer s.routes.discovery.forgetLocal()
+	}
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
 		head := s.kbc.CurrentBlock()
 		h := head.NumberU64()
 		cfg := s.kbc.Config()
-		if h >= cfg.PQRegistrationStartKeyHeight.Uint64() {
+		if cfg.RNetQUICReady(h) {
 			s.quicPreflight(ctx, head)
 		}
 		select {
@@ -1402,6 +1465,10 @@ func (s *netService) quicLoop(ctx context.Context) {
 // Connect the full roster without changing the existing gossip fanout. The
 // height hint never decides a cutover: only the local canonical key head can.
 func (s *netService) quicPreflight(ctx context.Context, head *types.KeyBlock) {
+	if s.routes != nil {
+		s.discoverRoutes(ctx, head)
+		return
+	}
 	h := head.NumberU64()
 	cm := bftview.LoadMember(h, head.Hash(), true)
 	id := s.quicIdentity()
@@ -1410,7 +1477,7 @@ func (s *netService) quicPreflight(ctx context.Context, head *types.KeyBlock) {
 	}
 	hello := &quicHello{KeyHeight: h}
 	rosters := []*bftview.Committee{cm}
-	if h == s.kbc.Config().RNetQUICKeyHeight.Uint64() {
+	if h > 0 && h == s.kbc.Config().RNetQUICKeyHeight.Uint64() {
 		hello.ParentHash, hello.BoundaryTx = head.ParentHash(), head.T_Number()+1
 		if old := bftview.LoadMember(h-1, head.ParentHash(), true); inRoster(old, id, false) {
 			rosters = append(rosters, old)
@@ -1458,4 +1525,211 @@ func (s *netService) readQUICStatus(cm *bftview.Committee, status *RNetStatus) {
 		}
 	}
 	status.QUICReady = len(cm.List) > 1 && status.QUICAuthenticatedPeers == len(cm.List)-1
+}
+
+// Exchange route records only between authenticated PQ seats at the same
+// key head. The sender's own record is first. Relayed records are hints.
+type routeFrame struct {
+	Head    common.Hash
+	Request bool
+	Records []byte
+}
+
+type routeInput struct {
+	from  network.QUICIdentity
+	frame *routeFrame
+}
+
+const (
+	routeFrameLimit  = 256 << 10
+	routeRecordLimit = 6 << 10 // one ML-DSA-44 key, signature and endpoint
+)
+
+// A new endpoint may complete TLS and exchange routes before it can vote.
+// All other frames still require the installed route for this public key.
+func (r *validatorRoutes) member(cm *bftview.Committee, id network.QUICIdentity) bool {
+	if cm == nil || id.Public == "" || !r.validAddress(id.Address) {
+		return false
+	}
+	found := false
+	for _, m := range cm.List {
+		if m == nil || (m.Address == id.Address && m.Public != id.Public) {
+			return false
+		}
+		found = found || m.Public == id.Public
+	}
+	return found
+}
+
+func (n *netService) routeMessage(head *types.KeyBlock, cm *bftview.Committee, request bool) *routeFrame {
+	id := n.quicIdentity()
+	self := n.routes.lookup(id.Public)
+	if self == nil || self.Address != id.Address || !inRoster(cm, id, false) {
+		return nil
+	}
+	records := []*signedEndpoint{self}
+	if !request {
+		for _, m := range cm.List {
+			if m != nil && m.Public != id.Public {
+				if e := n.routes.lookup(m.Public); e != nil {
+					records = append(records, e)
+				}
+			}
+		}
+	}
+	raw, err := rlp.EncodeToBytes(records)
+	if err != nil {
+		return nil
+	}
+	if len(raw) > routeFrameLimit {
+		raw, _ = rlp.EncodeToBytes(records[:1])
+	}
+	return &routeFrame{Head: head.Hash(), Request: request, Records: raw}
+}
+
+func (n *netService) sendRoute(ctx context.Context, address string, f *routeFrame) bool {
+	if f == nil || address == "" || address == n.serverAddress {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, defaultSendResultTimeout)
+	defer cancel()
+	return n.quic.Send(ctx, address, f) == nil
+}
+
+// Bootstrap from local hints, then use previously authenticated routes.
+// Missing or replaced endpoints do not prevent dialing the rest of the set.
+func (n *netService) discoverRoutes(ctx context.Context, head *types.KeyBlock) {
+	cm := bftview.LoadMember(head.NumberU64(), head.Hash(), false)
+	if !inRoster(cm, n.quicIdentity(), false) {
+		if d := n.routes.discovery; d != nil {
+			d.forgetLocal()
+		}
+		return
+	}
+	targets := make(map[string]bool)
+	missing := make(map[string]bool)
+	var connected []string
+	for _, m := range cm.List {
+		if m.Address == n.serverAddress {
+			continue
+		}
+		if m.Address == "" {
+			missing[m.Public] = true
+			continue
+		}
+		remote, ok := n.quic.Peer(m.Address)
+		if !ok || remote.Public != m.Public || !n.quic.Incoming(remote) {
+			targets[m.Address] = true
+		} else {
+			connected = append(connected, m.Address)
+		}
+	}
+	if d := n.routes.discovery; d != nil {
+		d.discover(ctx, head.Hash(), cm, targets, len(targets) != 0 || len(missing) != 0)
+	}
+	if len(targets) == 0 && len(missing) == 0 {
+		return
+	}
+	// A candidate may already have incoming validator sessions when it
+	// joins. Solicit at most one signed record per missing seat.
+	if len(missing) > 0 {
+		for _, id := range n.quic.IncomingIdentities() {
+			if missing[id.Public] && n.routes.member(cm, id) && n.quic.Incoming(id) {
+				targets[id.Address] = true
+				delete(missing, id.Public)
+			}
+		}
+	}
+	// A node with no seed list can still learn new endpoints through a
+	// previously authenticated peer. Ask one at a time in rotation.
+	if len(connected) > 0 {
+		targets[connected[n.routes.nextPeer%uint64(len(connected))]] = true
+		n.routes.nextPeer++
+	}
+	for _, addr := range n.routes.seeds {
+		targets[addr] = true
+	}
+	f := n.routeMessage(head, cm, true)
+	var group sync.WaitGroup
+	for addr := range targets {
+		group.Go(func() { n.sendRoute(ctx, addr, f) })
+	}
+	group.Wait()
+}
+
+func (n *netService) routeLoop(ctx context.Context) {
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return
+		case in := <-n.routes.inbox:
+			n.receiveRoute(ctx, in)
+		}
+	}
+}
+
+func (n *netService) receiveRoute(ctx context.Context, in routeInput) {
+	head := n.kbc.CurrentBlock()
+	if head.Hash() != in.frame.Head {
+		return
+	}
+	cm := bftview.LoadMember(head.NumberU64(), head.Hash(), false)
+	local := n.quicIdentity()
+	if !inRoster(cm, local, false) || !n.routes.member(cm, in.from) || local.Public == in.from.Public {
+		return
+	}
+	var records []signedEndpoint
+	if rlp.DecodeBytes(in.frame.Records, &records) != nil || len(records) == 0 || len(records) > len(cm.List) ||
+		(in.frame.Request && len(records) != 1) {
+		return
+	}
+	owner := &records[0]
+	if owner.Public != in.from.Public || owner.Address != in.from.Address || !n.routes.valid(owner) {
+		return
+	}
+	prev := n.routes.lookup(owner.Public)
+	if prev != nil && (owner.Revision < prev.Revision || (owner.Revision == prev.Revision && owner.Address != prev.Address)) {
+		return
+	}
+
+	// The peer must answer a separate outbound TLS handshake at its signed
+	// endpoint. A forwarded address or inbound connection alone cannot install it.
+	peer, ok := n.quic.Peer(owner.Address)
+	if !ok || in.frame.Request {
+		if !n.sendRoute(ctx, owner.Address, n.routeMessage(head, cm, false)) {
+			return
+		}
+		peer, ok = n.quic.Peer(owner.Address)
+	}
+	if !ok || peer != in.from || ctx.Err() != nil || n.kbc.CurrentBlock().Hash() != head.Hash() {
+		return
+	}
+	if prev == nil || prev.Revision != owner.Revision {
+		if n.routes.store(cm, owner) != nil {
+			return
+		}
+		if prev != nil && prev.Address != owner.Address {
+			n.quic.Disconnect(prev.Address)
+		}
+		select {
+		case n.quicWake <- struct{}{}:
+		default:
+		}
+	}
+	// Ask each newly discovered signer directly. Neither a relay nor its
+	// signature can replace the owner's authenticated reverse connection.
+	for i := 1; i < len(records) && ctx.Err() == nil; i++ {
+		e := &records[i]
+		m, _ := cm.Get(e.Public, bftview.PublicKey)
+		if m == nil || e.Public == local.Public || e.Public == owner.Public {
+			continue
+		}
+		known := n.routes.lookup(e.Public)
+		if known != nil && known.Revision >= e.Revision {
+			continue
+		}
+		if n.routes.valid(e) && n.routes.member(cm, network.QUICIdentity{Public: e.Public, Address: e.Address}) {
+			n.sendRoute(ctx, e.Address, n.routeMessage(head, cm, true))
+		}
+	}
 }

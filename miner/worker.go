@@ -113,7 +113,7 @@ func (self *worker) checkPort() bool {
 		port += params.RNetQUICPortOffset
 	}
 	if err := netutil.VerifyConnectivity("udp", net.ParseIP("127.0.0.1"), port); err != nil {
-		log.Error("Cannot start PoW work on the consensus port", "port", port, "err", err)
+		log.Error("Cannot start PoW work on the consensus port")
 		return false
 	}
 	return true

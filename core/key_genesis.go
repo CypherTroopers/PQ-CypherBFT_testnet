@@ -24,6 +24,7 @@ import (
 	"math/big"
 	"sort"
 
+	"github.com/cypherium/cypher/PQ"
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/common/hexutil"
 	"github.com/cypherium/cypher/common/math"
@@ -127,19 +128,58 @@ func (e *KeyGenesisMismatchError) Error() string {
 	return fmt.Sprintf("database already contains an incompatible genesis block (have %x, new %x)", e.Stored[:8], e.New[:8])
 }
 
-// SetupGenesisBlock writes or updates the genesis block in db.
-// The block that will be used is:
-//
-//                          genesis == nil       genesis != nil
-//                       +------------------------------------------
-//     db has no genesis |  main-net default  |  genesis
-//     db has genesis    |  from DB           |  genesis (if compatible)
-//
-// The stored chain configuration will be updated if it is compatible (i.e. does not
-// specify a fork block below the local head block). In case of a conflict, the
-// error is a *params.ConfigCompatError and the new, unwritten config is returned.
-//
-// The returned chain configuration is never nil.
+// committee checks the seat order before ToBlock indexes the genesis roster.
+func (g *GenesisKey) committee() (*bftview.Committee, error) {
+	if g.Config == nil {
+		return nil, errKeyGenesisNoConfig
+	}
+	if err := g.Config.CheckPQWindow(); err != nil {
+		return nil, err
+	}
+	seats := g.Config.GenCommittee
+	if len(seats) == 0 {
+		return nil, ErrNoGenCommittee
+	}
+	cm := &bftview.Committee{List: make([]*common.Cnode, len(seats))}
+	for i := range cm.List {
+		member, ok := seats[i]
+		if !ok {
+			return nil, fmt.Errorf("missing genesis committee seat %d", i)
+		}
+		cm.List[i] = &member
+	}
+	if g.Config.PQFromGenesis() {
+		if err := validatePQGenesisCommittee(cm); err != nil {
+			return nil, err
+		}
+	}
+	return cm, nil
+}
+
+// Newchain commits validator keys and reward recipients. QUIC endpoints are
+// learned independently and never identify a seat in the genesis file.
+func validatePQGenesisCommittee(cm *bftview.Committee) error {
+	if cm == nil || len(cm.List) < 2 {
+		return types.ErrInvalidCommittee
+	}
+	keys := make(map[string]bool, len(cm.List))
+	for i, m := range cm.List {
+		if m == nil || !pq.ValidPublicKey(m.Public) || keys[m.Public] {
+			return fmt.Errorf("genesis seat %d requires a unique ML-DSA-44 public key", i)
+		}
+		if !pq.ValidRewardAddress(m.Public, m.CoinBase) {
+			return fmt.Errorf("invalid genesis EVM reward address at seat %d", i)
+		}
+		if m.Address != "" {
+			return fmt.Errorf("omit genesis seat %d network address and use --rnetpeers", i)
+		}
+		keys[m.Public] = true
+	}
+	return nil
+}
+
+// SetupGenesisKeyBlock installs a key genesis or reopens the existing one.
+// Use SetupGenesisBlocks when the transaction genesis is also available.
 func SetupGenesisKeyBlock(db ethdb.Database, genesis *GenesisKey) (*params.ChainConfig, common.Hash, error) {
 	if genesis != nil && genesis.Config == nil {
 		return params.AllEthashProtocolChanges, common.Hash{}, errKeyGenesisNoConfig
@@ -150,32 +190,30 @@ func SetupGenesisKeyBlock(db ethdb.Database, genesis *GenesisKey) (*params.Chain
 	stored := rawdb.ReadKeyBlockHash(db, 0)
 	if (stored == common.Hash{}) {
 		if genesis == nil {
-			panic("Writing genesis key block error!")
+			return nil, common.Hash{}, errors.New("missing key genesis, initialize the data directory first")
 		} else {
 			log.Info("Writing custom genesis key block")
 		}
 		block, err := genesis.Commit(db)
-		return genesis.Config, block.Hash(), err
+		if err != nil {
+			return genesis.Config, common.Hash{}, err
+		}
+		return genesis.Config, block.Hash(), nil
 	}
 
 	// Check whether the genesis block is already written.
 	if genesis != nil {
-		keyblock := genesis.ToBlock()
-		gc := genesis.Config.GenCommittee
-		cnodes := make([]*common.Cnode, len(gc))
-		for k, _ := range gc {
-			node := gc[k]
-			cnodes[k] = &node
+		c, err := genesis.committee()
+		if err != nil {
+			return genesis.Config, common.Hash{}, err
 		}
-		c := bftview.Committee{List: cnodes}
+		keyblock := genesis.ToBlock()
 		keyblock.SetCommitteeHash(c.RlpHash())
 		hash := keyblock.Hash()
-		// Compare the given genesis with
-		if keyblock.Hash() != stored {
+		if hash != stored {
 			return genesis.Config, hash, &KeyGenesisMismatchError{stored, hash}
 		}
-		// Genesis commits to the seats and keys. Routing addresses may
-		// be learned later, so they cannot be required on a repeated init.
+		// The committee hash binds keys and payouts, not routing addresses.
 		committee0 := bftview.LoadMember(0, hash, false)
 		if committee0 == nil || committee0.RlpHash() != keyblock.CommitteeHash() {
 			return genesis.Config, hash, errors.New("missing or mismatched genesis committee")
@@ -190,11 +228,23 @@ func SetupGenesisKeyBlock(db ethdb.Database, genesis *GenesisKey) (*params.Chain
 		rawdb.WriteChainConfig(db, stored, newCfg)
 		return newCfg, stored, nil
 	}
-	// Special case: don't change the existing config of a non-mainnet chain if no new
-	// config is supplied. These chains would get AllProtocolChanges (and a compat error)
-	// if we just continued here.
+	if storeCfg.PQFromGenesis() {
+		cm := bftview.LoadMember(0, stored, false)
+		if err := validatePQGenesisCommittee(cm); err != nil {
+			return storeCfg, stored, err
+		}
+		header := rawdb.ReadKeyHeader(db, stored, 0)
+		if header == nil || cm.RlpHash() != header.CommitteeHash {
+			return storeCfg, stored, types.ErrInvalidCommittee
+		}
+	}
 	if genesis == nil {
 		return storeCfg, stored, nil
+	}
+	if storeCfg.PQFromGenesis() || newCfg.PQFromGenesis() {
+		if err := storeCfg.CheckPQCompatibility(newCfg, 0); err != nil {
+			return storeCfg, stored, err
+		}
 	}
 	// Chain ID is not part of the key header. Refuse to overwrite another
 	// network's config before the transaction genesis is checked.
@@ -236,7 +286,7 @@ func (g *GenesisKey) ToBlock() *types.KeyBlock {
 		ParentHash: g.ParentHash,
 		Number:     new(big.Int).SetUint64(g.Number),
 		Nonce:      types.EncodeNonce(g.Nonce),
-		Time:       g.Time,
+		Time:       g.Config.TimestampSeconds(g.Time),
 
 		Difficulty: g.Difficulty,
 		MixDigest:  g.MixHash,
@@ -264,26 +314,19 @@ func (g *GenesisKey) ToBlock() *types.KeyBlock {
 // Commit writes the block and state of a genesis specification to the database.
 // The block is committed as the canonical head block.
 func (g *GenesisKey) Commit(db ethdb.Database) (*types.KeyBlock, error) {
-	config := g.Config
-	if config == nil {
-		//config = params.AllEthashProtocolChanges
-		return nil, fmt.Errorf("can't commit genesis block without config")
-
+	c, err := g.committee()
+	if err != nil {
+		return nil, err
 	}
+	config := g.Config
 	keyblock := g.ToBlock()
 	if keyblock.Number().Sign() != 0 {
 		return nil, fmt.Errorf("can't commit genesis block with number > 0")
 	}
-	gc := g.Config.GenCommittee
-
-	cnodes := make([]*common.Cnode, len(gc))
-	for k, _ := range gc {
-		node := gc[k]
-		cnodes[k] = &node
-	}
-	c := bftview.Committee{List: cnodes}
 	keyblock.SetCommitteeHash(c.RlpHash())
-	c.Store(keyblock)
+	if !c.Store(keyblock) {
+		return nil, errors.New("failed to store genesis committee")
+	}
 
 	rawdb.WriteTd(db, keyblock.Hash(), keyblock.NumberU64(), g.Difficulty)
 	rawdb.WriteKeyBlock(db, keyblock)

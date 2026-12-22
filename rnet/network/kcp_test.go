@@ -423,8 +423,10 @@ func TestQUICSharedBulkBudget(t *testing.T) {
 	a := newQUICTestNode(t, "chain", nil)
 	b := newQUICTestNode(t, "chain", nil)
 	c := newQUICTestNode(t, "chain", nil)
-	if a.bulk.Limit() != 22_500_000 || a.bulk.Burst() != bulkChunk {
-		t.Fatal("expected 180 Mbps shared payload budget")
+	const wantBytesPerSecond = 500_000_000 / 8
+	const relayChunk = 128 << 10
+	if a.bulk.Limit() != wantBytesPerSecond || a.bulk.Burst() != relayChunk {
+		t.Fatal("expected 500 Mbps shared payload budget")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	defer cancel()
@@ -436,8 +438,18 @@ func TestQUICSharedBulkBudget(t *testing.T) {
 	s, _ := a.connect(ctx, b.id.Address, nil)
 	// A large frame tagged as a normal proposal must still use the bulk lane.
 	proof := &quicTestMessage{uint32(QUICProposal), bytes.Repeat([]byte{0xab}, 4<<20)}
-	done := make(chan error, 2)
+	done := make(chan error, 3)
 	start := time.Now()
+	// A concurrent cyproof/1 relay reserves another 4 MiB from this node.
+	go func() {
+		for i := 0; i < len(proof.Data); i += relayChunk {
+			if err := a.WaitBulk(ctx, relayChunk); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
 	for _, n := range []*quicTestNode{b, c} {
 		go func() { done <- a.Send(ctx, n.id.Address, proof) }()
 	}
@@ -458,7 +470,7 @@ func TestQUICSharedBulkBudget(t *testing.T) {
 	if s.lanes[QUICBulk].queued.Load() == 0 {
 		t.Fatal("vote waited behind outgoing bulk")
 	}
-	for range 2 {
+	for range 3 {
 		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
@@ -466,11 +478,11 @@ func TestQUICSharedBulkBudget(t *testing.T) {
 	b.expect(t, QUICProposal, proof.Data)
 	c.expect(t, QUICProposal, proof.Data)
 	d := time.Since(start)
-	floor := time.Second * time.Duration(2*len(proof.Data)-bulkChunk) / 22_500_000
+	floor := time.Second * time.Duration(3*len(proof.Data)-relayChunk) / wantBytesPerSecond
 	if d < floor {
 		t.Fatalf("per-node bulk budget exceeded: elapsed %v min %v", d, floor)
 	}
-	t.Logf("vote %v; two 4 MiB payloads shared one 180 Mbps limiter for %v", delay, d)
+	t.Logf("vote %v; two QUIC sends and one relay shared 500 Mbps for %v", delay, d)
 }
 
 func TestQUICCancelStream(t *testing.T) {
@@ -505,6 +517,61 @@ func TestQUICCancelStream(t *testing.T) {
 		}
 		b.expect(t, lane, []byte("next"))
 	}
+}
+
+// A stream reset and its replacement can arrive before the previous
+// delivery callback returns. Control traffic must remain independent.
+func TestQUICBulkStreamHandoff(t *testing.T) {
+	a := newQUICTestNode(t, "chain", nil)
+	entered, release := make(chan struct{}), make(chan struct{})
+	b := newQUICTestNode(t, "chain", func(p *QUICPolicy) {
+		deliver := p.Deliver
+		p.Deliver = func(id QUICIdentity, msg Message) {
+			if bytes.Equal(msg.(*quicTestMessage).Data, []byte("first")) {
+				close(entered)
+				<-release
+				return
+			}
+			deliver(id, msg)
+		}
+	})
+	resume := sync.OnceFunc(func() { close(release) })
+	defer resume()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	s, err := a.connect(ctx, b.id.Address, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	send := func(lane QUICLane, body string) {
+		t.Helper()
+		if err := a.Send(ctx, b.id.Address, &quicTestMessage{uint32(lane), []byte(body)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send(QUICBulk, "first")
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("first frame not delivered")
+	}
+	// Reset exactly as sendFrame does on a partial write. No other sender
+	// uses this connection while we replace the stream.
+	writer := &s.lanes[QUICBulk]
+	writer.stream.CancelWrite(1)
+	writer.stream = nil
+	send(QUICBulk, "next")
+	send(QUICControl, "vote")
+	b.expect(t, QUICControl, []byte("vote"))
+	select {
+	case <-writer.stream.Context().Done():
+		t.Fatal("receiver rejected the replacement stream")
+	case <-time.After(100 * time.Millisecond):
+	}
+	resume()
+	b.expect(t, QUICBulk, []byte("next"))
+	send(QUICBulk, "last")
+	b.expect(t, QUICBulk, []byte("last"))
 }
 
 func TestQUICRejectDowngrade(t *testing.T) {

@@ -198,6 +198,7 @@ var (
 
 	reconfigFlags = []cli.Flag{
 		utils.RnetPortFlag,
+		utils.RnetPeersFlag,
 		utils.EnabledTPSFlag,
 	}
 

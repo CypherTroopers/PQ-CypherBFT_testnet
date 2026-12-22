@@ -25,6 +25,17 @@ func Address(public []byte) common.Address {
 	return common.BytesToAddress(digest[:])
 }
 
+// ValidPayout excludes the empty address and the validator's own PQ identifier.
+// A 20-byte address by itself cannot prove control of an EVM account.
+func ValidPayout(signer, payout common.Address) bool {
+	return payout != (common.Address{}) && payout != signer
+}
+
+// ValidRewardAddress checks the public roster and PoW candidate encoding.
+func ValidRewardAddress(public, payout string) bool {
+	return common.IsHexAddress(payout) && ValidPayout(Address(common.Hex2Bytes(public)), common.HexToAddress(payout))
+}
+
 // Store a version, random salt and AES-GCM sealed seed. Bind the wallet
 // address and version to the ciphertext. No key material enters eth.accounts.
 const walletVersion = "CPH-PQ-1"

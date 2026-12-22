@@ -23,18 +23,27 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/hmac"
+	"crypto/mldsa"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash"
 	"io"
 	"io/ioutil"
+	"math/big"
 	mrand "math/rand"
 	"net"
+	"net/url"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/common/bitutil"
 	"github.com/cypherium/cypher/crypto"
 	"github.com/cypherium/cypher/crypto/ecies"
@@ -77,15 +86,20 @@ var errPlainMessageTooLarge = errors.New("message length >= 16MB")
 // rlpx is the transport protocol used by actual (non-test) connections.
 // It wraps the frame encoder with locks and read/write deadlines.
 type rlpx struct {
-	fd net.Conn
+	fd     net.Conn
+	hybrid *rlpxTLS
 
 	rmu, wmu sync.Mutex
 	rw       *rlpxFrameRW
 }
 
 func newRLPX(fd net.Conn) transport {
+	return newRLPXTransport(fd, nil)
+}
+
+func newRLPXTransport(fd net.Conn, hybrid *rlpxTLS) *rlpx {
 	fd.SetDeadline(time.Now().Add(handshakeTimeout))
-	return &rlpx{fd: fd}
+	return &rlpx{fd: fd, hybrid: hybrid}
 }
 
 func (t *rlpx) ReadMsg() (Msg, error) {
@@ -180,18 +194,175 @@ func (t *rlpx) doEncHandshake(prv *ecdsa.PrivateKey, dial *ecdsa.PublicKey) (*ec
 		sec secrets
 		err error
 	)
+	// The handshake deadline and close still belong to the underlying socket.
+	// All RLPx traffic, including the first auth packet, uses the same stream.
+	wire := t.fd
+	var tlsID *ecdsa.PublicKey
+	if t.hybrid != nil {
+		wire, tlsID, err = t.hybrid.handshake(t.fd, prv, dial)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if dial == nil {
-		sec, err = receiverEncHandshake(t.fd, prv)
+		sec, err = receiverEncHandshake(wire, prv)
 	} else {
-		sec, err = initiatorEncHandshake(t.fd, prv, dial)
+		sec, err = initiatorEncHandshake(wire, prv, dial)
 	}
 	if err != nil {
 		return nil, err
 	}
+	remote := sec.Remote.ExportECDSA()
+	if tlsID != nil && !tlsID.Equal(remote) {
+		return nil, DiscUnexpectedIdentity
+	}
 	t.wmu.Lock()
-	t.rw = newRLPXFrameRW(t.fd, sec)
+	t.rw = newRLPXFrameRW(wire, sec)
 	t.wmu.Unlock()
-	return sec.Remote.ExportECDSA(), nil
+	return remote, nil
+}
+
+// Hybrid TLS for the RLPx handshake and subsequent frames.
+const (
+	rlpxALPN         = "cypherium-rlpx/1"
+	rlpxBindingURI   = "cypherium:rlpx:"
+	rlpxCertLifetime = 24 * time.Hour
+)
+
+// RequireHybridRLPX applies to every inbound and outbound TCP peer, including
+// static and trusted peers. Discovery and legacy chains retain their wire format.
+func (srv *Server) RequireHybridRLPX(genesis common.Hash) error {
+	srv.lock.Lock()
+	defer srv.lock.Unlock()
+	if srv.running || srv.newTransport != nil || genesis == (common.Hash{}) {
+		return errors.New("cannot configure hybrid RLPx transport")
+	}
+	profile := &rlpxTLS{genesis: genesis}
+	srv.newTransport = func(fd net.Conn) transport { return newRLPXTransport(fd, profile) }
+	return nil
+}
+
+// One short-lived ML-DSA transport certificate per server. The enode key
+// delegates to this certificate and never becomes the TLS private key.
+type rlpxTLS struct {
+	genesis common.Hash
+	mu      sync.Mutex
+	cert    *tls.Certificate
+}
+
+func (p *rlpxTLS) binding(pub *mldsa.PublicKey, from, until time.Time) []byte {
+	var times [16]byte
+	binary.BigEndian.PutUint64(times[:8], uint64(from.Unix()))
+	binary.BigEndian.PutUint64(times[8:], uint64(until.Unix()))
+	return crypto.Keccak256([]byte(rlpxALPN), p.genesis[:], pub.Bytes(), times[:])
+}
+
+func (p *rlpxTLS) certificate(node *ecdsa.PrivateKey) (*tls.Certificate, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now().UTC().Truncate(time.Second)
+	if p.cert != nil && now.Add(time.Minute).Before(p.cert.Leaf.NotAfter) && !now.Before(p.cert.Leaf.NotBefore) {
+		return p.cert, nil
+	}
+	key, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		return nil, err
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return nil, err
+	}
+	leaf := &x509.Certificate{
+		SerialNumber: serial, NotBefore: now.Add(-time.Minute), NotAfter: now.Add(rlpxCertLifetime),
+		KeyUsage:    x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	}
+	sig, err := crypto.Sign(p.binding(key.PublicKey(), leaf.NotBefore, leaf.NotAfter), node)
+	if err != nil {
+		return nil, err
+	}
+	leaf.URIs = []*url.URL{{Scheme: "cypherium", Opaque: "rlpx:" + base64.RawURLEncoding.EncodeToString(sig)}}
+	der, err := x509.CreateCertificate(rand.Reader, leaf, leaf, key.PublicKey(), key)
+	if err != nil {
+		return nil, err
+	}
+	parsed, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, err
+	}
+	p.cert = &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: parsed}
+	return p.cert, nil
+}
+
+// VerifyConnection replaces Web PKI verification. The returned enode must
+// also authenticate inside RLPx, even on an inbound connection.
+func (p *rlpxTLS) verify(st tls.ConnectionState, dial *ecdsa.PublicKey) (*ecdsa.PublicKey, error) {
+	if st.Version != tls.VersionTLS13 || st.CurveID != tls.X25519MLKEM768 || st.DidResume ||
+		st.NegotiatedProtocol != rlpxALPN || len(st.PeerCertificates) != 1 {
+		return nil, errors.New("hybrid RLPx requires a fresh X25519MLKEM768 TLS 1.3 exchange")
+	}
+	leaf := st.PeerCertificates[0]
+	now := time.Now()
+	usage := x509.ExtKeyUsageClientAuth
+	if dial != nil {
+		usage = x509.ExtKeyUsageServerAuth
+	}
+	if leaf == nil || !slices.Contains(leaf.ExtKeyUsage, usage) || len(leaf.URIs) != 1 || leaf.IsCA || leaf.KeyUsage != x509.KeyUsageDigitalSignature ||
+		len(leaf.UnhandledCriticalExtensions) != 0 || leaf.SignatureAlgorithm != x509.MLDSA44 ||
+		now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) || leaf.NotAfter.Sub(leaf.NotBefore) > rlpxCertLifetime+time.Minute {
+		return nil, DiscInvalidIdentity
+	}
+	pub, ok := leaf.PublicKey.(*mldsa.PublicKey)
+	if !ok || pub.Parameters() != mldsa.MLDSA44() || leaf.CheckSignature(leaf.SignatureAlgorithm, leaf.RawTBSCertificate, leaf.Signature) != nil {
+		return nil, DiscInvalidIdentity
+	}
+	encoded, ok := strings.CutPrefix(leaf.URIs[0].String(), rlpxBindingURI)
+	if !ok || len(encoded) != base64.RawURLEncoding.EncodedLen(crypto.SignatureLength) {
+		return nil, DiscInvalidIdentity
+	}
+	sig, err := base64.RawURLEncoding.Strict().DecodeString(encoded)
+	if err != nil || len(sig) != crypto.SignatureLength {
+		return nil, DiscInvalidIdentity
+	}
+	id, err := crypto.SigToPub(p.binding(pub, leaf.NotBefore, leaf.NotAfter), sig)
+	if err != nil || (dial != nil && !id.Equal(dial)) {
+		return nil, DiscUnexpectedIdentity
+	}
+	return id, nil
+}
+
+func (p *rlpxTLS) handshake(fd net.Conn, node *ecdsa.PrivateKey, dial *ecdsa.PublicKey) (net.Conn, *ecdsa.PublicKey, error) {
+	cert, err := p.certificate(node)
+	if err != nil {
+		return nil, nil, err
+	}
+	var peer *ecdsa.PublicKey
+	cfg := &tls.Config{
+		MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13,
+		NextProtos: []string{rlpxALPN}, CurvePreferences: []tls.CurveID{tls.X25519MLKEM768},
+		Certificates: []tls.Certificate{*cert}, SessionTicketsDisabled: true,
+		VerifyConnection: func(st tls.ConnectionState) error {
+			id, err := p.verify(st, dial)
+			peer = id
+			return err
+		},
+	}
+	var conn *tls.Conn
+	if dial == nil {
+		cfg.ClientAuth = tls.RequireAnyClientCert
+		conn = tls.Server(fd, cfg)
+	} else {
+		// Pin the peer's enode delegation in VerifyConnection, not a DNS name.
+		cfg.InsecureSkipVerify = true
+		conn = tls.Client(fd, cfg)
+	}
+	if err := conn.Handshake(); err != nil {
+		return nil, nil, err
+	}
+	if peer == nil {
+		return nil, nil, DiscInvalidIdentity
+	}
+	return conn, peer, nil
 }
 
 // encHandshake contains the state of the encryption handshake.

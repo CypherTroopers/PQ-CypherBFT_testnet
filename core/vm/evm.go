@@ -149,6 +149,11 @@ type EVM struct {
 // NewEVM returns a new EVM. The returned EVM is not thread safe and should
 // only ever be used *once*.
 func NewEVM(ctx Context, statedb StateDB, chainConfig *params.ChainConfig, vmConfig Config) *EVM {
+	// All block execution, prefetch, replay and simulation paths enter here
+	// with the raw transaction header. Keep the header and its hash intact.
+	if chainConfig.TxTimeMillis && ctx.Time != nil {
+		ctx.Time = new(big.Int).SetUint64(chainConfig.TimestampSeconds(ctx.Time.Uint64()))
+	}
 	evm := &EVM{
 		Context:      ctx,
 		StateDB:      statedb,

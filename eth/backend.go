@@ -27,6 +27,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cypherium/cypher/PQ"
 	"github.com/cypherium/cypher/accounts"
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/common/hexutil"
@@ -138,14 +139,18 @@ func New(stack *node.Node, config *Config) (*Ethereum, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, _, err := core.SetupGenesisKeyBlock(chainDb, config.GenesisKey); err != nil {
-		return nil, err
-	}
-	chainConfig, genesisHash, err := core.SetupGenesisBlock(chainDb, config.Genesis)
+	chainConfig, genesisHash, err := core.SetupGenesisBlocks(chainDb, config.GenesisKey, config.Genesis)
 	if err != nil {
 		return nil, err
 	}
 	log.Info("Initialised chain configuration", "config", chainConfig)
+	if chainConfig.PQFromGenesis() {
+		// Select the transport from the authenticated genesis, before the
+		// server starts accepting or dialing peers. No CLI downgrade.
+		if err := stack.Server().RequireHybridRLPX(genesisHash); err != nil {
+			return nil, err
+		}
+	}
 	chainConfig.RnetPort = config.RnetPort
 	chainConfig.EnabledTPS = config.EnableTPS
 
@@ -156,7 +161,9 @@ func New(stack *node.Node, config *Config) (*Ethereum, error) {
 		extIP = net.ParseIP(p2pnat.GetExternalIp())
 	}
 
-	log.Info("extIP address", "IP", extIP.String())
+	if !chainConfig.PQFromGenesis() {
+		log.Info("extIP address", "IP", extIP.String())
+	}
 
 	eth := &Ethereum{
 		config:                          config,
@@ -265,7 +272,7 @@ func New(stack *node.Node, config *Config) (*Ethereum, error) {
 	stack.RegisterProtocols(eth.Protocols())
 	stack.RegisterLifecycle(eth)
 
-	eth.reconfig, err = reconfig.New(stack, chainConfig, eth)
+	eth.reconfig, err = reconfig.New(stack, chainConfig, eth, config.RnetPeers...)
 	if err != nil {
 		return nil, fmt.Errorf("initialize CypherBFT: %w", err)
 	}
@@ -457,9 +464,12 @@ func (s *Ethereum) shouldPreserve(block *types.Block) bool {
 }
 
 // SetEtherbase sets the mining reward address.
-func (s *Ethereum) SetEtherbase(etherbase common.Address) {
+func (s *Ethereum) SetEtherbase(etherbase common.Address) bool {
 	s.miningMu.Lock()
 	defer s.miningMu.Unlock()
+	if s.keyBlockChain.Config().PQFromGenesis() && !pq.ValidPayout(pq.Address(s.miner.GetPubKey()), etherbase) {
+		return false
+	}
 	s.lock.Lock()
 	s.etherbase = etherbase
 	s.lock.Unlock()
@@ -467,6 +477,7 @@ func (s *Ethereum) SetEtherbase(etherbase common.Address) {
 	s.miner.SetCoinbase(etherbase)
 
 	bftview.SetServerCoinBase(etherbase)
+	return true
 }
 
 /*
@@ -703,8 +714,7 @@ func (s *Ethereum) StartMining(local bool, eb common.Address, pubKey []byte) err
 			s.miner.Stop()
 			return errors.New("mining worker did not start")
 		}
-		// Both the proposer and the worker start with the mining account.
-		// Publish that same address to eth_coinbase on each successful start.
+		// Publish the same payout used by the proposer and the first seal.
 		s.lock.Lock()
 		s.etherbase = eb
 		s.lock.Unlock()

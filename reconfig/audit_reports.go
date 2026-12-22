@@ -108,7 +108,7 @@ func (a *auditReports) valid(set *reportSet, report *signedAudit) bool {
 // Reconstruct the public inputs independently, also when reloading from disk.
 // Block.Hash omits SignInfo, so a cache hit must still match the exact QC.
 func (a *auditReports) load(height uint64, hash common.Hash, create bool) *reportSet {
-	if a.closed || !a.net.kbc.Config().PQConsensusActive(height, false) || height > a.net.kbc.CurrentBlockN() {
+	if a.closed || height == 0 || !a.net.kbc.Config().PQConsensusActive(height, false) || height > a.net.kbc.CurrentBlockN() {
 		return nil
 	}
 	key := a.net.kbc.GetBlockByNumber(height)
@@ -257,6 +257,10 @@ func (a *auditReports) accept(report *signedAudit, from *auditPeer) bool {
 		return false
 	}
 	set.reports[r.Seat] = report
+	if a.net.audit != nil && a.net.audit.proofs != nil && r.Height == a.net.kbc.CurrentBlockN() &&
+		len(set.reports) >= hotstuff.CalcThreshold(len(set.keys)) {
+		a.net.audit.proofs.notify()
+	}
 	for p := range a.peers {
 		if p != from {
 			p.enqueue(report)
@@ -291,6 +295,9 @@ type auditProofSummary struct {
 // Missing observations do not imply that nobody checked the statement.
 func (a *qcAuditor) statusAt(key *types.KeyBlock) (*QCAuditStatus, *int) {
 	local := a.snapshot()
+	if a.proofs != nil && key != nil && (local == nil || local.KeyHash != key.Hash() || local.State == "stopped") {
+		local = a.proofs.snapshot(key.Hash())
+	}
 	reports := a.reports
 	if reports == nil || key == nil {
 		return local, nil
@@ -420,10 +427,10 @@ func (a *auditReports) requests(cursor *uint64) []reportRequest {
 	}
 	head := a.net.kbc.CurrentBlockN()
 	cfg := a.net.kbc.Config()
-	if !cfg.PQConsensusActive(head, false) {
+	first := cfg.FirstPQKeyBlock()
+	if first == 0 || head < first {
 		return nil
 	}
-	first := cfg.PQRegistrationEndKeyHeight.Uint64() + 1
 	if *cursor < first || *cursor >= head {
 		*cursor = head - 1
 	}
@@ -450,7 +457,9 @@ func (a *auditReports) requests(cursor *uint64) []reportRequest {
 			queries = append(queries, q)
 		}
 	}
-	*cursor--
+	if *cursor > 0 {
+		*cursor--
+	}
 	return queries
 }
 
@@ -553,4 +562,374 @@ func (a *auditReports) runPeer(rw p2p.MsgReadWriter) error {
 			a.accept(&report, p)
 		}
 	}
+}
+
+// cyproof/1 exchanges public proofs separately from ETH, signed cyaudit
+// reports and committee RNet. Peers never need a validator's endpoint.
+const (
+	proofAnnounce = iota
+	proofRequest
+	proofChunk
+	proofChunkSize   = 128 << 10
+	proofHeaderLimit = 256
+	proofInterval    = 5 * time.Second
+	proofTimeout     = time.Minute
+)
+
+type proofRef struct {
+	Height                                uint64
+	KeyHash, BlockHash, Statement, Digest common.Hash
+	Size                                  uint32
+}
+
+func proofReference(f qcAuditFrame, proof []byte) proofRef {
+	return proofRef{f.Height, f.KeyHash, f.BlockHash, f.Statement, sha3.Sum256(proof), uint32(len(proof))}
+}
+
+func (r proofRef) matches(f qcAuditFrame) bool {
+	return r.Height != 0 && r.Height == f.Height && r.KeyHash == f.KeyHash &&
+		r.BlockHash == f.BlockHash && r.Statement == f.Statement &&
+		r.Size > 0 && r.Size <= pq.MaxAuditProof && r.Digest != (common.Hash{})
+}
+
+type proofPart struct {
+	Digest common.Hash
+	Offset uint32
+	Data   []byte
+}
+
+type proofBody struct {
+	ref  proofRef
+	data []byte
+}
+
+type proofPeer struct {
+	announce    chan struct{}
+	pull, serve chan proofRef
+	retry       time.Time // protected by proofExchange.mu
+}
+
+func (p *proofPeer) notify() {
+	select {
+	case p.announce <- struct{}{}:
+	default:
+	}
+}
+
+// Only one requested proof may be assembled or awaiting verification,
+// irrespective of the number of connected peers. Only verified bytes are
+// served. All other peers see a short announcement until they request them.
+type proofExchange struct {
+	head     func() common.Hash
+	ctx      context.Context
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
+	changed  chan struct{}
+	waitBulk func(context.Context, int) error
+	ready    chan *proofBody
+
+	mu       sync.Mutex
+	peers    map[*proofPeer]struct{}
+	want     proofRef
+	canPull  bool
+	status   QCAuditStatus
+	verified *proofBody
+	from     *proofPeer
+	pending  *proofBody
+	expires  time.Time
+	retry    time.Time
+}
+
+func newProofExchange(head func() common.Hash, waitBulk func(context.Context, int) error) *proofExchange {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &proofExchange{
+		head: head, ctx: ctx, cancel: cancel,
+		changed: make(chan struct{}, 1), peers: make(map[*proofPeer]struct{}),
+		ready: make(chan *proofBody, 1), waitBulk: waitBulk,
+	}
+}
+
+func (x *proofExchange) notify() {
+	select {
+	case x.changed <- struct{}{}:
+	default:
+	}
+}
+
+// Caller holds mu. There is only one pending body, including a queued one.
+func (x *proofExchange) resetPending() {
+	x.pending, x.from = nil, nil
+	select {
+	case <-x.ready:
+	default:
+	}
+}
+
+// Only the local chain and authenticated reports can set this target.
+// Quorum can arrive either before or after the committee's QUIC proof.
+func (x *proofExchange) update(want proofRef, canPull bool) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	head := x.head()
+	if want.KeyHash != head {
+		want, canPull = proofRef{}, false
+	}
+	if now := time.Now(); x.from != nil && !now.Before(x.expires) {
+		x.drop(now)
+	}
+	if x.verified != nil && (x.verified.ref.KeyHash != head || (want.Height != 0 && x.verified.ref != want)) {
+		x.verified = nil
+	}
+	if x.want == want && x.canPull == canPull {
+		return
+	}
+	if x.want != want || x.status.State == "receiving" {
+		x.status = QCAuditStatus{}
+	}
+	x.want, x.canPull = want, canPull
+	x.resetPending()
+	x.retry = time.Time{}
+	if x.verified != nil && x.verified.ref == want {
+		for peer := range x.peers {
+			peer.notify()
+		}
+	}
+}
+
+// Called only after local verification and a canonical QC recheck. Committee
+// members may finish before a decision. A Common node must still be waiting
+// for the exact body it requested when the verifier returns.
+func (x *proofExchange) checked(b *proofBody) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.ctx.Err() != nil || x.head() != b.ref.KeyHash {
+		return
+	}
+	if b == x.pending {
+		x.status.State = "verified"
+		x.status.Bytes = len(b.data)
+	} else if x.want.KeyHash == b.ref.KeyHash && x.want != b.ref {
+		return
+	}
+	x.verified = b
+	if x.want == b.ref {
+		x.resetPending()
+		for peer := range x.peers {
+			peer.notify()
+		}
+	}
+}
+
+func (x *proofExchange) current() *proofBody {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.ctx.Err() != nil || x.verified == nil || x.want.Height == 0 || x.verified.ref != x.want || x.head() != x.want.KeyHash {
+		return nil
+	}
+	return x.verified
+}
+
+// Release a partial transfer without punishing other suppliers. Caller holds mu.
+func (x *proofExchange) drop(now time.Time) {
+	x.from.retry = now.Add(2 * proofInterval)
+	x.pending, x.from = nil, nil
+	x.status.State = "failed"
+	x.status.Rejected++
+}
+
+// A dropped request, slow peer or corrupt response cannot reserve the
+// download indefinitely. An announcement alone never starts a verifier.
+func (x *proofExchange) request(p *proofPeer, r proofRef, now time.Time) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.ctx.Err() != nil || !x.canPull || x.verified != nil || r != x.want || r.Height == 0 ||
+		r.Size == 0 || r.Size > pq.MaxAuditProof || x.head() != r.KeyHash || now.Before(x.retry) {
+		return
+	}
+	if x.pending != nil {
+		if x.from == nil || now.Before(x.expires) {
+			return
+		}
+		x.drop(now)
+	}
+	if now.Before(p.retry) {
+		return
+	}
+	select {
+	case p.pull <- r:
+		x.pending = &proofBody{ref: r}
+		x.status = QCAuditStatus{
+			Height: r.Height, KeyHash: r.KeyHash, BlockHash: r.BlockHash, Statement: r.Statement,
+			State: "receiving", Source: "p2p", Rejected: x.status.Rejected,
+		}
+		x.from, x.expires = p, now.Add(proofTimeout)
+	default:
+	}
+}
+
+func (x *proofExchange) receive(p *proofPeer, part *proofPart, now time.Time) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	b := x.pending
+	if x.ctx.Err() != nil || b == nil || x.from != p || b.ref.Digest != part.Digest {
+		return
+	}
+	remaining := int(b.ref.Size) - len(b.data)
+	if !now.Before(x.expires) || int(part.Offset) != len(b.data) || len(part.Data) != min(remaining, proofChunkSize) {
+		x.drop(now)
+		return
+	}
+	if b.data == nil {
+		b.data = make([]byte, 0, b.ref.Size)
+	}
+	b.data = append(b.data, part.Data...)
+	if len(b.data) == int(b.ref.Size) {
+		p.retry = now.Add(2 * proofInterval)
+		x.from = nil
+		x.ready <- b // One slot, reserved until reject, checked or resetPending.
+	}
+}
+
+func (x *proofExchange) reject(b *proofBody, retry time.Time) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.pending == b {
+		x.pending = nil
+		x.retry = retry
+		x.status.State = "failed"
+		x.status.Rejected++
+	}
+}
+
+func (x *proofExchange) protocol(existing []p2p.Protocol) p2p.Protocol {
+	return p2p.Protocol{Name: "cyproof", Version: 1, Length: 3, Run: func(peer *p2p.Peer, rw p2p.MsgReadWriter) error {
+		for _, cap := range peer.Caps() {
+			for _, p := range existing {
+				if p.Name == "eth" && cap.Name == p.Name && cap.Version == p.Version {
+					return x.runPeer(rw)
+				}
+			}
+		}
+		return p2p.DiscUselessPeer
+	}}
+}
+
+func (x *proofExchange) writePeer(ctx context.Context, p *proofPeer, rw p2p.MsgWriter) {
+	ticker := time.NewTicker(proofInterval)
+	defer ticker.Stop()
+	p.notify()
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			p.notify() // Missed announcement or a peer that synced late.
+		case <-p.announce:
+			if b := x.current(); b != nil && p2p.Send(rw, proofAnnounce, b.ref) != nil {
+				return
+			}
+		case r := <-p.pull:
+			if p2p.Send(rw, proofRequest, r) != nil {
+				return
+			}
+		case r := <-p.serve:
+			b := x.current()
+			if b == nil || b.ref != r {
+				continue
+			}
+			// Release the RLPx writer between chunks so that ETH and small
+			// verification reports are not queued behind an entire proof.
+			for i := 0; i < len(b.data); i += proofChunkSize {
+				data := b.data[i:min(i+proofChunkSize, len(b.data))]
+				if x.waitBulk(ctx, len(data)) != nil {
+					return
+				}
+				if x.current() != b {
+					break
+				}
+				if p2p.Send(rw, proofChunk, proofPart{r.Digest, uint32(i), data}) != nil {
+					return
+				}
+			}
+		}
+	}
+}
+
+func (x *proofExchange) runPeer(rw p2p.MsgReadWriter) error {
+	p := &proofPeer{announce: make(chan struct{}, 1), pull: make(chan proofRef, 1), serve: make(chan proofRef, 1)}
+	x.mu.Lock()
+	if x.ctx.Err() != nil {
+		x.mu.Unlock()
+		return io.EOF
+	}
+	x.peers[p] = struct{}{}
+	x.mu.Unlock()
+	ctx, cancel := context.WithCancel(x.ctx)
+	defer func() {
+		cancel()
+		x.mu.Lock()
+		delete(x.peers, p)
+		if x.from == p {
+			x.drop(time.Now())
+		}
+		x.mu.Unlock()
+	}()
+	go x.writePeer(ctx, p, rw)
+	offers := rate.NewLimiter(1, 4)
+	requests := rate.NewLimiter(rate.Every(2*proofInterval), 1)
+	for ctx.Err() == nil {
+		msg, err := rw.ReadMsg()
+		if err != nil {
+			return err
+		}
+		if msg.Code > proofChunk || msg.Size == 0 || msg.Size > proofChunkSize+proofHeaderLimit ||
+			(msg.Code != proofChunk && msg.Size > proofHeaderLimit) {
+			return errors.New("invalid proof message")
+		}
+		// Drop unsolicited chunks before allocating a second copy for decoding.
+		if msg.Code == proofChunk {
+			x.mu.Lock()
+			expected := x.from == p
+			x.mu.Unlock()
+			if !expected {
+				if err := msg.Discard(); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+		if (msg.Code == proofAnnounce && !offers.Allow()) || (msg.Code == proofRequest && !requests.Allow()) {
+			if err := msg.Discard(); err != nil {
+				return err
+			}
+			continue
+		}
+		raw := make([]byte, msg.Size)
+		if _, err := io.ReadFull(msg.Payload, raw); err != nil {
+			return err
+		}
+		if msg.Code == proofChunk {
+			var part proofPart
+			if err := rlp.DecodeBytes(raw, &part); err != nil {
+				return err
+			}
+			x.receive(p, &part, time.Now())
+			continue
+		}
+		var r proofRef
+		if err := rlp.DecodeBytes(raw, &r); err != nil {
+			return err
+		}
+		if msg.Code == proofAnnounce {
+			x.request(p, r, time.Now())
+			continue
+		}
+		if b := x.current(); b != nil && r == b.ref {
+			select {
+			case p.serve <- r:
+			default:
+			}
+		}
+	}
+	return ctx.Err()
 }

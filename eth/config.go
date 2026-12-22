@@ -193,6 +193,7 @@ type Config struct {
 	EnableMultitenancy bool
 
 	RnetPort   string
+	RnetPeers  []string `toml:"-"`
 	ExternalIp string
 	EnableTPS  bool
 }

@@ -2,6 +2,7 @@ package reconfig
 
 import (
 	"context"
+	"crypto/sha3"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,7 +16,7 @@ import (
 	"github.com/cypherium/cypher/rnet/network"
 )
 
-// The proof travels only over committee QUIC. All identifiers must match
+// Committee proofs use QUIC. All identifiers must match
 // the receiver's confirmed history before the verifier can be invoked.
 type qcAuditFrame struct {
 	Height    uint64
@@ -31,7 +32,7 @@ type auditJob struct {
 }
 
 func (n *netService) auditAt(height uint64) (*auditJob, error) {
-	if !n.kbc.Config().PQConsensusActive(height, false) || height > n.kbc.CurrentBlockN() {
+	if height == 0 || !n.kbc.Config().PQConsensusActive(height, false) || height > n.kbc.CurrentBlockN() {
 		return nil, types.ErrUnknownAncestor
 	}
 	key := n.kbc.GetBlockByNumber(height)
@@ -94,6 +95,7 @@ type QCAuditStatus struct {
 type qcAuditor struct {
 	wake    chan struct{}
 	reports *auditReports
+	proofs  *proofExchange
 
 	mu     sync.Mutex
 	status QCAuditStatus
@@ -106,6 +108,9 @@ func newQCAuditor() *qcAuditor {
 }
 
 func (a *qcAuditor) notify() {
+	if a.proofs != nil {
+		a.proofs.notify()
+	}
 	select {
 	case a.wake <- struct{}{}:
 	default:
@@ -272,6 +277,27 @@ func (n *netService) auditProof(ctx context.Context, job *auditJob, seat int, de
 	return proof, source, err
 }
 
+// A new member's signed route can arrive while the proof is being generated.
+// Resolve by the confirmed public key at send time. An unresolved seat must
+// not delay any of the other sends or fall out of the result counters.
+func (n *netService) auditAddress(ctx context.Context, member *common.Cnode) string {
+	if n.routes == nil {
+		return member.Address
+	}
+	ctx, cancel := context.WithTimeout(ctx, network.DefaultSendTimeout)
+	defer cancel()
+	for {
+		if e := n.routes.lookup(member.Public); e != nil && n.routes.validAddress(e.Address) {
+			return e.Address
+		}
+		select {
+		case <-ctx.Done():
+			return ""
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
 // Use one bulk stream per destination. QUIC applies one aggregate bandwidth
 // limiter across the streams. Never enqueue proofs with votes or on KCP.
 func (n *netService) distributeAudit(ctx context.Context, cm *bftview.Committee, seat int, f *qcAuditFrame) (int, int) {
@@ -286,11 +312,16 @@ func (n *netService) distributeAudit(ctx context.Context, cm *bftview.Committee,
 		if i == seat || pq.Inactive(m.Public) {
 			continue
 		}
-		addr := m.Address
 		wg.Go(func() {
+			addr := n.auditAddress(ctx, m)
+			if addr == "" || n.kbc.CurrentBlock().Hash() != f.KeyHash {
+				failed.Add(1)
+				log.Debug("QC audit destination unavailable", "height", f.Height, "seat", i)
+				return
+			}
 			if err := n.sendQUIC(ctx, addr, f); err != nil {
 				failed.Add(1)
-				log.Debug("QC audit distribution failed", "height", f.Height, "peer", addr, "err", err)
+				log.Debug("QC audit distribution failed", "height", f.Height, "seat", i, "err", err)
 				return
 			}
 			sent.Add(1)
@@ -355,6 +386,10 @@ func (n *netService) auditKey(ctx context.Context, key *types.KeyBlock, local ne
 			log.Info("zk-STARK proof distributed", "peers", sent, "height", h, "source", source, "failed", failed)
 		}
 	}
+	// Keep the verified bytes private until the same proof has a quorum.
+	if x := n.audit.proofs; x != nil && ctx.Err() == nil && n.kbc.CurrentBlock().Hash() == hash {
+		x.checked(&proofBody{ref: proofReference(job.frame, proof), data: proof})
+	}
 	// Report persistence and relaying must not delay the committee's proof.
 	if reports := n.audit.reports; reports != nil && ctx.Err() == nil {
 		reports.publish(job.frame, seat, proof)
@@ -364,7 +399,7 @@ func (n *netService) auditKey(ctx context.Context, key *types.KeyBlock, local ne
 
 func (n *netService) auditLoop(ctx context.Context) {
 	a := n.audit
-	first := n.kbc.Config().PQRegistrationEndKeyHeight.Uint64() + 1
+	first := n.kbc.Config().FirstPQKeyBlock()
 	// On startup audit the current key. During a run walk every new
 	// canonical key even when several insert notifications coalesce.
 	next := max(first, n.kbc.CurrentBlockN())
@@ -412,4 +447,111 @@ func (n *netService) auditLoop(ctx context.Context) {
 			next++
 		}
 	}
+}
+
+// Every entry in reportSet has already passed the signature, canonical QC
+// and historical seat checks in valid. Distinct proofs for the same statement
+// are independent candidates. A seat contributes to at most one candidate.
+func (s *reportSet) acceptedProof() proofRef {
+	threshold := hotstuff.CalcThreshold(len(s.keys))
+	if len(s.reports) < threshold {
+		return proofRef{}
+	}
+	votes := make(map[proofRef]int)
+	for _, m := range s.reports {
+		v := m.Result
+		r := proofRef{v.Height, v.KeyHash, v.BlockHash, v.Statement, v.ProofHash, v.ProofBytes}
+		votes[r]++
+		if votes[r] >= threshold {
+			return r
+		}
+	}
+	return proofRef{}
+}
+
+func (a *auditReports) approved(key *types.KeyBlock) proofRef {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	set := a.load(key.NumberU64(), key.Hash(), false)
+	if set == nil {
+		return proofRef{}
+	}
+	return set.acceptedProof()
+}
+
+func (x *proofExchange) snapshot(hash common.Hash) *QCAuditStatus {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.status.Height == 0 || x.status.KeyHash != hash || x.status.Statement != x.want.Statement {
+		return nil
+	}
+	local := x.status
+	return &local
+}
+
+// Active validators keep the committee-only QUIC path and its original
+// recovery schedule. Neither mining nor a private key is needed to verify.
+func (n *netService) commonObserver(key *types.KeyBlock) bool {
+	public := n.quicIdentity().Public
+	if public == "" {
+		return true
+	}
+	cm := bftview.LoadMember(key.NumberU64(), key.Hash(), false)
+	if cm == nil {
+		return false
+	}
+	member, _ := cm.Get(public, bftview.PublicKey)
+	return member == nil
+}
+
+// Only the current confirmed key has a live proof transfer. Signed historical
+// reports continue to use cyaudit. A periodic refresh also handles late sync,
+// reconnects and changes of local role without blocking the insertion callback.
+func (x *proofExchange) run(n *netService) {
+	ticker := time.NewTicker(proofInterval)
+	defer ticker.Stop()
+	for x.ctx.Err() == nil {
+		head := n.kbc.CurrentBlock()
+		r := n.audit.reports.approved(head)
+		x.update(r, r.Height != 0 && n.commonObserver(head))
+		select {
+		case <-x.ctx.Done():
+			return
+		case <-ticker.C:
+		case <-x.changed:
+		case b := <-x.ready:
+			x.verify(n, b)
+		}
+	}
+}
+
+// A quorum authorizes downloading an artifact, never skipping verification.
+// Verify the actual local transaction envelope, signer mask and signatures
+// before running qc. A Common node never signs a report or generates a proof.
+func (x *proofExchange) verify(n *netService, b *proofBody) {
+	r := b.ref
+	head := n.kbc.CurrentBlock()
+	if head.Hash() != r.KeyHash || !n.commonObserver(head) || n.audit.reports.approved(head) != r ||
+		len(b.data) != int(r.Size) || sha3.Sum256(b.data) != r.Digest {
+		x.reject(b, time.Now().Add(proofInterval))
+		return
+	}
+	job, err := n.auditAt(r.Height)
+	if err != nil || !r.matches(job.frame) {
+		x.reject(b, time.Now().Add(proofInterval))
+		return
+	}
+	if err = job.audit.Verify(x.ctx, b.data); err != nil {
+		if x.ctx.Err() == nil {
+			log.Warn("Could not verify public QC proof", "height", r.Height, "err", err)
+		}
+		x.reject(b, time.Now().Add(time.Minute))
+		return
+	}
+	if n.kbc.CurrentBlock().Hash() != r.KeyHash || !n.commonObserver(head) || !n.canonicalAudit(job) || n.audit.reports.approved(head) != r {
+		x.reject(b, time.Now().Add(proofInterval))
+		return
+	}
+	x.checked(b)
+	log.Info("Verified zkSTARK QC", "height", r.Height, "source", "p2p", "bytes", len(b.data))
 }

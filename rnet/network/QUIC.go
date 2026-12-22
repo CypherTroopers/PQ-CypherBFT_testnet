@@ -10,7 +10,6 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"errors"
-	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -33,7 +32,7 @@ func QUICAddress(address string) (*net.UDPAddr, error) {
 	endpoint, err := netip.ParseAddrPort(address)
 	if err != nil || endpoint.Port() == 0 || endpoint.Port() > 65535-params.RNetQUICPortOffset || endpoint.Addr().IsUnspecified() ||
 		endpoint.Addr().IsMulticast() || endpoint.Addr().Zone() != "" || endpoint.String() != address {
-		return nil, fmt.Errorf("invalid RNet address or QUIC port overflow: %q", address)
+		return nil, errors.New("invalid RNet address or QUIC port overflow")
 	}
 	return net.UDPAddrFromAddrPort(netip.AddrPortFrom(endpoint.Addr(), endpoint.Port()+params.RNetQUICPortOffset)), nil
 }
@@ -54,8 +53,20 @@ const (
 	// retransmission and unrelated traffic are outside this byte budget.
 	bulkThreshold      = 256 << 10
 	maxProbeSessions   = 16
-	bulkBytesPerSecond = 180_000_000 / 8
+	bulkBytesPerSecond = 500_000_000 / 8
 )
+
+// NewBulkLimiter budgets outbound payloads for a single node. A full
+// cyproof/1 chunk must fit in the bucket. QUIC still writes 8 KiB at a time.
+func NewBulkLimiter() *rate.Limiter {
+	return rate.NewLimiter(bulkBytesPerSecond, 128<<10)
+}
+
+// WaitBulk charges both committee streams and public proof relays to the
+// same bucket. Control messages and votes do not pass through it.
+func (q *QUIC) WaitBulk(ctx context.Context, size int) error {
+	return q.bulk.WaitN(ctx, size)
+}
 
 // Public identifies a validator, never a reward address. An observer without a
 // mining key may only participate in a restricted candidate reachability check.
@@ -267,7 +278,7 @@ func NewQUIC(socket net.PacketConn, policy QUICPolicy) (*QUIC, error) {
 		return nil, errors.New("incomplete RNet QUIC policy")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	q := &QUIC{policy: policy, ctx: ctx, cancel: cancel, bulk: rate.NewLimiter(bulkBytesPerSecond, bulkChunk),
+	q := &QUIC{policy: policy, ctx: ctx, cancel: cancel, bulk: NewBulkLimiter(),
 		peers: make(map[string]*quicPeer), incoming: make(map[QUICIdentity]*quic.Conn),
 		maxPeers: max(64, 2*policy.CommitteeSize+2*maxProbeSessions), probes: make(chan struct{}, maxProbeSessions)}
 	// Bound pre-authentication work, including connections that never finish TLS.
@@ -402,7 +413,10 @@ func (q *QUIC) receive(c *quic.Conn) {
 	if _, err = ack.Write([]byte{1}); err != nil || ack.Close() != nil {
 		return
 	}
-	var occupied [laneCount]atomic.Bool
+	var lanes [laneCount]chan struct{}
+	for i := range lanes {
+		lanes[i] = make(chan struct{}, 1)
+	}
 	for {
 		stream, err := c.AcceptUniStream(q.ctx)
 		if err != nil {
@@ -410,16 +424,26 @@ func (q *QUIC) receive(c *quic.Conn) {
 		}
 		q.wg.Go(func() {
 			defer stream.CancelRead(1)
-			stream.SetReadDeadline(time.Now().Add(DefaultSendTimeout))
+			deadline := time.Now().Add(DefaultSendTimeout)
+			stream.SetReadDeadline(deadline)
 			var name [1]byte
 			if _, err := io.ReadFull(stream, name[:]); err != nil {
 				return
 			}
 			lane := QUICLane(name[0])
-			if lane >= laneCount || !occupied[lane].CompareAndSwap(false, true) {
+			if lane >= laneCount {
 				return
 			}
-			defer occupied[lane].Store(false)
+			// A replacement can arrive before the previous reader observes
+			// its reset. Serialize readers per lane within the opening deadline.
+			select {
+			case lanes[lane] <- struct{}{}:
+				defer func() { <-lanes[lane] }()
+			case <-c.Context().Done():
+				return
+			case <-time.After(time.Until(deadline)):
+				return
+			}
 			q.receiveFrames(c, stream, id, lane)
 		})
 	}
@@ -769,7 +793,7 @@ func (q *QUIC) sendFrame(ctx context.Context, session *quicSession, msg Message)
 			size := len(data)
 			if lane == QUICBulk {
 				size = min(size, bulkChunk)
-				if err = q.bulk.WaitN(ctx, size); err != nil {
+				if err = q.WaitBulk(ctx, size); err != nil {
 					break
 				}
 			}
@@ -790,6 +814,20 @@ func (q *QUIC) sendFrame(ctx context.Context, session *quicSession, msg Message)
 		}
 	}
 	return err
+}
+
+// IncomingIdentities returns discovery hints only. Callers must check the
+// current roster and authenticate a return connection before using a route.
+func (q *QUIC) IncomingIdentities() []QUICIdentity {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	ids := make([]QUICIdentity, 0, len(q.incoming))
+	for id, c := range q.incoming {
+		if id.Public != "" && c.Context().Err() == nil {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 // Incoming also verifies the reverse session. An outbound TLS exchange by

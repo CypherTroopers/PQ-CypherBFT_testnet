@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"strings"
 
@@ -140,6 +141,90 @@ func (e *GenesisMismatchError) Error() string {
 	return fmt.Sprintf("database contains incompatible genesis (have %x, new %x)", e.Stored, e.New)
 }
 
+// SetupGenesisBlocks resolves the consensus rules before committing the key
+// genesis. The key header alone cannot identify Newchain: the transaction
+// genesis hash and chain ID must both match the built-in configuration.
+func SetupGenesisBlocks(db ethdb.Database, key *GenesisKey, tx *Genesis) (*params.ChainConfig, common.Hash, error) {
+	if tx != nil && key != nil {
+		if tx.Config == nil || key.Config == nil {
+			return nil, common.Hash{}, errGenesisNoConfig
+		}
+		hash := tx.ToBlock(nil).Hash()
+		cfg := tx.configOrDefault(hash)
+		if cfg.TxTimeMillis != tx.Config.TxTimeMillis || cfg.TxTimeMillis != key.Config.TxTimeMillis ||
+			(cfg.TxTimeMillis && tx.Timestamp != key.Time) {
+			return nil, hash, errors.New("inconsistent key and transaction genesis timestamps")
+		}
+		builtin := hash == params.MainnetGenesisHash && cfg.ChainID != nil && cfg.ChainID.Cmp(params.MainnetChainConfig.ChainID) == 0
+		if builtin || cfg.PQFromGenesis() || key.Config.PQFromGenesis() || tx.Config.PQFromGenesis() {
+			if tx.Number != 0 || key.Config.ChainID == nil || cfg.ChainID == nil || key.Config.ChainID.Cmp(cfg.ChainID) != 0 ||
+				!maps.Equal(key.Config.GenCommittee, cfg.GenCommittee) {
+				return nil, common.Hash{}, errors.New("inconsistent key and transaction genesis configurations")
+			}
+			// Only the matching built-in genesis can omit its PQ schedule.
+			for _, supplied := range []*params.ChainConfig{tx.Config, key.Config} {
+				if !builtin || supplied.HasPQSchedule() {
+					if err := cfg.CheckPQCompatibility(supplied, 0); err != nil {
+						return nil, common.Hash{}, err
+					}
+				}
+			}
+			if err := cfg.CheckConfigForkOrder(); err != nil {
+				return nil, common.Hash{}, err
+			}
+			if err := tx.validateConfig(); err != nil {
+				return nil, common.Hash{}, err
+			}
+			if stored := rawdb.ReadCanonicalHash(db, 0); stored != (common.Hash{}) && stored != hash {
+				return nil, hash, &GenesisMismatchError{stored, hash}
+			}
+			spec := *key
+			spec.Config = tx.configOrDefault(hash)
+			if builtin {
+				// Bind the Newchain transaction genesis to the ordered founding
+				// committee before either genesis can be written.
+				cm, err := spec.committee()
+				if err != nil {
+					return nil, hash, fmt.Errorf("key genesis: %w", err)
+				}
+				committeeHash := cm.RlpHash()
+				if tx.ExtraData != committeeHash.Hex() {
+					return nil, hash, errors.New("Newchain genesis extraData does not match the committee")
+				}
+				block := spec.ToBlock()
+				block.SetCommitteeHash(committeeHash)
+				if block.Hash() != params.MainnetKeyGenesisHash {
+					return nil, hash, &KeyGenesisMismatchError{params.MainnetKeyGenesisHash, block.Hash()}
+				}
+			}
+			key = &spec
+		}
+	}
+	kcfg, keyHash, err := SetupGenesisKeyBlock(db, key)
+	if err != nil {
+		return nil, common.Hash{}, fmt.Errorf("key genesis: %w", err)
+	}
+	cfg, hash, err := SetupGenesisBlock(db, tx)
+	if err == nil && cfg.TxTimeMillis != kcfg.TxTimeMillis {
+		return nil, hash, errors.New("inconsistent stored genesis timestamp units")
+	}
+	if err == nil && (cfg.PQFromGenesis() || kcfg.PQFromGenesis()) {
+		err = cfg.CheckPQCompatibility(kcfg, 0)
+		if err == nil && hash == params.MainnetGenesisHash && cfg.ChainID.Cmp(params.MainnetChainConfig.ChainID) == 0 &&
+			keyHash != params.MainnetKeyGenesisHash {
+			return nil, hash, &KeyGenesisMismatchError{params.MainnetKeyGenesisHash, keyHash}
+		}
+	}
+	return cfg, hash, err
+}
+
+func (g *Genesis) validateConfig() error {
+	if g.Config.TransactionSizeLimit == 0 {
+		g.Config.TransactionSizeLimit = DefaultTxPoolConfig.TransactionSizeLimit
+	}
+	return g.Config.IsValid()
+}
+
 // SetupGenesisBlock installs the supplied genesis or opens an existing chain.
 // A conflicting execution schedule returns a *params.ConfigCompatError before
 // the stored configuration or head is changed.
@@ -153,19 +238,12 @@ func SetupGenesisBlock(db ethdb.Database, genesis *Genesis) (*params.ChainConfig
 	stored := rawdb.ReadCanonicalHash(db, 0)
 	if (stored == common.Hash{}) {
 		if genesis == nil {
-			panic("Writing genesis block error!")
+			return params.AllEthashProtocolChanges, common.Hash{}, errors.New("missing transaction genesis, initialize the data directory first")
 		} else {
 			log.Info("Writing custom genesis block")
 		}
 
-		// Set default transaction size limit if not set in genesis
-		if genesis.Config.TransactionSizeLimit == 0 {
-			genesis.Config.TransactionSizeLimit = DefaultTxPoolConfig.TransactionSizeLimit
-		}
-
-		// Check transaction size limit and max contract code size
-		err := genesis.Config.IsValid()
-		if err != nil {
+		if err := genesis.validateConfig(); err != nil {
 			return genesis.Config, common.Hash{}, err
 		}
 		block, err := genesis.Commit(db)
@@ -213,7 +291,7 @@ func SetupGenesisBlock(db ethdb.Database, genesis *Genesis) (*params.ChainConfig
 		if err := storedcfg.CheckExecutionCompatibility(newcfg, *height); err != nil {
 			return newcfg, stored, err
 		}
-		if storedcfg.HasPQRegistration() || newcfg.HasPQRegistration() {
+		if storedcfg.HasPQSchedule() || newcfg.HasPQSchedule() {
 			hash := rawdb.ReadHeadKeyBlockHash(db)
 			if hash != (common.Hash{}) {
 				keyHeight := rawdb.ReadKeyHeaderNumber(db, hash)

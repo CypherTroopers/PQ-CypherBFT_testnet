@@ -45,7 +45,7 @@ func TestTransitionRecipient(t *testing.T) {
 		{other.Address, hotstuff.MsgDecide, 400000, false},
 		{"127.0.0.1:31003", hotstuff.MsgDecide, 400000, false},
 	} {
-		got := transitionRecipient(tc.id, &hotstuff.HotstuffMessage{Code: tc.code, Number: tc.tx}, key)
+		got := transitionRecipient(nil, tc.id, &hotstuff.HotstuffMessage{Code: tc.code, Number: tc.tx}, key)
 		if (got != nil) != tc.allow || got != nil && *got != *out {
 			t.Errorf("recipient for %+v = %v", tc, got)
 		}

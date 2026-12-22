@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io/ioutil"
+	"math/big"
 	"os"
 	"runtime"
 	"sync"
@@ -41,6 +42,15 @@ import (
 	"github.com/cypherium/cypher/rlp"
 	"github.com/cypherium/cypher/rpc"
 	"github.com/cypherium/cypher/trie"
+
+	ethcommon "github.com/ethereum/go-ethereum/common"
+	ethtypes "github.com/ethereum/go-ethereum/core/types"
+	ethvm "github.com/ethereum/go-ethereum/core/vm"
+	gethtracers "github.com/ethereum/go-ethereum/eth/tracers"
+	_ "github.com/ethereum/go-ethereum/eth/tracers/js"
+	"github.com/ethereum/go-ethereum/eth/tracers/logger"
+	_ "github.com/ethereum/go-ethereum/eth/tracers/native"
+	"github.com/holiman/uint256"
 )
 
 const (
@@ -700,6 +710,299 @@ func (api *PrivateDebugAPI) computeStateDB(block *types.Block, reexec uint64) (*
 	nodes, imgs := database.TrieDB().Size()
 	log.Info("Historical state regenerated", "block", block.NumberU64(), "elapsed", time.Since(start), "nodes", nodes, "preimages", imgs)
 	return statedb, nil
+}
+
+// TraceCallConfig accepts Geth's call tracers, state, block and transaction
+// index overrides. Reexec also controls historical replay on this client.
+type TraceCallConfig struct {
+	gethtracers.TraceCallConfig
+	Reexec *uint64
+}
+
+// traceCallState uses the same canonicality checks and pending projection as
+// eth_call. With txIndex the call runs immediately before the indexed tx.
+func (api *PrivateDebugAPI) traceCallState(ctx context.Context, ref rpc.BlockNumberOrHash, cfg *TraceCallConfig) (*state.StateDB, *types.Header, error) {
+	b, bc := api.eth.APIBackend, api.eth.blockchain
+	var target *types.Block
+	if cfg.TxIndex != nil {
+		if n, ok := ref.Number(); ok && n == rpc.PendingBlockNumber {
+			return nil, nil, errors.New("txIndex requires a mined block")
+		}
+		block, err := b.BlockByNumberOrHash(ctx, ref)
+		if err != nil {
+			return nil, nil, err
+		}
+		// Index zero is also the pre-transaction state of a mined empty block.
+		if block == nil || block.NumberU64() == 0 || uint64(*cfg.TxIndex) >= uint64(max(1, len(block.Transactions()))) {
+			return nil, nil, errors.New("transaction index out of range")
+		}
+		target = block
+		ref = rpc.BlockNumberOrHashWithHash(block.ParentHash(), ref.RequireCanonical)
+	}
+	st, h, err := b.StateAndHeaderByNumberOrHash(ctx, ref)
+	// Walk the selected branch by hash. Keep the replay in this StateDB:
+	// Commit would write contract code into the node's persistent database.
+	reexec := defaultTraceReexec
+	if cfg.Reexec != nil {
+		reexec = *cfg.Reexec
+	}
+	var replay []*types.Block
+	var missing *trie.MissingNodeError
+	for errors.As(err, &missing) && h != nil && h.Number.Sign() > 0 && uint64(len(replay)) < reexec {
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		block := bc.GetBlock(h.Hash(), h.Number.Uint64())
+		if block == nil {
+			return nil, nil, err
+		}
+		replay = append(replay, block)
+		st, h, err = b.StateAndHeaderByNumberOrHash(ctx, rpc.BlockNumberOrHashWithHash(h.ParentHash, false))
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	for i := len(replay) - 1; i >= 0; i-- {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		block := replay[i]
+		if _, _, _, err := bc.Processor().Process(block, st, vm.Config{}); err != nil {
+			return nil, nil, err
+		}
+		if st.IntermediateRoot(bc.Config().IsEIP158(block.Number())) != block.Root() {
+			return nil, nil, fmt.Errorf("state root mismatch replaying block %d", block.NumberU64())
+		}
+		h = block.Header()
+	}
+	if target != nil {
+		h = target.Header()
+		core.PrepareExecutionState(bc.Config(), h, st)
+		var used uint64
+		gp := new(core.GasPool).AddGas(h.GasLimit)
+		for i, tx := range target.Transactions()[:int(*cfg.TxIndex)] {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, err
+			}
+			st.Prepare(tx.Hash(), target.Hash(), i)
+			if _, err := core.ApplyTransaction(bc.Config(), bc, nil, gp, st, h, tx, &used, vm.Config{}); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	return st, h, st.Error()
+}
+
+// applyTraceOverrides adapts Geth's override values to Cypherium's StateDB.
+// The precompile table is a per-call clone, never the active chain table.
+func (cfg *TraceCallConfig) applyTraceOverrides(st *state.StateDB, evm *ethvm.EVM) error {
+	if err := cfg.BlockOverrides.Apply(&evm.Context); err != nil {
+		return err
+	}
+	if cfg.StateOverrides == nil {
+		return nil
+	}
+	precompiles := ethvm.ActivePrecompiledContracts(evm.GetRules())
+	moved := make(map[ethcommon.Address]bool)
+	for addr, a := range *cfg.StateOverrides {
+		if a.State != nil && a.StateDiff != nil {
+			return fmt.Errorf("account %s has both 'state' and 'stateDiff'", addr)
+		}
+		if to := a.MovePrecompileTo; to != nil {
+			p, ok := precompiles[addr]
+			if !ok {
+				return fmt.Errorf("account %s is not a precompile", addr)
+			}
+			if _, conflict := (*cfg.StateOverrides)[*to]; conflict || moved[*to] {
+				return fmt.Errorf("duplicate override for %s", *to)
+			}
+			precompiles[*to], moved[*to] = p, true
+		}
+		delete(precompiles, addr)
+		address := common.Address(addr)
+		storage := a.StateDiff
+		if a.State != nil {
+			// Start with an empty storage trie, keeping the balance, nonce and
+			// code. SetStorage's debug map bypasses the journal, so writes in
+			// a reverted call frame would incorrectly survive the revert.
+			nonce, code := st.GetNonce(address), st.GetCode(address)
+			st.CreateAccount(address)
+			st.SetNonce(address, nonce)
+			st.SetCode(address, code)
+			storage = a.State
+		}
+		if a.Nonce != nil {
+			st.SetNonce(address, uint64(*a.Nonce))
+		}
+		if a.Balance != nil {
+			st.SetBalance(address, a.Balance.ToInt())
+		}
+		if a.Code != nil {
+			st.SetCode(address, *a.Code)
+		}
+		for k, v := range storage {
+			st.SetState(address, common.Hash(k), common.Hash(v))
+		}
+	}
+	st.Finalise(false)
+	evm.SetPrecompiles(precompiles)
+	return st.Error()
+}
+
+// traceLogState forwards logs to tracers that request them. The execution
+// engine otherwise writes logs directly into the Cypherium state journal.
+type traceLogState struct {
+	ethvm.StateDB
+	state *state.StateDB
+	onLog func(*ethtypes.Log)
+}
+
+func (s *traceLogState) AddLog(log *ethtypes.Log) {
+	s.StateDB.AddLog(log)
+	// executionState journals a converted copy. Read its assigned index so
+	// nested calls and reverts follow the same ordering as receipt logs.
+	logs := s.state.GetLogs(common.Hash{})
+	log.Index = logs[len(logs)-1].Index
+	s.onLog(log)
+}
+
+// traceCallTx describes the simulated call to OnTxStart. Only the original
+// call message is executed, including its access list and fee parameters.
+func traceCallTx(msg core.Message, args ethapi.CallArgs, chainID *big.Int) *ethtypes.Transaction {
+	to := (*ethcommon.Address)(msg.To())
+	price, tip := msg.GasPrice(), msg.GasPrice()
+	if args.MaxFeePerGas != nil {
+		price, tip = args.MaxFeePerGas.ToInt(), new(big.Int)
+		if args.MaxPriorityFeePerGas != nil {
+			tip = args.MaxPriorityFeePerGas.ToInt()
+		}
+	}
+	var access ethtypes.AccessList
+	if args.AccessList != nil {
+		access = *args.AccessList
+	}
+	if args.AuthorizationList != nil && to != nil {
+		return ethtypes.NewTx(&ethtypes.SetCodeTx{
+			ChainID: uint256.MustFromBig(chainID), Gas: msg.Gas(), To: *to,
+			GasFeeCap: uint256.MustFromBig(price), GasTipCap: uint256.MustFromBig(tip),
+			Value: uint256.MustFromBig(msg.Value()), Data: msg.Data(), AccessList: access, AuthList: args.AuthorizationList,
+		})
+	}
+	return ethtypes.NewTx(&ethtypes.DynamicFeeTx{
+		ChainID: chainID, Gas: msg.Gas(), To: to, GasFeeCap: price, GasTipCap: tip,
+		Value: msg.Value(), Data: msg.Data(), AccessList: access,
+	})
+}
+
+// TraceCall simulates a call on an isolated state view. It is registered only
+// on the private debug API. It never submits a transaction or commits state.
+func (api *PrivateDebugAPI) TraceCall(ctx context.Context, args ethapi.CallArgs, ref *rpc.BlockNumberOrHash, cfg *TraceCallConfig) (interface{}, error) {
+	if ref == nil {
+		latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+		ref = &latest
+	}
+	if cfg == nil {
+		cfg = new(TraceCallConfig)
+	}
+	timeout := defaultTraceTimeout
+	if cfg.Timeout != nil {
+		var err error
+		timeout, err = time.ParseDuration(*cfg.Timeout)
+		if err != nil || timeout <= 0 {
+			return nil, errors.New("trace timeout must be a positive duration")
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	st, h, err := api.traceCallState(ctx, *ref, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if st == nil || h == nil {
+		return nil, errors.New("trace state unavailable")
+	}
+	if o := cfg.BlockOverrides; o != nil && o.Number != nil {
+		if !o.Number.ToInt().IsUint64() {
+			return nil, errors.New("trace block number exceeds uint64")
+		}
+		h = types.CopyHeader(h)
+		if o.Number.ToInt().Uint64() == h.Number.Uint64()+1 {
+			h.ParentHash = h.Hash()
+		}
+		h.Number = o.Number.ToInt()
+	}
+	b := api.eth.APIBackend
+	chain := b.ChainConfig()
+	msg, err := args.ExecutionMessage(b.RPCGasCap(), h, chain)
+	if err != nil {
+		return nil, err
+	}
+	if !chain.IsBerlin(h.Number) {
+		return nil, errors.New("debug_traceCall requires the Berlin execution engine")
+	}
+	vmenv, _, err := b.GetEVM(ctx, msg, st, h)
+	if err != nil {
+		return nil, err
+	}
+	evm := vmenv.Execution
+	defer evm.Release()
+	if err := cfg.applyTraceOverrides(st, evm); err != nil {
+		return nil, err
+	}
+	// Cypherium calculates the effective gas price from the outer context,
+	// while BASEFEE reads the inner execution context.
+	vmenv.BaseFee = evm.Context.BaseFee
+	var tracer *gethtracers.Tracer
+	if cfg.Tracer == nil || *cfg.Tracer == "" {
+		log := logger.NewStructLogger(cfg.Config)
+		tracer = &gethtracers.Tracer{Hooks: log.Hooks(), GetResult: log.GetResult, Stop: log.Stop}
+	} else {
+		tracer, err = gethtracers.DefaultDirectory.New(*cfg.Tracer, &gethtracers.Context{}, cfg.TracerConfig, evm.ChainConfig())
+		if err != nil {
+			return nil, err
+		}
+	}
+	evm.Config.Tracer = tracer.Hooks
+	if tracer.OnLog != nil {
+		evm.StateDB = &traceLogState{evm.StateDB, st, tracer.OnLog}
+	}
+	stopped := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(stopped)
+		vmenv.Cancel()
+		tracer.Stop(ctx.Err())
+	})
+	defer func() {
+		if !stop() {
+			<-stopped
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	st.Prepare(common.Hash{}, common.Hash{}, 0)
+	if tracer.OnTxStart != nil {
+		tracer.OnTxStart(evm.GetVMContext(), traceCallTx(msg, args, chain.ChainID), ethcommon.Address(msg.From()))
+	}
+	result, err := core.ApplyMessage(vmenv, msg, new(core.GasPool).AddGas(msg.Gas()))
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		return nil, fmt.Errorf("tracing failed: %w", err)
+	}
+	if err := st.Error(); err != nil {
+		return nil, err
+	}
+	tracer.EmitTxEnd(&ethtypes.Receipt{GasUsed: result.UsedGas}, nil, nil)
+	output, err := tracer.GetResult()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return output, err
 }
 
 // TraceTransaction returns the structured logs created during the execution of EVM

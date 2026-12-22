@@ -27,6 +27,7 @@ import (
 
 	"github.com/cypherium/cypher/common/math"
 
+	"github.com/cypherium/cypher/PQ"
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/consensus"
 	"github.com/cypherium/cypher/core/state"
@@ -36,6 +37,7 @@ import (
 	"github.com/cypherium/cypher/params"
 	"github.com/cypherium/cypher/reconfig/bftview"
 	"github.com/cypherium/cypher/trie"
+	ethparams "github.com/ethereum/go-ethereum/params"
 	//set "gopkg.in/fatih/set.v0"
 )
 
@@ -502,11 +504,13 @@ func calcDifficultyFrontier(time uint64, parent *types.Header) *big.Int {
 	return diff
 }
 
-// AccumulateRewards credits the coinbase of the given block with the mining
-// reward. The total reward consists of the static block reward and rewards for
-// included uncles. The coinbase of each uncle block is also rewarded.
+// Both proposal and replay must apply the same issuance rules.
 func accumulateRewards(config *params.ChainConfig, state *state.StateDB, header *types.Header, uncles []*types.Header) {
-	// Select the correct block reward based on chain progression
+	if config.PQFromGenesis() && config.ChainID.Cmp(params.MainnetChainConfig.ChainID) == 0 {
+		rewardNewchainWinner(state, header)
+		return
+	}
+	// Preserve the block and uncle rewards on other networks.
 	blockReward := FrontierBlockReward
 	// Accumulate the rewards for the miner and any included uncles
 	reward := new(big.Int).Set(blockReward)
@@ -522,6 +526,51 @@ func accumulateRewards(config *params.ChainConfig, state *state.StateDB, header 
 		reward.Add(reward, r)
 	}
 	state.AddBalance(header.Coinbase, reward)
+}
+
+// Store cumulative issuance in wei in the state trie so a rewind also
+// restores the pending reward. The system account holds no reward funds.
+var powIssuedSlot = common.StringToHash("cypherium.newchain.pow.issued")
+
+func rewardNewchainWinner(db *state.StateDB, header *types.Header) {
+	if header.BlockType != types.Key_Block {
+		return
+	}
+	// The PQ committee checks bind the incoming address to the selected
+	// candidate. Internal rotations have an InAddress too, but no winner.
+	key := types.DecodeToKeyBlock(header.KeyInfo)
+	if key == nil || !key.HasNewNode() || key.ParentHash() != header.KeyHash ||
+		!pq.ValidPublicKey(key.InPubKey()) || !pq.ValidRewardAddress(key.InPubKey(), key.InAddress()) {
+		return
+	}
+	if !key.Number().IsUint64() || key.NumberU64() == 0 {
+		return
+	}
+	issued, target := NewchainPoWAmounts(db, key.NumberU64())
+	if target.Cmp(issued) <= 0 {
+		return
+	}
+	// EIP-158 prunes a zero-balance, code-free account with nonce zero.
+	system := common.Address(ethparams.SystemAddress)
+	if db.GetNonce(system) == 0 {
+		db.SetNonce(system, 1)
+	}
+	db.SetState(system, powIssuedSlot, common.BigToHash(target))
+	db.AddBalance(common.HexToAddress(key.InAddress()), new(big.Int).Sub(target, issued))
+}
+
+// NewchainPoWAmounts returns issuance and the capped cumulative allocation
+// in wei at a matching state root and key height. The difference is the
+// unissued carry. Both consensus and the supply RPC use this calculation.
+func NewchainPoWAmounts(db *state.StateDB, height uint64) (issued, target *big.Int) {
+	target = new(big.Int).SetUint64(height)
+	target.Mul(target, big.NewInt(params.NewchainPoWRewardCPH))
+	if limit := big.NewInt(params.NewchainPoWCapCPH); target.Cmp(limit) > 0 {
+		target.Set(limit)
+	}
+	target.Mul(target, big.NewInt(params.Ether))
+	issued = db.GetState(common.Address(ethparams.SystemAddress), powIssuedSlot).Big()
+	return issued, target
 }
 
 // wrapper for accumulateRewards to be called by raft minter
