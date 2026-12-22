@@ -7,10 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
+	"os"
+	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/cloudflare/circl/sign/slhdsa"
 	"github.com/cypherium/cypher/common"
+	"github.com/cypherium/cypher/common/hexutil"
 	"github.com/cypherium/cypher/crypto"
 	"github.com/cypherium/cypher/params"
 	"github.com/cypherium/cypher/rlp"
@@ -19,6 +23,14 @@ import (
 
 func TestNativePQEnvelopes(t *testing.T) {
 	ml, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ml65, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ml87, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,12 +46,26 @@ func TestNativePQEnvelopes(t *testing.T) {
 	chainID := big.NewInt(params.NewchainID)
 	signer := NewEIP155Signer(chainID)
 	to := common.HexToAddress("0x1111111111111111111111111111111111111111")
-	for _, tc := range []struct {
+	cases := []struct {
 		name string
 		kind byte
 		key  any
-	}{{"ML-DSA-44", NativePQTxType, ml}, {"leanSPHINCS", LeanSphincsTxType, lean}, {"SLH-DSA", SLHDSATxType, &slh}} {
+	}{
+		{"ML-DSA-44", NativePQTxType, ml}, {"leanSPHINCS", LeanSphincsTxType, lean}, {"SLH-DSA", SLHDSATxType, &slh},
+		{"Falcon-padded-512", 0x47, nil}, {"Falcon-padded-1024", 0x48, nil}, {"MAYO-1", 0x49, nil},
+		{"SQIsign-p324-3", 0x4a, nil}, {"SQIsign-p664-17", 0x4b, nil},
+		{"ML-DSA-65", 0x4c, ml65}, {"ML-DSA-87", 0x4d, ml87},
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.key == nil {
+				k, err := GenerateExperimentalPQKey(tc.kind)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer k.Close()
+				tc.key = k
+			}
 			tx, err := SignNativePQTx(NewTransaction(9, to, big.NewInt(27), 91234, big.NewInt(1e9), []byte{1, 2}), chainID, tc.key)
 			if err != nil {
 				t.Fatal(err)
@@ -130,7 +156,7 @@ func TestNativePQEnvelopes(t *testing.T) {
 				"empty-key":       func(p *nativePQEnvelope) { clear(p.PublicKey) },
 				"extra-signature": func(p *nativePQEnvelope) { p.Signature = append(p.Signature, 0) },
 				"overflow":        func(p *nativePQEnvelope) { p.Value.Lsh(big.NewInt(1), 256) },
-				"unknown":         func(p *nativePQEnvelope) { p.kind = 0x47 },
+				"unknown":         func(p *nativePQEnvelope) { p.kind = 0x4e },
 				"scheme": func(p *nativePQEnvelope) {
 					p.kind = LeanSphincsTxType
 					if tc.kind == LeanSphincsTxType {
@@ -168,13 +194,61 @@ func TestNativePQSigningLimits(t *testing.T) {
 			t.Fatal("wrong chain", err)
 		}
 	}
-	other, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	_, other, err := slhdsa.GenerateKey(rand.Reader, slhdsa.SHA2_128f)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, k := range []any{nil, other, new(mldsa.PrivateKey), (*leanpq.SphincsSecretKey)(nil), new(slhdsa.PrivateKey)} {
+	if _, err := GenerateExperimentalPQKey(0x4e); err == nil {
+		t.Fatal("unknown signature type")
+	}
+	closed, err := GenerateExperimentalPQKey(MAYO1TxType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed.Close()
+	for _, k := range []any{nil, &other, new(mldsa.PrivateKey), (*leanpq.SphincsSecretKey)(nil), new(slhdsa.PrivateKey), (*ExperimentalPQKey)(nil), new(ExperimentalPQKey), closed} {
 		if _, err := SignNativePQTx(tx, big.NewInt(params.NewchainID), k); err == nil {
 			t.Fatal("accepted wrong key")
+		}
+	}
+}
+
+// make test-pq supplies only the signed transactions produced by the real
+// wallet worker. This test never receives a seed, key file or password.
+func TestNativePQWalletInterop(t *testing.T) {
+	dir := os.Getenv("BFT_WALLET_VECTORS")
+	if dir == "" {
+		t.Skip("run make test-pq for wallet interoperability")
+	}
+	signer := NewEIP155Signer(big.NewInt(params.NewchainID))
+	for kind := byte(0x44); kind <= 0x4d; kind++ {
+		b, err := os.ReadFile(filepath.Join(dir, strconv.Itoa(int(kind))+".json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rows []struct {
+			Address common.Address
+			Raw     hexutil.Bytes
+		}
+		if err := json.Unmarshal(b, &rows); err != nil || len(rows) != 3 {
+			t.Fatalf("%#x wallet vectors: %v", kind, err)
+		}
+		for i, row := range rows {
+			var tx Transaction
+			if err := tx.UnmarshalBinary(row.Raw); err != nil {
+				t.Fatal(err)
+			}
+			from, err := Sender(signer, &tx)
+			if err != nil || from != row.Address || from != rows[0].Address || tx.Type() != kind || tx.Nonce() != uint64(i) ||
+				tx.Value().Cmp(big.NewInt(123)) != 0 || tx.GasPrice().Cmp(big.NewInt(1e9)) != 0 {
+				t.Fatalf("%#x transaction %d: %v", kind, i, err)
+			}
+			data := []string{"", "60006000f3", "12345678"}
+			to := tx.To()
+			if (to == nil) != (i == 1) || (to != nil && *to != common.HexToAddress("0x1111111111111111111111111111111111111111")) ||
+				!bytes.Equal(tx.Data(), common.FromHex(data[i])) {
+				t.Fatalf("%#x transaction %d destination or calldata mismatch", kind, i)
+			}
 		}
 	}
 }

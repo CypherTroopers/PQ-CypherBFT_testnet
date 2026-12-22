@@ -1,9 +1,10 @@
 // One dedicated worker per operation. Only an explicit reveal returns the
 // portable private key. Expanded signing keys never leave this worker.
-import { ml_dsa44 } from '@noble/post-quantum/ml-dsa.js';
+import { ml_dsa44, ml_dsa65, ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import { slh_dsa_sha2_128s } from '@noble/post-quantum/slh-dsa.js';
 import { getBytes, hexlify, keccak256, toUtf8Bytes } from 'ethers';
 import leanWasm from 'lean-wallet.wasm';
+import oqsWasm from 'oqs-wallet.wasm';
 import { addressFor, CHAIN, envelope, GENESIS, SCHEMES, schemeFor } from './protocol.js';
 
 const FORMAT = 'cph-pq-testnet-v1';
@@ -105,9 +106,59 @@ async function lean(seed) {
   };
 }
 
+// A reactor has no filesystem, network or process access. WASI calls in the
+// library's C error paths abort the operation without printing diagnostics.
+async function experimental(scheme, seed) {
+  let memory;
+  const deny = () => { throw Error(); };
+  const view = (ptr, length) => {
+    if (!ptr) throw Error();
+    return new Uint8Array(memory.buffer, ptr, length);
+  };
+  const { instance } = await WebAssembly.instantiate(oqsWasm, {
+    wallet: {
+      random(ptr, length) {
+        const out = view(ptr, length);
+        for (let i = 0; i < length; i += 65536) crypto.getRandomValues(out.subarray(i, i + 65536));
+      },
+    },
+    wasi_snapshot_preview1: {
+      fd_close: deny, fd_fdstat_get: deny, fd_seek: deny, fd_write: deny, poll_oneoff: deny, proc_exit: deny,
+    },
+  });
+  const api = instance.exports;
+  memory = api.memory;
+  const close = () => new Uint8Array(memory.buffer).fill(0);
+  try {
+    api._initialize();
+    const ptr = api.input();
+    const input = view(ptr, 128);
+    if (seed.length !== 48) throw Error();
+    input.set(seed);
+    input.set(toUtf8Bytes(scheme.oqs + '\0'), 48);
+    const publicKey = view(api.derive(scheme.pub, scheme.sig), scheme.pub).slice();
+    const prefix = toUtf8Bytes('Cypherium/EVM/native/' + scheme.domain + '\0');
+    return {
+      publicKey,
+      sign(digest) {
+        const msg = view(ptr, 128);
+        msg.set(prefix);
+        msg.set(digest, prefix.length);
+        return view(api.sign(prefix.length + digest.length), scheme.sig).slice();
+      },
+      close,
+    };
+  } catch {
+    close();
+    throw Error();
+  }
+}
+
 async function expand(scheme, seed) {
   if (scheme.type === 0x45) return lean(seed);
-  const algo = scheme.type === 0x44 ? ml_dsa44 : slh_dsa_sha2_128s;
+  if (scheme.oqs) return experimental(scheme, seed);
+  const algo = { 0x44: ml_dsa44, 0x4c: ml_dsa65, 0x4d: ml_dsa87, 0x46: slh_dsa_sha2_128s }[scheme.type];
+  if (!algo) throw Error();
   const { publicKey, secretKey } = algo.keygen(seed);
   const context = toUtf8Bytes('Cypherium/EVM/native/' + scheme.domain);
   return {

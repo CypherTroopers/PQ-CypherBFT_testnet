@@ -74,6 +74,18 @@ aside { min-width:0 }
 }
 .wallet-card.tint-70 { background:radial-gradient(ellipse at 98% 13%,#7050a1,transparent 60%),linear-gradient(124deg,#181735,#372055) }
 .wallet-card.tint-69 { background:radial-gradient(ellipse at 98% 13%,#ad5d27,transparent 60%),linear-gradient(124deg,#311e20,#65351b) }
+.tint-71 { --tone:198; --ink:#036891; --soft:#dff4ff }
+.tint-72 { --tone:176; --ink:#076c74; --soft:#d2f3f5 }
+.tint-73 { --tone:44; --ink:#826007; --soft:#fff2c7 }
+.tint-74 { --tone:322; --ink:#a23178; --soft:#fce4f2 }
+.tint-75 { --tone:354; --ink:#b23147; --soft:#ffe4e8 }
+.tint-76 { --tone:145; --ink:#166d42; --soft:#dcf7e5 }
+.tint-77 { --tone:119; --ink:#396821; --soft:#e6f4d8 }
+.wallet-card:where(.tint-71,.tint-72,.tint-73,.tint-74,.tint-75,.tint-76,.tint-77) {
+  background:radial-gradient(ellipse at 98% 13%,hsl(var(--tone) 56% 40%),transparent 62%),
+    linear-gradient(124deg,hsl(var(--tone) 49% 12%),hsl(var(--tone) 60% 22%));
+}
+.wallet-card .wave { filter:hue-rotate(calc((var(--tone, 165) - 165) * 1deg)) }
 .wave { width:100%;height:100%; position:absolute; inset:0; z-index:-1; pointer-events:none }
 .tint-70 .wave { filter:hue-rotate(119deg) }
 .tint-69 .wave { filter:hue-rotate(245deg) }
@@ -116,24 +128,24 @@ h2 { font-size:19px; font-weight:800; letter-spacing:-.45px; margin-bottom:10px 
 .panel p,dialog p { color:var(--text); font-size:14px; line-height:1.65 }
 .panel p.intro { font-size:15px }
 fieldset { min-width:0; padding:0; margin:24px 0 0; border:0 }
+#choose fieldset { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; margin-top:18px }
 .scheme {
-  position:relative; cursor:pointer; padding:15px 17px; margin:0 0 11px;
-  border:1px solid #d9e2e4; border-radius:15px; gap:15px; transition:background .18s,border-color .18s;
+  position:relative; cursor:pointer; padding:12px; min-width:0;
+  border:1px solid #d9e2e4; border-radius:14px; gap:9px; transition:background .18s,border-color .18s;
 }
 .scheme:hover { background:#f8fbfb; border-color:#9bbcb3 }
 .scheme:has(input:checked) { background:#f0fbf6; border-color:#008266; box-shadow:inset 0 0 0 .5px #008266 }
 .scheme:has(input:focus-visible) { outline:3px solid #4bbfa6; outline-offset:2px }
 .scheme input { position:absolute; width:1px; height:1px; margin:0; opacity:0 }
-.scheme i { width:19px; height:19px; border:1.5px solid #b9c9cc; border-radius:50%; margin-left:auto; flex:none }
-.scheme input:checked~i { background:white; border:6px solid #008468 }
-.symbol { display:grid; place-items:center; width:44px; height:44px; border-radius:12px; background:#d4f4e7; color:#077660; flex:none }
-.symbol svg { width:24px; height:24px; stroke-width:1.72 }
+.scheme i { width:16px; height:16px; border:1.5px solid #b9c9cc; border-radius:50%; margin-left:auto; flex:none }
+.scheme input:checked~i { background:white; border:5px solid #008468 }
+.symbol { display:grid; place-items:center; width:34px; height:34px; border-radius:10px; background:var(--soft,#d4f4e7); color:var(--ink,#077660); flex:none }
+.symbol svg { width:20px; height:20px; stroke-width:1.72 }
 .symbol.tint-70 { background:#f0eafe; color:#7651be }
 .symbol.tint-69 { background:#fff0df; color:#ba5e10 }
 .scheme-name { display:grid; gap:2px }
-.scheme-name strong { font-size:16px; font-weight:800; letter-spacing:-.34px }
-.scheme-name small { color:var(--text); font-size:12.5px; font-weight:600 }
-.scheme:last-child { margin-bottom:0 }
+.scheme-name strong { font-size:15px; font-weight:800; letter-spacing:-.34px }
+.scheme-name small { color:var(--text); font-size:12px; font-weight:600 }
 .primary,.download,.restore-button { display:flex; width:100%; border-radius:13px; justify-content:center; min-height:52px; padding:12px 16px; gap:12px; margin-top:24px; font-size:15px; font-weight:780 }
 .primary { background:#006b56; color:white; box-shadow:0 2px 3px #08312515 }
 .primary:hover:not(:disabled) { background:#045243; color:white }
@@ -218,8 +230,6 @@ footer svg { height:17px; width:17px }
   .layout { gap:23px }
   .panel { padding:24px }
   .wallet-card { min-height:216px }
-  .scheme { gap:11px; padding:13px }
-  .scheme-name small { font-size:12px }
   .tabs svg {display:none}
 }
 @media (max-width:829px) {
@@ -256,7 +266,6 @@ footer svg { height:17px; width:17px }
   footer {align-items:flex-start; flex-direction:column;font-size:12px}
   input,select,input[type=text],textarea {font-size:16px}
   .tabs svg {display:inline}
-  .scheme {padding:12px 14px}
   .primary {margin-top:20px}
   #activity {margin-top:17px}
 }
@@ -275,9 +284,6 @@ footer svg { height:17px; width:17px }
   .tabs {margin-bottom:16px}
   .tabs button {font-size:13px; gap:5px}
   .tabs svg {width:15px}
-  .scheme {padding:12px;gap:11px}
-  .scheme-name strong {font-size:15px}
-  .scheme-name small {font-size:11px}
   fieldset {margin-top:19px}
   .symbol {height:40px;width:40px}
   .symbol svg {width:21px;height:21px}
@@ -300,10 +306,6 @@ footer svg { height:17px; width:17px }
   .testnet {font-size:10px;padding:4px 7px}
   .panel {padding:18px}
   .tabs svg {display:none}
-  .scheme {padding:11px 9px; gap:9px}
-  .scheme-name small {font-size:10.8px}
-  .scheme i {width:17px;height:17px}
-  .symbol {width:36px;height:36px}
   .receive {grid-template-columns:1fr}
   .receive canvas {width:135px;margin:auto}
   .wallet-tools {gap:6px}
@@ -317,6 +319,18 @@ footer svg { height:17px; width:17px }
   .card-tag {padding:4px 8px;letter-spacing:1px}
   .height svg {display:none}
   .container,.bar.container {width:calc(100% - 20px)}
-  .scheme .symbol {display:none}
+}
+#choose { container-type:inline-size }
+@container (max-width:455px) {
+  #choose fieldset { gap:8px }
+  .scheme { display:grid; grid-template-columns:1fr auto; padding:10px 11px; gap:6px; align-content:start }
+  .scheme .symbol { width:27px; height:27px; border-radius:8px }
+  .scheme i { grid-row:1; grid-column:2 }
+  .scheme-name { grid-column:1 / -1 }
+  .scheme-name small { font-size:11.5px }
+}
+@container (max-width:314px) {
+  .scheme { padding:9px 8px }
+  .scheme-name strong { font-size:14px }
 }
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
