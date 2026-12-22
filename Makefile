@@ -2,13 +2,14 @@
 # with Go source code. If you know what GOPATH is then you probably
 # don't need to bother with make.
 
-.PHONY: cypher dual-wallet pq-wallet android ios cypher-cross evm all test clean
+.PHONY: cypher dual-wallet pq-wallet pq-crypto test-pq android ios cypher-cross evm all test clean
 .PHONY: cypher-linux cypher-linux-386 cypher-linux-amd64 cypher-linux-mips64 cypher-linux-mips64le
 .PHONY: cypher-linux-arm cypher-linux-arm-5 cypher-linux-arm-6 cypher-linux-arm-7 cypher-linux-arm64
 .PHONY: cypher-darwin cypher-darwin-386 cypher-darwin-amd64
 .PHONY: cypher-windows cypher-windows-386 cypher-windows-amd64
 
 GOBIN = ./build/bin
+.DEFAULT_GOAL := cypher
 GO ?= latest
 CARGO ?= cargo
 CARGO_TARGET_DIR ?= PQ/air/target
@@ -18,8 +19,13 @@ GORUN = env GO111MODULE=on GOFLAGS=-mod=mod go run
 
 # Keep the upstream leanSPHINCS verifier instructions intact on Linux.
 ifeq ($(shell uname -s),Linux)
-cypher test: export CGO_LDFLAGS += -Wl,--no-relax
+cypher test test-pq: export CGO_LDFLAGS += -Wl,--no-relax
 endif
+
+pq-crypto:
+	bash build/pq-crypto.sh native
+
+cypher all bootnode: pq-crypto
 
 cypher:
 	$(CARGO) build --locked --release --manifest-path PQ/air/Cargo.toml --bin qc --target-dir "$(CARGO_TARGET_DIR)"
@@ -32,6 +38,7 @@ cypher:
 	@echo "Run \"$(GOBIN)/cypher\" to launch cypher."
 
 pq-wallet:
+	bash build/pq-crypto.sh wallet
 	$(CARGO) build --locked --release --manifest-path wallet/Cargo.toml --target wasm32-unknown-unknown --target-dir "$(CARGO_TARGET_DIR)/wallet"
 	npm --prefix wallet ci --ignore-scripts --no-audit --no-fund
 	node wallet/build.mjs "$(CARGO_TARGET_DIR)/wallet/wasm32-unknown-unknown/release/cypher_leansphincs_wallet.wasm"
@@ -39,6 +46,12 @@ pq-wallet:
 dual-wallet:
 	npm --prefix contracts/dual ci --ignore-scripts --no-audit --no-fund
 	npm --prefix contracts/dual run build
+
+test-pq: pq-crypto pq-wallet
+	@set -e; dir=$$(mktemp -d); export BFT_WALLET_VECTORS="$$dir"; \
+		trap 'rm -f "$$dir"/*.json; rmdir "$$dir"' EXIT; \
+		node wallet/backup.test.mjs; \
+		GOFLAGS=-mod=readonly go test -count=1 -timeout 10m -run '^TestNativePQ' ./core/types ./eth
 
 bootnode:
 	$(GORUN) build/ci.go install ./cmd/bootnode

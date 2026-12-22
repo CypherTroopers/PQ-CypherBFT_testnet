@@ -20,7 +20,7 @@ const keyGenesisHash = '0x380168395733cd8f00e58a9b1b326a85e4bad8289b0aeb0e8b0b15
 const publicPort = 8000;
 const hosts = new Set([process.argv[3] + ':8000', '127.0.0.1:8000', 'localhost:8000', 'localhost']);
 const maxInput = 1024 * 1024;
-const maxOutput = 12 * 1024 * 1024;
+const maxOutput = 32 * 1024 * 1024;
 const maxBatch = 20;
 const allowed = new Set([
   'web3_clientVersion', 'web3_sha3', 'net_version', 'net_listening', 'net_peerCount',
@@ -152,7 +152,9 @@ function createServer(send = forward) {
       // Preserve precise numeric values from the node, even in a mixed batch.
       if (!rejected.length) return res.end(answer);
       if (!answer.startsWith('[') || !answer.endsWith(']')) return fail(502);
-      res.end('[' + [answer.slice(1, -1), ...rejected.map(m => JSON.stringify(m))].filter(Boolean).join(',') + ']');
+      const combined = '[' + [answer.slice(1, -1), ...rejected.map(m => JSON.stringify(m))].filter(Boolean).join(',') + ']';
+      if (Buffer.byteLength(combined) > maxOutput) return fail(502);
+      res.end(combined);
     } catch {
       if (!res.destroyed && !res.headersSent) fail(502);
     } finally { active--; }

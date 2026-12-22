@@ -45,7 +45,10 @@ and `build/bin/qc` in place. Run the remaining commands from this repository.
 
 **Public RPC** exposes HTTP on all IPv4 interfaces at port 8000 after checking
 the chain ID, network ID and both genesis hashes. The gateway allows selected
-calls including `eth_BFTsupply` and `eth_sendRawTransaction`. It accepts the
+calls including `eth_BFTsupply` and `eth_sendRawTransaction`. It limits requests
+to 1 MiB and responses to 32 MiB. A batch of up to 20 requests shares the
+same response limit. Use `eth_getBlockByNumber` with `false` to fetch only
+transaction hashes when reading many blocks. The gateway accepts the
 advertised IPv4 or a local Host header. Keep the node backend on
 `127.0.0.1:18545` and use local IPC for administration. For HTTPS, put a
 reverse proxy in front of the gateway and forward the Host `127.0.0.1:8000`.
@@ -163,7 +166,7 @@ Select **Restore from backup** and choose one of the following options.
   To export the key, choose **Private key** under the account card, enter
   the password again, then select **Reveal private key**.
 - **Private key** opens a wallet with its BFT key alone. The prefix selects
-  ML-DSA-44, SLH-DSA or LeanSPHINCS. The checksum catches copying mistakes.
+  one of the ten PQ signature schemes. The checksum catches copying mistakes.
   Verify the recovered address. This tab can sign after you review and
   confirm a transaction. Choose **Backup** to set a new password, download
   an encrypted JSON file and require that password for signing in this tab.
@@ -185,17 +188,41 @@ through `eth_sendRawTransaction`. It never needs a seed, password or key file.
 | --- | --- | ---: | ---: |
 | MetaMask / ECDSA | Existing Ethereum formats | Recovered | Existing encoding |
 | ML-DSA-44 | `0x44` | 1,312 | 2,420 |
+| ML-DSA-65 | `0x4c` | 1,952 | 3,309 |
+| ML-DSA-87 | `0x4d` | 2,592 | 4,627 |
 | SLH-DSA-SHA2-128s | `0x46` | 32 | 7,856 |
 | LeanSPHINCS (experimental, leanVM v0.25.0) | `0x45` | 40 | 6,772 |
+| Falcon-padded-512 (experimental) | `0x47` | 897 | 666 |
+| Falcon-padded-1024 (experimental) | `0x48` | 1,793 | 1,280 |
+| MAYO-1 (experimental, round 3) | `0x49` | 1,456 | 464 |
+| SQIsign Level I (experimental, v3 p324-3) | `0x4a` | 83 | 200 |
+| SQIsign Level V (experimental, v3 p664-17) | `0x4b` | 169 | 406 |
+
+The three ML-DSA parameter sets follow [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final).
+The wallet uses the fixed-length [Falcon](https://falcon-sign.info/) submission
+encodings. [NIST selected Falcon for standardization](https://csrc.nist.gov/projects/post-quantum-cryptography).
+[MAYO](https://pqmayo.org/params-times/) and [SQIsign](https://sqisign.org/)
+are [round 3 candidates](https://csrc.nist.gov/projects/pqc-dig-sig/round-3-additional-signatures).
+These five experimental formats use the portable implementations in
+[liboqs 0.17.0](https://github.com/open-quantum-safe/liboqs/releases/tag/0.17.0).
+Their encodings are version-specific. Use fresh test keys and test funds only.
+The WebAssembly build runs in a single browser worker on an experimental
+target. SQIsign key generation and signing can take longer on slower devices.
 
 The PQ wire format is `type || RLP([chainId, nonce, gasPrice, gasLimit,
 to, value, input, publicKey, signature])`. An empty destination creates a
 contract. The signature covers the typed envelope without its final field.
-See [native_pq.go](core/types/native_pq.go) for the exact signing contexts
-and address derivation. RPC transactions expose `pqPublicKey` and
+See [native_pq.go](core/types/native_pq.go) and [native_pq_oqs.go](core/types/native_pq_oqs.go)
+for the signing contexts and address derivation. RPC transactions expose `pqPublicKey` and
 `pqSignature` with null ECDSA fields. A generic Ethereum decoder must support
 these extra types to parse raw PQ transactions. All types share each node's
 pool and the same block size and gas limits. Each block can contain any mix.
+
+For the five liboqs formats, browser backup version 1 stores a 48-byte
+seed. A domain-separated SHAKE256 stream recreates the key pair with
+the pinned library. Each signature uses fresh Web Crypto randomness.
+Keep this derivation stable when updating dependencies. Check the wallet
+recovery vectors before upgrading. Committee and miner keys stay on ML-DSA-44.
 
 Upgrade all nodes together before accepting these transactions. This build
 activates them at genesis on PQ-enabled Osaka Newchain (1616666). Keep the
@@ -204,17 +231,23 @@ not invalidate earlier signed transactions with a usable balance and nonce.
 
 ### Build and test
 
-The node requires cgo and a platform supported by the
+The node requires cgo, CMake, curl, tar, flock, sha256sum and a platform supported by the
 [leanVM Go bindings](https://pkg.go.dev/leanvm.org/go@v0.25.0).
 On Linux use GCC and keep the linker's relaxation disabled. `make cypher`
-sets the flag and builds both `cypher` and `qc`. For direct tests on Linux use
+sets the flag and builds both `cypher` and `qc`. It builds the five extra
+signature implementations as a static library under `build/cache/`. The
+first build downloads a pinned source archive and checks its SHA-256.
+For direct Go tests on Linux, first build this library.
 
 ```sh
+make pq-crypto
 CGO_LDFLAGS=-Wl,--no-relax go test -mod=readonly ./rlp ./core/types ./eth ./cmd/cypher -run '^Test(FullReadWithEOF|NativePQ.*|EthPooledTransactions|BFTSupply.*)$'
 ```
 
 To build the static English wallet, use Rust with the WebAssembly target,
-Node.js 22.13 or newer and npm. Serve only `build/bin/pq-wallet/` over HTTPS.
+Node.js 22.13 or newer and npm. On Linux x86-64, the wallet build downloads
+and checks WASI SDK 35 unless `WASI_SDK_PATH` points to a local SDK.
+Serve only `build/bin/pq-wallet/` over HTTPS.
 The JS, WebAssembly and fonts are bundled locally. Keep the node, chain
 data, source and key files outside the web root.
 
@@ -223,6 +256,11 @@ rustup target add wasm32-unknown-unknown
 make pq-wallet
 node wallet/backup.test.mjs
 ```
+
+`make test-pq` builds the wallet and native library, verifies browser-signed
+transfers, deployments and calls in Go, then exercises all 121 sender and
+recipient pairs, all 121 caller and contract creator pairs and all 2,047
+non-empty signer sets in memory. It requires no live node or funded key.
 
 Serve the generated `signer-*.js` worker with `connect-src 'none'` and
 `script-src 'wasm-unsafe-eval'`. When the filename changes, update any

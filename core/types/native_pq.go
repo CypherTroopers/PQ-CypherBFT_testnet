@@ -22,27 +22,47 @@ import (
 // Native account types follow EIP-2718 framing and are specific to Newchain.
 // The type selects exactly one verifier, address domain and wire format.
 const (
-	NativePQTxType    = 0x44 // ML-DSA-44
-	LeanSphincsTxType = 0x45 // leanVM bindings v0.25.0
-	SLHDSATxType      = 0x46 // SLH-DSA-SHA2-128s (FIPS 205)
-	nativePQContext   = "Cypherium/EVM/native/ML-DSA-44/v1"
-	slhContext        = "Cypherium/EVM/native/SLH-DSA-SHA2-128s/v1"
+	NativePQTxType      = 0x44 // ML-DSA-44
+	LeanSphincsTxType   = 0x45 // leanVM bindings v0.25.0
+	SLHDSATxType        = 0x46 // SLH-DSA-SHA2-128s (FIPS 205)
+	Falcon512TxType     = 0x47 // Falcon-padded-512
+	Falcon1024TxType    = 0x48 // Falcon-padded-1024
+	MAYO1TxType         = 0x49 // MAYO-1, round 3
+	SQIsignLevel1TxType = 0x4a // SQIsign v3 p324-3
+	SQIsignLevel5TxType = 0x4b // SQIsign v3 p664-17
+	MLDSA65TxType       = 0x4c // ML-DSA-65 (FIPS 204)
+	MLDSA87TxType       = 0x4d // ML-DSA-87 (FIPS 204)
+	slhContext          = "Cypherium/EVM/native/SLH-DSA-SHA2-128s/v1"
 )
 
 var ErrInvalidNativePQ = errors.New("invalid native PQ transaction")
 
+var mlDSASchemes = map[byte]struct {
+	params mldsa.Parameters
+	domain string
+}{
+	NativePQTxType: {mldsa.MLDSA44(), "ML-DSA-44/v1"},
+	MLDSA65TxType:  {mldsa.MLDSA65(), "ML-DSA-65/v1"},
+	MLDSA87TxType:  {mldsa.MLDSA87(), "ML-DSA-87/v1"},
+}
+
 func IsNativePQType(kind byte) bool {
-	return kind == NativePQTxType || kind == LeanSphincsTxType || kind == SLHDSATxType
+	pk, _ := nativePQSizes(kind)
+	return pk != 0
 }
 
 func nativePQSizes(kind byte) (publicKey, signature int) {
 	switch kind {
-	case NativePQTxType:
-		return mldsa.MLDSA44PublicKeySize, mldsa.MLDSA44SignatureSize
+	case NativePQTxType, MLDSA65TxType, MLDSA87TxType:
+		params := mlDSASchemes[kind].params
+		return params.PublicKeySize(), params.SignatureSize()
 	case LeanSphincsTxType:
 		return 40, len(leanpq.SphincsSignature{})
 	case SLHDSATxType:
 		return 32, 7856
+	}
+	if s := oqsSchemes[kind]; s != nil {
+		return int(s.alg.length_public_key), int(s.alg.length_signature)
 	}
 	return 0, 0
 }
@@ -58,10 +78,14 @@ func NativePQAddress(kind byte, public []byte) (common.Address, error) {
 	switch kind {
 	case NativePQTxType:
 		return crypto.NativePQAddress(public), nil
+	case MLDSA65TxType, MLDSA87TxType:
+		domain = "Cypherium/EVM/native/address/" + mlDSASchemes[kind].domain
 	case LeanSphincsTxType:
 		domain = "Cypherium/EVM/native/address/leanSPHINCS/0.25.0"
 	case SLHDSATxType:
 		domain = "Cypherium/EVM/native/address/SLH-DSA-SHA2-128s/v1"
+	default:
+		domain = "Cypherium/EVM/native/address/" + oqsSchemes[kind].domain
 	}
 	return common.BytesToAddress(crypto.Keccak256([]byte(domain), public)), nil
 }
@@ -140,15 +164,19 @@ func (p *nativePQEnvelope) sender(chainID *big.Int) (common.Address, error) {
 	h := p.signingHash()
 	var valid bool
 	switch p.kind {
-	case NativePQTxType:
-		key, err := mldsa.NewPublicKey(mldsa.MLDSA44(), p.PublicKey)
-		valid = err == nil && mldsa.Verify(key, h[:], p.Signature, &mldsa.Options{Context: nativePQContext}) == nil
+	case NativePQTxType, MLDSA65TxType, MLDSA87TxType:
+		scheme := mlDSASchemes[p.kind]
+		key, err := mldsa.NewPublicKey(scheme.params, p.PublicKey)
+		valid = err == nil && mldsa.Verify(key, h[:], p.Signature, &mldsa.Options{Context: "Cypherium/EVM/native/" + scheme.domain}) == nil
 	case LeanSphincsTxType:
 		valid = leanpq.SphincsVerify([40]byte(p.PublicKey), leanMessage(h), leanpq.SphincsSignature(p.Signature)) == nil
 	case SLHDSATxType:
 		key := slhdsa.PublicKey{ID: slhdsa.SHA2_128s}
 		valid = key.UnmarshalBinary(p.PublicKey) == nil &&
 			slhdsa.Verify(&key, slhdsa.NewMessage(h[:]), p.Signature, []byte(slhContext))
+	default:
+		s := oqsSchemes[p.kind]
+		valid = s != nil && s.verify(h, p.PublicKey, p.Signature)
 	}
 	if !valid {
 		return common.Address{}, ErrInvalidNativePQ
@@ -157,7 +185,7 @@ func (p *nativePQEnvelope) sender(chainID *big.Int) (common.Address, error) {
 }
 
 // SignNativePQTx signs a fixed-price transfer, call or creation with a single
-// ML-DSA-44, leanSPHINCS or SLH-DSA-SHA2-128s key. Explicitly reject signed
+// native PQ transaction key. Explicitly reject signed
 // input so an Ethereum signature can never be silently discarded.
 func SignNativePQTx(tx *Transaction, chainID *big.Int, key any) (*Transaction, error) {
 	if chainID == nil || !chainID.IsUint64() || chainID.Uint64() != params.NewchainID {
@@ -172,13 +200,26 @@ func SignNativePQTx(tx *Transaction, chainID *big.Int, key any) (*Transaction, e
 		Gas: tx.Gas(), To: tx.To(), Value: tx.Value(), Input: tx.Data()}
 	var err error
 	switch sk := key.(type) {
+	case *ExperimentalPQKey:
+		err = sk.sign(p)
 	case *mldsa.PrivateKey:
-		if sk == nil || sk.Equal(new(mldsa.PrivateKey)) || sk.PublicKey().Parameters() != mldsa.MLDSA44() {
+		if sk == nil || sk.Equal(new(mldsa.PrivateKey)) {
 			return nil, ErrInvalidNativePQ
 		}
-		p.kind, p.PublicKey = NativePQTxType, sk.PublicKey().Bytes()
+		pub := sk.PublicKey()
+		switch pub.Parameters() {
+		case mldsa.MLDSA44():
+			p.kind = NativePQTxType
+		case mldsa.MLDSA65():
+			p.kind = MLDSA65TxType
+		case mldsa.MLDSA87():
+			p.kind = MLDSA87TxType
+		default:
+			return nil, ErrInvalidNativePQ
+		}
+		p.PublicKey = pub.Bytes()
 		h := p.signingHash()
-		p.Signature, err = sk.Sign(nil, h[:], &mldsa.Options{Context: nativePQContext})
+		p.Signature, err = sk.Sign(nil, h[:], &mldsa.Options{Context: "Cypherium/EVM/native/" + mlDSASchemes[p.kind].domain})
 	case *leanpq.SphincsSecretKey:
 		pub, e := sk.PublicKey()
 		if e != nil {

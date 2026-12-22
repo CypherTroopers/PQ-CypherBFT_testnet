@@ -17,6 +17,9 @@ const icons = {
   lattice: 'm12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10m-9-5 9-5V2m0 10 9 5',
   tree: 'M12 3 3 8l9 5 9-5zM3 12l9 5 9-5M3 16l9 5 9-5',
   leaves: 'M19 3C10 3 4 5 4 12a7 7 0 0 0 8 7c7-1 8-9 7-16ZM3 21l12-13M9 15h5M9 15v-5',
+  feather: 'M3 21 17 7M7 17v-6l7-7a4.25 4.25 0 0 1 6 6l-7 7H7zm5-5h6',
+  grid: 'M9 3 5 21M19 3l-4 18M4 8h17M3 16h17',
+  nodes: 'M5 8a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm14 7a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM5 22a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM8 6l8 5m0 2-8 5M5 8v8',
   copy: 'M9 9h11v12H9zM15 9V3H4v12h5', add:'M12 5v14M5 12h14',
   send:'M21 3 3 10l8 3 3 8zM21 3 11 13', receive:'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h2v2h-2zM20 14v3m-6 3h6',
   code:'M7 6 2 12l5 6M17 6l5 6-5 6M14 4l-4 16',
@@ -124,7 +127,7 @@ function card() {
     ${active ? `<div class="card-main"><small>Available balance</small><strong class="${format(funds).split('.')[0].length>7?'compact':''}">${amountHTML(funds)} <b>BFT</b></strong></div>` :
     `<div class="card-main"><small>Signature scheme</small><strong>${scheme.name}</strong></div>`}
     <div class="card-bottom">${active ? `<button type="button" class="address" data-action="copy" aria-label="Copy wallet address">${shorten(file.address)} ${icon('copy')}</button><span>${scheme.name}</span>` :
-    `<span class="card-kind">Native PQ wallet</span><span class="chip">${icon(scheme.symbol)}</span>`}</div>
+    `<span class="card-kind">${scheme.label} · ${scheme.detail}</span><span class="chip">${icon(scheme.symbol)}</span>`}</div>
   </div>
   ${active ? `<div class="wallet-tools">${owned}<button data-action="add" type="button">${icon('add')} Add wallet</button><button data-action="save" type="button">${icon('download')} Backup</button><button type="button" data-action="private">${icon('key')} Private key</button><button type="button" data-action="lock">${icon('lock')} Close all</button></div>
     <div class="addressline"><span>Wallet address</span><button type="button" data-action="copy">${file.address} ${icon('copy')}</button></div>
@@ -149,7 +152,7 @@ function setup() {
    <form id="choose"><fieldset><legend class="sr">Signature type</legend>${SCHEMES.map(s=>`
    <label class="scheme"><input type="radio" name="scheme" value="${s.type}" ${s.type===selected.type?'checked':''}>
    <span class="symbol tint-${s.type}">${icon(s.symbol)}</span>
-   <span class="scheme-name"><strong>${s.name}</strong><small>${s.label} · ${s.detail}</small></span><i></i></label>`).join('')}</fieldset>
+   <span class="scheme-name"><strong>${s.name}</strong><small>${s.detail}</small></span><i></i></label>`).join('')}</fieldset>
    ${next('Continue')}</form>
    <button class="restore-button" type="button" data-action="restore">${icon('restore')} Restore from backup</button>
    ${file?`<div class="secondary">${back('home','Back to wallet')}</div>`:''}`;
@@ -169,6 +172,7 @@ function setup() {
     ${errorBox}${next('Open wallet')}</form>`}`;
   if (page === 'protect') return `${steps()}<h1>Protect your wallet</h1>
     <p class="intro">Use a new password to encrypt your ${selected.name} backup and approve transactions.</p>
+    ${selected.oqs ? `<p class="hint caution">${icon('shield')}Experimental testnet wallet. ${selected.oqs} is not a finalized NIST standard. Use test BFT only.</p>` : ''}
     <form id="protect">${secret('New wallet password','password',true)}${secret('Confirm password','confirm',true)}
     <p class="hint">${icon('lock')}There is no password reset. Use a unique test password and keep it separate from the backup.</p>
     ${errorBox}${next('Create wallet')}</form><div class="secondary">${back('choose','Change signature')}</div>`;

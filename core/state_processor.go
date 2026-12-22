@@ -171,11 +171,10 @@ func PrepareExecutionState(c *params.ChainConfig, h *types.Header, db *state.Sta
 }
 
 func validateEnvelope(c *params.ChainConfig, n *big.Int, tx *types.Transaction) error {
+	if types.IsNativePQType(tx.Type()) && c.IsNativePQ(n) {
+		return nil
+	}
 	switch tx.Type() {
-	case types.NativePQTxType, types.LeanSphincsTxType, types.SLHDSATxType:
-		if c.IsNativePQ(n) {
-			return nil
-		}
 	case eth.LegacyTxType:
 		return nil
 	case eth.AccessListTxType:

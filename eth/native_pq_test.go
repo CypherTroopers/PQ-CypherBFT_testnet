@@ -37,7 +37,7 @@ type pqTestParent struct {
 func (p pqTestParent) CurrentBlock() *types.Block                  { return p.head }
 func (p pqTestParent) StateAt(common.Hash) (*state.StateDB, error) { return p.initial.Copy(), nil }
 
-// Exercise a shared ledger with all twelve directed pairs, both kinds of
+// Exercise all 110 directed pairs and 11 self-transfers, both kinds of
 // Ethereum envelopes and each of the single-signature PQ envelopes.
 func TestNativePQSharedLedger(t *testing.T) {
 	_, e := traceCallClient(t)
@@ -65,6 +65,26 @@ func TestNativePQSharedLedger(t *testing.T) {
 	}
 	keys := []any{ec, ml, lean, &slh}
 	kinds := []byte{2, types.NativePQTxType, types.LeanSphincsTxType, types.SLHDSATxType}
+	for _, kind := range []byte{types.Falcon512TxType, types.Falcon1024TxType, types.MAYO1TxType, types.SQIsignLevel1TxType, types.SQIsignLevel5TxType} {
+		key, err := types.GenerateExperimentalPQKey(kind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer key.Close()
+		kinds = append(kinds, kind)
+		keys = append(keys, key)
+	}
+	for _, p := range []struct {
+		kind   byte
+		params mldsa.Parameters
+	}{{types.MLDSA65TxType, mldsa.MLDSA65()}, {types.MLDSA87TxType, mldsa.MLDSA87()}} {
+		key, err := mldsa.GenerateKey(p.params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kinds = append(kinds, p.kind)
+		keys = append(keys, key)
+	}
 	signer := types.NewEIP155Signer(cfg.ChainID)
 	parent := bc.CurrentBlock()
 	st, err := bc.StateAt(parent.Root())
@@ -265,7 +285,7 @@ func TestNativePQSharedLedger(t *testing.T) {
 
 	amount := new(big.Int).Mul(big.NewInt(100), big.NewInt(params.Ether))
 	fee := new(big.Int).Mul(big.NewInt(21000), price)
-	for i, from := range addresses {
+	for i := range addresses {
 		if i != 0 {
 			badPrice := sign(i, &addresses[0], amount, 21000, big.NewInt(2e9), nil)
 			if err := e.txPool.AddRemote(badPrice); !errors.Is(err, core.ErrTransferPrice) {
@@ -293,16 +313,24 @@ func TestNativePQSharedLedger(t *testing.T) {
 				t.Fatal("disabled transaction executed")
 			}
 		}
-		for j, to := range addresses {
-			if i == j {
-				continue
-			}
+	}
+	// Every round interleaves all signature types in nonce order. The first
+	// round pays fees only, since a self-transfer preserves the principal.
+	for round := range addresses {
+		for i, from := range addresses {
+			j := (i + round) % len(addresses)
+			to := addresses[j]
 			before := new(big.Int).Set(st.GetBalance(from))
 			receiver := new(big.Int).Set(st.GetBalance(to))
 			send := sign(i, &to, amount, 21000, price, nil)
 			r := submit(i, send, true)
-			before.Sub(before, amount).Sub(before, fee)
-			receiver.Add(receiver, amount)
+			before.Sub(before, fee)
+			if i == j {
+				receiver.Sub(receiver, fee)
+			} else {
+				before.Sub(before, amount)
+				receiver.Add(receiver, amount)
+			}
 			if r.GasUsed != 21000 || st.GetBalance(from).Cmp(before) != 0 || st.GetBalance(to).Cmp(receiver) != 0 || st.GetNonce(from) != send.Nonce()+1 {
 				t.Fatalf("balance or fee %d -> %d", i, j)
 			}
@@ -310,6 +338,16 @@ func TestNativePQSharedLedger(t *testing.T) {
 				t.Fatalf("replayed nonce: %v", err)
 			}
 			t.Logf("%#x -> %#x: 100 BFT, gas %d, fee %s wei", kinds[i], kinds[j], r.GasUsed, fee)
+		}
+	}
+	if len(pending) != 121 || h.GasUsed != uint64(len(pending))*21000 {
+		t.Fatal("missing transfer or unexpected gas")
+	}
+	for _, from := range addresses {
+		want := new(big.Int).Mul(big.NewInt(500), big.NewInt(params.Ether))
+		want.Sub(want, new(big.Int).Mul(fee, big.NewInt(int64(len(addresses)))))
+		if want.Cmp(st.GetBalance(from)) != 0 || st.GetNonce(from) != uint64(len(addresses)) {
+			t.Fatal("final sender balance or nonce")
 		}
 	}
 	testPooledTransactionExchange(t, pending)
@@ -336,18 +374,24 @@ func TestNativePQSharedLedger(t *testing.T) {
 	}
 	finish()
 	start()
+	// Every signer calls a contract created by every signer. Gas differs for
+	// the initial write and later writes, so compare like-for-like per round.
+	for round := range addresses {
+		for i, from := range addresses {
+			addr := contracts[(i+1+round)%len(contracts)]
+			word := common.BigToHash(big.NewInt(42))
+			r := submit(i, sign(i, &addr, big.NewInt(3), 200000, price, word[:]), true)
+			if st.GetState(addr, common.Hash{}) != from.Hash() || st.GetState(addr, common.BigToHash(big.NewInt(1))) != from.Hash() ||
+				st.GetState(addr, common.BigToHash(big.NewInt(2))) != word || len(r.Logs) != 1 || st.GetBalance(addr).Cmp(big.NewInt(10+3*int64(round))) != 0 {
+				t.Fatalf("CALL from %d", i)
+			}
+			if i > 0 && r.GasUsed != callGas {
+				t.Fatal("call gas mismatch")
+			}
+			callGas = r.GasUsed
+		}
+	}
 	for i, from := range addresses {
-		addr := contracts[(i+1)%len(contracts)]
-		word := common.BigToHash(big.NewInt(42))
-		r := submit(i, sign(i, &addr, big.NewInt(3), 200000, price, word[:]), true)
-		if st.GetState(addr, common.Hash{}) != from.Hash() || st.GetState(addr, common.BigToHash(big.NewInt(1))) != from.Hash() ||
-			st.GetState(addr, common.BigToHash(big.NewInt(2))) != word || len(r.Logs) != 1 || st.GetBalance(addr).Cmp(big.NewInt(10)) != 0 {
-			t.Fatalf("CALL from %d", i)
-		}
-		if i > 0 && r.GasUsed != callGas {
-			t.Fatal("call gas mismatch")
-		}
-		callGas = r.GasUsed
 		before := new(big.Int).Set(st.GetBalance(from))
 		fail := submit(i, sign(i, &reverter, big.NewInt(12), 50000, price, []byte{1}), false)
 		before.Sub(before, new(big.Int).Mul(price, new(big.Int).SetUint64(fail.GasUsed)))
@@ -356,5 +400,77 @@ func TestNativePQSharedLedger(t *testing.T) {
 		}
 	}
 	finish()
-	t.Logf("all four accounts: CREATE %d, CALL %d gas", deploymentGas, callGas)
+	t.Logf("all %d accounts: CREATE %d, repeat CALL %d gas", len(keys), deploymentGas, callGas)
+
+	// Each account contributes an independent sequence with a transfer, a
+	// creation and a call. Rotate their order while preserving sender nonces.
+	start()
+	for pass := range 3 {
+		for i := range addresses {
+			switch (i + pass) % 3 {
+			case 0:
+				submit(i, sign(i, &addresses[(i+1)%len(addresses)], amount, 21000, price, nil), true)
+			case 1:
+				submit(i, sign(i, nil, big.NewInt(7), 300000, price, init), true)
+			case 2:
+				submit(i, sign(i, &contracts[i], big.NewInt(3), 200000, price, []byte{1}), true)
+			}
+		}
+	}
+	finish()
+	t.Run("all_signer_sets", func(t *testing.T) {
+		testAllSignerSets(t, e, initial, h, pending, len(keys))
+	})
+}
+
+// Each non-empty subset is a different block built on the same parent.
+// Decode before replay so the importing node must verify the signatures
+// again, independently of the sender cache used to construct the block.
+func testAllSignerSets(t *testing.T, e *Ethereum, parent *state.StateDB, header *types.Header, all types.Transactions, count int) {
+	bc := e.blockchain
+	processor := core.NewStateProcessor(bc.Config(), bc, e.engine)
+	validator := core.NewBlockValidator(bc.Config(), bc, e.engine)
+	var blocks, transactions int
+	for mask := 1; mask < 1<<count; mask++ {
+		var selection types.Transactions
+		for i, tx := range all {
+			if mask&(1<<(i%count)) != 0 {
+				selection = append(selection, tx)
+			}
+		}
+		h := types.CopyHeader(header)
+		h.GasUsed = 0
+		built := parent.Copy()
+		receipts, _, gas, err := processor.Process(types.NewBlock(h, selection, nil, nil, new(trie.Trie)), built, vm.Config{})
+		if err != nil || len(receipts) != len(selection) {
+			t.Fatalf("set %#x execution: %v", mask, err)
+		}
+		for i, r := range receipts {
+			if r.Status != types.ReceiptStatusSuccessful || r.Type != selection[i].Type() || r.TxHash != selection[i].Hash() {
+				t.Fatalf("set %#x receipt %d", mask, i)
+			}
+		}
+		h.GasUsed = gas
+		h.Root = built.IntermediateRoot(true)
+		block := types.NewBlock(h, selection, nil, receipts, new(trie.Trie))
+		wire, err := rlp.EncodeToBytes(block)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var imported types.Block
+		if err = rlp.DecodeBytes(wire, &imported); err != nil || types.DeriveSha(imported.Transactions(), new(trie.Trie)) != block.TxHash() {
+			t.Fatalf("set %#x transaction root: %v", mask, err)
+		}
+		replayed := parent.Copy()
+		got, _, used, err := processor.Process(&imported, replayed, vm.Config{})
+		if err != nil {
+			t.Fatalf("set %#x replay: %v", mask, err)
+		}
+		if err = validator.ValidateState(&imported, replayed, got, used); err != nil {
+			t.Fatalf("set %#x state: %v", mask, err)
+		}
+		blocks++
+		transactions += len(selection)
+	}
+	t.Logf("%d signer sets, %d replayed transactions", blocks, transactions)
 }
