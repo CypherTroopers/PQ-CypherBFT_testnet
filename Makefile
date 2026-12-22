@@ -2,7 +2,7 @@
 # with Go source code. If you know what GOPATH is then you probably
 # don't need to bother with make.
 
-.PHONY: cypher android ios cypher-cross evm all test clean
+.PHONY: cypher dual-wallet android ios cypher-cross evm all test clean
 .PHONY: cypher-linux cypher-linux-386 cypher-linux-amd64 cypher-linux-mips64 cypher-linux-mips64le
 .PHONY: cypher-linux-arm cypher-linux-arm-5 cypher-linux-arm-6 cypher-linux-arm-7 cypher-linux-arm64
 .PHONY: cypher-darwin cypher-darwin-386 cypher-darwin-amd64
@@ -25,6 +25,10 @@ cypher:
 		mv -f "$$tmp" "$(GOBIN)/qc"
 	@echo "Built $(GOBIN)/cypher and $(GOBIN)/qc."
 	@echo "Run \"$(GOBIN)/cypher\" to launch cypher."
+
+dual-wallet:
+	npm --prefix contracts/dual ci --ignore-scripts --no-audit --no-fund
+	npm --prefix contracts/dual run build
 
 bootnode:
 	$(GORUN) build/ci.go install ./cmd/bootnode

@@ -1,5 +1,6 @@
 /build/bin/
 /build/cache/
+/contracts/dual/node_modules/
 /PQ/air/target/
 /target/
 /chaindb*/

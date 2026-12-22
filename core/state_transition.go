@@ -20,7 +20,6 @@ import (
 	"errors"
 	"math"
 	"math/big"
-	"slices"
 
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/core/types"
@@ -224,7 +223,7 @@ func IsFixedTransferRecipient(c *params.ChainConfig, n *big.Int, db vm.StateDB, 
 		return false
 	}
 	rules := c.ExecutionConfig(n).Rules(n, c.IsShanghai(n), 0)
-	return !slices.Contains(ethvm.ActivePrecompiles(rules), addr)
+	return !vm.IsExecutionPrecompile(c, rules, addr)
 }
 
 // TransitionDb will transition the state by applying the current message and

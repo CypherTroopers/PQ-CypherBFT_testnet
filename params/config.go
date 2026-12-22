@@ -29,6 +29,9 @@ import (
 	ethparams "github.com/ethereum/go-ethereum/params"
 )
 
+// NewchainID identifies the PQ-from-genesis EVM network.
+const NewchainID = 1616666
+
 // Genesis hashes to enforce below configs on.
 var (
 	MainnetGenesisHash       = common.HexToHash("0x5fff170bd0245ddd2b5acee43d7ff1c41dc4b34984560a010a3edd07f77c4a3c")
@@ -70,7 +73,7 @@ var CheckpointOracles = map[common.Hash]*CheckpointOracleConfig{
 var (
 	// MainnetChainConfig activates all scheduled Newchain execution rules at genesis.
 	MainnetChainConfig = &ChainConfig{
-		ChainID:             big.NewInt(1616666),
+		ChainID:             big.NewInt(NewchainID),
 		TxTimeMillis:        true,
 		HomesteadBlock:      big.NewInt(0),
 		DAOForkBlock:        nil,

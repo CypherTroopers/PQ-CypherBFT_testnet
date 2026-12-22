@@ -54,7 +54,6 @@ import (
 	"github.com/ethereum/go-ethereum/consensus/misc/eip4844"
 	ethcore "github.com/ethereum/go-ethereum/core"
 	eth "github.com/ethereum/go-ethereum/core/types"
-	ethvm "github.com/ethereum/go-ethereum/core/vm"
 	ethparams "github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
 )
@@ -2627,7 +2626,7 @@ func (s *PublicEthereumAPI) Config(ctx context.Context) (map[string]interface{},
 		cfg := c.ExecutionConfig(n)
 		id := forkid.IDAt(c, genesis.Hash(), n.Uint64())
 		precompiles := make(map[string]ethcommon.Address)
-		for addr, p := range ethvm.ActivePrecompiledContracts(cfg.Rules(n, c.IsShanghai(n), 0)) {
+		for addr, p := range vm.ExecutionPrecompiles(c, cfg.Rules(n, c.IsShanghai(n), 0)) {
 			precompiles[p.Name()] = addr
 		}
 		contracts := make(map[string]ethcommon.Address)

@@ -22,13 +22,14 @@ import (
 // and journal. Only transaction-scoped data lives here. A reverted call frame
 // must roll back both journals to the same snapshot.
 type executionState struct {
-	db        StateDB
-	warm      map[common.Address]bool
-	slots     map[storageSlot]bool
-	transient map[storageSlot]common.Hash
-	created   map[common.Address]bool
-	undo      []func()
-	snapshots map[int]int
+	db           StateDB
+	dualVerifier bool
+	warm         map[common.Address]bool
+	slots        map[storageSlot]bool
+	transient    map[storageSlot]common.Hash
+	created      map[common.Address]bool
+	undo         []func()
+	snapshots    map[int]int
 }
 
 type storageSlot struct {
@@ -132,6 +133,10 @@ func (s *executionState) Prepare(r params.Rules, from, coinbase common.Address, 
 	}
 	for _, a := range pre {
 		s.warm[a] = true
+	}
+	// ApplyMessage prepares the access list again using upstream addresses.
+	if s.dualVerifier {
+		s.warm[dualVerifierAddress] = true
 	}
 	for _, t := range list {
 		s.warm[t.Address] = true

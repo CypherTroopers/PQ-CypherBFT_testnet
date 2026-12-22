@@ -219,6 +219,123 @@ or create a new mining wallet locally.
 ./build/bin/cypher --datadir chaindbname account newpq
 ```
 
+#### Optional EVM co-signing key
+
+Run the first command once to create an ML-DSA-44 key for use alongside
+an ECDSA owner. Use the second command to read its public key again.
+Both commands run offline and prompt for the passphrase in the terminal.
+
+```sh
+./build/bin/cypher --datadir chaindbname account newpq --evm
+./build/bin/cypher --datadir chaindbname account pqpublic --evm "<EVM key ID>"
+```
+
+Back up the encrypted file in `chaindbname/keystore/evm-pq/` and keep the
+passphrase separately. The key ID is a local file identifier. **Never send
+CPH to the key ID.** Creating a key leaves existing account authorization,
+mining wallets and reward addresses unchanged.
+
+#### ERC-4337 smart account on Newchain
+
+This testnet wallet creates a **separate contract address**. Existing
+MetaMask accounts can continue to use ECDSA as usual. Registering an owner
+does not move any balance or change the address that receives mining rewards.
+The new account requires both signatures for each transfer or contract call.
+Receiving CPH and checking balances require no signature.
+
+The account has an immutable ECDSA owner, ML-DSA-44 key commitment and
+EntryPoint. There is no recovery key, upgrade function or single-key
+withdrawal. **Losing either key can permanently lock funds.** Back up and
+check both keys before funding the account. Use test funds only. This code
+has not undergone an independent audit.
+
+##### Build and set up
+
+Use matching binaries on every node before starting the fresh testnet.
+The verifier changes EVM execution from genesis on Newchain, even though
+the genesis file is unchanged. The wallet build separately requires Node.js
+and npm. The node build has no npm dependency.
+
+```sh
+make cypher
+make dual-wallet
+```
+
+On the machine running MetaMask, serve only the generated static wallet
+directory on loopback. Keep the keystore and signed files outside it.
+
+```sh
+python3 -m http.server 8787 --bind 127.0.0.1 --directory ./build/bin/dual
+```
+
+1. Generate a dedicated key with `account newpq --evm` as described above.
+   Record its local ID and public key hash. Keep the encrypted file on your
+   signing device. Never enter a passphrase or private key in the browser.
+2. Open `http://127.0.0.1:8787/`. Connect a funded MetaMask account to
+   Newchain (chain ID 1616666) using a trusted RPC.
+3. In **Account setup**, enter the direct deployment **transaction hash**
+   of the shared [EntryPoint v0.8.0](https://github.com/eth-infinitism/account-abstraction/releases/tag/v0.8.0).
+   On a fresh network, one operator can use **Deploy EntryPoint** under
+   **Create a new account** and share that hash. The client checks the
+   creation code and receipt. The account trusts this EntryPoint, so verify
+   deployment provenance before funding any account created by other tools.
+4. Paste the 1,312-byte public key, select **Deploy smart account** and
+   compare the owner and PQ key hash against your records. Confirm deployment
+   in MetaMask. Save both deployment transaction hashes and the new address.
+   Reopen with the same owner, both hashes and **Open account**.
+5. Wait for the confirmed deployment and account checks, then send a small
+   amount of test CPH to the smart account. Leave CPH in MetaMask to cover
+   outer transaction fees. The wallet shows the account balance and the
+   EntryPoint gas deposit separately.
+
+##### Send CPH or call a contract
+
+1. Enter a destination, CPH amount and optional hex data. Leave `0x` for
+   a transfer. For a contract call the contract sees the smart account as
+   `msg.sender`. Review the operation and sign the EIP-712 message in MetaMask.
+2. Save `request.json` and keep the page open. On the signing device run
+   the following command using your local key ID and the downloaded file.
+
+   ```sh
+   ./build/bin/cypher --datadir chaindbname account signuserop "<EVM key ID>" request.json
+   ```
+
+   The offline command rebuilds the digest and checks the owner signature.
+   Verify the EntryPoint, account, owner, PQ key hash, destination, amount,
+   maximum fee, nonce and complete call data against your intended operation.
+   Approve and unlock the EVM key in the terminal. The command creates
+   `request.json.sig` and refuses to overwrite an existing signature file.
+3. Select that file and approve submission. Keep it private until then.
+   Anyone receiving the signed operation can relay it until its nonce is
+   used, even if you later dismiss the outer transaction in MetaMask.
+   The client sends one operation directly via `handleOps`. MetaMask pays
+   the outer fee and receives the EntryPoint reimbursement. Confirm this
+   second transaction in MetaMask and check the reported `UserOperationEvent`.
+   A failed inner call can still consume the nonce and gas.
+
+##### Verification and integration test
+
+The wallet uses the [ERC-4337](https://eips.ethereum.org/EIPS/eip-4337)
+v0.8 packed operation with nonce key zero, one `execute(address,uint256,bytes)`
+call, empty init code and no paymaster. It needs no public bundler endpoint.
+Both keys sign the same `userOpHash` with the chain and EntryPoint in the
+EIP-712 domain. The ML-DSA context is `Cypherium/EVM/dual/ML-DSA-44/v1`.
+
+The Newchain PQ-from-genesis Osaka rules enable `CPH_DUAL_VERIFY` at
+`0x0000000000000000000000000000000000000c44` for 25,000 gas. Its input
+concatenates the digest (32 bytes), owner (20), Keccak-256 of the public
+key (32) and operation signature (3,797). The signature contains canonical
+low-S ECDSA (65 bytes with parity 0 or 1), the ML-DSA-44 public key (1,312)
+and ML-DSA-44 signature (2,420). The verifier returns a 32-byte word equal
+to one on success and zero for invalid input.
+
+After building the wallet, run the focused tests with a temporary in-memory
+chain and generated keys.
+
+```sh
+go test -mod=readonly -tags dualaccount ./crypto ./cmd/cypher ./core ./eth -run '^TestEVMDual' -count=1
+```
+
 #### Initialize the database
 
 ```sh

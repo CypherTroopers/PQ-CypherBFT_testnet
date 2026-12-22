@@ -17,9 +17,15 @@
 package main
 
 import (
+	"bytes"
+	"crypto/mldsa"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/ioutil"
+	"math/big"
+	"os"
 	"path/filepath"
 
 	"github.com/cypherium/cypher/PQ"
@@ -27,13 +33,22 @@ import (
 	"github.com/cypherium/cypher/accounts/keystore"
 	"github.com/cypherium/cypher/cmd/utils"
 	"github.com/cypherium/cypher/common"
+	"github.com/cypherium/cypher/common/hexutil"
 	"github.com/cypherium/cypher/console/prompt"
 	"github.com/cypherium/cypher/crypto"
 	"github.com/cypherium/cypher/log"
+	"github.com/cypherium/cypher/params"
+	"github.com/ethereum/go-ethereum/accounts/abi"
+	ethcommon "github.com/ethereum/go-ethereum/common"
 	cli "gopkg.in/urfave/cli.v1"
 )
 
 var (
+	evmPQFlag = cli.BoolFlag{
+		Name:  "evm",
+		Usage: "Use the separate EVM co-signing key directory (keystore/evm-pq)",
+	}
+
 	walletCommand = cli.Command{
 		Name:      "wallet",
 		Usage:     "Manage Ethereum presale wallets",
@@ -132,15 +147,22 @@ password to file or expose in any other way.
 			},
 			{
 				Name:   "newpq",
-				Usage:  "Create an encrypted PQ mining wallet and print its Genesis public key",
+				Usage:  "Create an encrypted mining or --evm co-signing key and show its public key",
 				Action: utils.MigrateFlags(accountPQ),
-				Flags:  []cli.Flag{utils.DataDirFlag, utils.KeyStoreDirFlag},
+				Flags:  []cli.Flag{utils.DataDirFlag, utils.KeyStoreDirFlag, evmPQFlag},
 			},
 			{
 				Name:      "pqpublic",
-				ArgsUsage: "<PQ wallet address>",
-				Usage:     "Show the Genesis public key of a local PQ mining wallet",
+				ArgsUsage: "<PQ wallet address or EVM key ID>",
+				Usage:     "Show a mining or --evm co-signing public key",
 				Action:    utils.MigrateFlags(accountPQ),
+				Flags:     []cli.Flag{utils.DataDirFlag, utils.KeyStoreDirFlag, evmPQFlag},
+			},
+			{
+				Name:      "signuserop",
+				ArgsUsage: "<EVM key ID> <request.json>",
+				Usage:     "Review a Newchain ERC-4337 operation and add the ML-DSA-44 signature offline",
+				Action:    utils.MigrateFlags(signUserOp),
 				Flags:     []cli.Flag{utils.DataDirFlag, utils.KeyStoreDirFlag},
 			},
 			{
@@ -382,31 +404,42 @@ func accountCreate25519(ctx *cli.Context) error {
 	return nil
 }
 
-// Initial validators need their public keys before a chain exists. Use the
-// same encrypted files as personal.newPQAccount without starting a node.
-func accountPQ(ctx *cli.Context) error {
-	create := ctx.Command.Name == "newpq"
-	if (create && ctx.NArg() != 0) || (!create && (ctx.NArg() != 1 || !common.IsHexAddress(ctx.Args().First()))) {
-		return errors.New("use account newpq or account pqpublic <PQ wallet address>")
-	}
-	if !prompt.Stdin.SupportsPasswordPrompt() {
-		return errors.New("PQ wallet requires a terminal that can hide input")
-	}
+// Keep EVM co-signing keys outside the mining wallet list. Both use the
+// encrypted .pq format and can be created before starting a node.
+func pqKeyDirectory(ctx *cli.Context, evm bool) (string, error) {
 	cfg := gethConfig{Node: defaultNodeConfig()}
 	if file := ctx.GlobalString(configFileFlag.Name); file != "" {
 		if err := loadConfig(file, &cfg); err != nil {
-			return err
+			return "", err
 		}
 	}
 	utils.SetNodeConfig(ctx, &cfg.Node)
 	_, _, keydir, err := cfg.Node.AccountConfig()
 	if err != nil {
-		return err
+		return "", err
 	}
 	if keydir == "" {
-		return errors.New("specify --datadir or --keystore for the PQ wallet")
+		return "", errors.New("specify --datadir or --keystore for the PQ wallet")
 	}
-	dir := filepath.Join(keydir, "pq")
+	if evm {
+		return filepath.Join(keydir, "evm-pq"), nil
+	}
+	return filepath.Join(keydir, "pq"), nil
+}
+
+func accountPQ(ctx *cli.Context) error {
+	create := ctx.Command.Name == "newpq"
+	if (create && ctx.NArg() != 0) || (!create && (ctx.NArg() != 1 || !common.IsHexAddress(ctx.Args().First()))) {
+		return errors.New("use account newpq [--evm] or account pqpublic [--evm] <key ID>")
+	}
+	if !prompt.Stdin.SupportsPasswordPrompt() {
+		return errors.New("PQ wallet requires a terminal that can hide input")
+	}
+	evm := ctx.Bool(evmPQFlag.Name)
+	dir, err := pqKeyDirectory(ctx, evm)
+	if err != nil {
+		return err
+	}
 	pass := utils.GetPassPhrase("Enter the PQ wallet passphrase.", create)
 	var addr common.Address
 	if create {
@@ -422,8 +455,185 @@ func accountPQ(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	fmt.Println("PQ mining address", addr.Hex())
-	fmt.Println("Genesis public key", common.HexString(key.PublicKey().Bytes()))
+	if evm {
+		fmt.Println("EVM co-signing key ID (local lookup only)", addr.Hex())
+		fmt.Println("ML-DSA-44 public key", "0x"+common.HexString(key.PublicKey().Bytes()))
+		fmt.Println("PQ key hash", crypto.Keccak256Hash(key.PublicKey().Bytes()).Hex())
+	} else {
+		fmt.Println("PQ mining address", addr.Hex())
+		fmt.Println("Genesis public key", common.HexString(key.PublicKey().Bytes()))
+	}
+	return nil
+}
+
+// The offline signer accepts one explicit execute call on a deployed account.
+// Keep the factory and paymaster fields empty. Never accept opaque callData
+// or a digest as a substitute for the operation the user reviews.
+type dualRequest struct {
+	ChainID              uint64         `json:"chainId"`
+	EntryPoint           common.Address `json:"entryPoint"`
+	Sender               common.Address `json:"sender"`
+	Owner                common.Address `json:"owner"`
+	PQKeyHash            common.Hash    `json:"pqKeyHash"`
+	Nonce                hexutil.Uint64 `json:"nonce"`
+	To                   common.Address `json:"to"`
+	Value                *hexutil.Big   `json:"value"`
+	Data                 hexutil.Bytes  `json:"data"`
+	VerificationGasLimit hexutil.Uint64 `json:"verificationGasLimit"`
+	CallGasLimit         hexutil.Uint64 `json:"callGasLimit"`
+	PreVerificationGas   hexutil.Uint64 `json:"preVerificationGas"`
+	MaxPriorityFeePerGas *hexutil.Big   `json:"maxPriorityFeePerGas"`
+	MaxFeePerGas         *hexutil.Big   `json:"maxFeePerGas"`
+	UserOpHash           common.Hash    `json:"userOpHash"`
+	ECDSA                hexutil.Bytes  `json:"ecdsaSignature"`
+}
+
+const packedOpType = "PackedUserOperation(address sender,uint256 nonce,bytes initCode,bytes callData,bytes32 accountGasLimits,uint256 preVerificationGas,bytes32 gasFees,bytes paymasterAndData)"
+
+// operationHash reconstructs EntryPoint v0.8's EIP-712 hash from local fields.
+// The uint64 nonce selects the standard nonce key zero.
+func (r *dualRequest) operationHash() (common.Hash, error) {
+	var zero common.Hash
+	if r.ChainID != params.NewchainID || r.EntryPoint == (common.Address{}) || r.Sender == (common.Address{}) ||
+		r.Owner == (common.Address{}) || r.PQKeyHash == zero || r.To == (common.Address{}) {
+		return zero, errors.New("expected Newchain, a deployed account, both keys and a nonzero recipient")
+	}
+	if r.Value == nil || len(r.Data) > 48*1024 || r.MaxFeePerGas == nil || r.MaxPriorityFeePerGas == nil ||
+		r.MaxFeePerGas.ToInt().Sign() <= 0 || r.MaxFeePerGas.ToInt().BitLen() > 120 ||
+		r.MaxPriorityFeePerGas.ToInt().Cmp(r.MaxFeePerGas.ToInt()) > 0 ||
+		r.VerificationGasLimit == 0 || r.CallGasLimit == 0 || r.PreVerificationGas == 0 {
+		return zero, errors.New("invalid call, gas limits or fees")
+	}
+	addr, _ := abi.NewType("address", "", nil)
+	amount, _ := abi.NewType("uint256", "", nil)
+	data, _ := abi.NewType("bytes", "", nil)
+	args, err := (abi.Arguments{{Type: addr}, {Type: amount}, {Type: data}}).Pack(
+		ethcommon.Address(r.To), r.Value.ToInt(), []byte(r.Data))
+	if err != nil {
+		return zero, err
+	}
+	word := func(v uint64) []byte { return new(big.Int).SetUint64(v).FillBytes(make([]byte, 32)) }
+	pair := func(hi, lo *big.Int) []byte {
+		buf := make([]byte, 32)
+		hi.FillBytes(buf[:16])
+		lo.FillBytes(buf[16:])
+		return buf
+	}
+	domain := crypto.Keccak256(
+		crypto.Keccak256([]byte("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)")),
+		crypto.Keccak256([]byte("ERC4337")), crypto.Keccak256([]byte("1")), word(r.ChainID), r.EntryPoint.Hash().Bytes())
+	callHash := crypto.Keccak256(crypto.Keccak256([]byte("execute(address,uint256,bytes)"))[:4], args)
+	gas := pair(new(big.Int).SetUint64(uint64(r.VerificationGasLimit)), new(big.Int).SetUint64(uint64(r.CallGasLimit)))
+	fees := pair(r.MaxPriorityFeePerGas.ToInt(), r.MaxFeePerGas.ToInt())
+	empty := crypto.Keccak256(nil)
+	op := crypto.Keccak256(crypto.Keccak256([]byte(packedOpType)), r.Sender.Hash().Bytes(),
+		word(uint64(r.Nonce)), empty, callHash, gas, word(uint64(r.PreVerificationGas)), fees, empty)
+	return crypto.Keccak256Hash([]byte{0x19, 0x01}, domain, op), nil
+}
+
+func readDualRequest(file string) (*dualRequest, error) {
+	f, err := os.Open(file)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 128*1024 {
+		return nil, errors.New("expected a regular request file up to 128 KiB")
+	}
+	var r dualRequest
+	dec := json.NewDecoder(io.LimitReader(f, 128*1024+1))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&r); err != nil || dec.Decode(new(any)) != io.EOF {
+		return nil, errors.New("expected one valid dual account request")
+	}
+	digest, err := r.operationHash()
+	if err != nil {
+		return nil, err
+	}
+	if digest != r.UserOpHash || len(r.ECDSA) != crypto.SignatureLength {
+		return nil, errors.New("operation hash or ECDSA length mismatch")
+	}
+	// MetaMask returns 27/28. Only the canonical 0/1 parity goes on chain.
+	if v := r.ECDSA[64]; v == 27 || v == 28 {
+		r.ECDSA[64] -= 27
+	}
+	if !crypto.VerifyEVMOwner(digest, r.Owner, r.ECDSA) {
+		return nil, errors.New("owner signature mismatch")
+	}
+	return &r, nil
+}
+
+func (r *dualRequest) cosign(key *mldsa.PrivateKey) (hexutil.Bytes, error) {
+	digest, err := r.operationHash()
+	if err != nil || digest != r.UserOpHash {
+		return nil, errors.New("operation changed")
+	}
+	public := key.PublicKey().Bytes()
+	if crypto.Keccak256Hash(public) != r.PQKeyHash {
+		return nil, errors.New("selected EVM key does not match the account commitment")
+	}
+	sig, err := crypto.SignEVMDual(digest, r.Owner, r.ECDSA, key)
+	if err != nil {
+		return nil, err
+	}
+	payload := bytes.Join([][]byte{r.ECDSA, public, sig}, nil)
+	if !crypto.VerifyEVMDualPayload(digest, r.Owner, r.PQKeyHash, payload) {
+		return nil, errors.New("dual signature self-check failed")
+	}
+	return payload, nil
+}
+
+func signUserOp(ctx *cli.Context) error {
+	if ctx.NArg() != 2 || !common.IsHexAddress(ctx.Args().First()) {
+		return errors.New("use account signuserop <EVM key ID> <request.json>")
+	}
+	if !prompt.Stdin.SupportsPasswordPrompt() {
+		return errors.New("co-signing requires a terminal that can hide input")
+	}
+	dir, err := pqKeyDirectory(ctx, true)
+	if err != nil {
+		return err
+	}
+	id, file := common.HexToAddress(ctx.Args().First()), ctx.Args().Get(1)
+	r, err := readDualRequest(file)
+	if err != nil {
+		return err
+	}
+	gas := new(big.Int)
+	for _, limit := range []hexutil.Uint64{r.VerificationGasLimit, r.CallGasLimit, r.PreVerificationGas} {
+		gas.Add(gas, new(big.Int).SetUint64(uint64(limit)))
+	}
+	maximum := new(big.Int).Mul(gas, r.MaxFeePerGas.ToInt())
+	cph := func(v *big.Int) string { return new(big.Rat).SetFrac(v, big.NewInt(params.Ether)).FloatString(18) }
+	fmt.Printf("Newchain %d  EntryPoint %s\nAccount %s  Nonce %d\nOwner %s  EVM key ID %s\n",
+		r.ChainID, r.EntryPoint.Hex(), r.Sender.Hex(), uint64(r.Nonce), r.Owner.Hex(), id.Hex())
+	fmt.Println("PQ key hash", r.PQKeyHash.Hex())
+	fmt.Printf("To %s\nValue %s CPH\nMaximum account fee %s CPH\nData %s\nUser operation hash %s\n",
+		r.To.Hex(), cph(r.Value.ToInt()), cph(maximum), r.Data.String(), r.UserOpHash.Hex())
+	ok, err := prompt.Stdin.PromptConfirm("Verify the account, destination, amount, fee and call data. Co-sign?")
+	if err != nil || !ok {
+		return errors.New("co-signing cancelled")
+	}
+	key, err := pq.OpenAccount(dir, id, utils.GetPassPhrase("Enter the EVM co-signing passphrase.", false))
+	if err != nil {
+		return err
+	}
+	signature, err := r.cosign(key)
+	if err != nil {
+		return err
+	}
+	out := file + ".sig"
+	f, err := os.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	err = json.NewEncoder(f).Encode(map[string]any{"userOpHash": r.UserOpHash, "signature": signature})
+	closeErr := f.Close()
+	if err != nil || closeErr != nil {
+		return errors.Join(err, closeErr)
+	}
+	fmt.Printf("Signed operation written to %q. Keep it private until submission.\n", out)
 	return nil
 }
 
