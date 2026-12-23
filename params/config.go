@@ -95,6 +95,7 @@ var (
 		BlobBlock:           nil,
 		PragueBlock:         big.NewInt(0),
 		OsakaBlock:          big.NewInt(0),
+		SelfDelegationBlock: big.NewInt(0),
 		AmsterdamBlock:      nil,
 
 		// Newchain starts with ML-DSA-44 seats and QUIC. There is no

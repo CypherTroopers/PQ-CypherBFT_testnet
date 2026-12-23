@@ -133,17 +133,28 @@ the precise transaction header time. A trace `blockOverrides.time` is
 already in seconds. Use a fresh database for this genesis. Do not mix
 nodes initialized with the earlier Newchain genesis.
 
-### Optional EIP-7851 and EIP-8151 activation
+### EIP-7851 and EIP-8151 at genesis
 
 The execution engine uses [Geth v1.17.12](https://github.com/ethereum/go-ethereum/releases/tag/v1.17.12).
-The bundled Newchain genesis leaves both EIPs unscheduled. To test them on a
-separate network, set `"selfDelegationBlock": 0` inside the genesis `config`
-object before initializing fresh data directories. A positive value schedules
-both changes at that transaction block, after Osaka is available. All nodes
-must use the same height. A height of zero changes neither the genesis hash
-nor the fork ID, so keep that network isolated from peers using other rules.
-Reopening the database retains the schedule. Re-initialization cannot move
-an activation that has already occurred.
+Newchain (1616666) activates both EIPs at transaction block 0. The built-in
+schedule and the bundled `genesis.json` both set `selfDelegationBlock` to 0.
+Rebuild with `make cypher` and initialize a fresh database on each node.
+The node rejects databases initialized with the earlier, unscheduled rules.
+Coordinate the reset before connecting to peers. The genesis hashes and fork
+ID are unchanged, so the handshake cannot distinguish these rules from the
+previous release.
+
+For a new data directory, use `./start-miner.sh --setup-only`. If you already
+removed only `cypher/chaindata` and kept `cypher/nodekey`, the launcher will
+refuse to overwrite the incomplete directory. Keep the node stopped and run
+the following from the updated checkout with the original data directory.
+Keep `keystore/` and `cypher/nodekey` in place.
+
+```bash
+data=${CYPHER_DATADIR:-"$HOME/chaindb-1616666"}
+test -s "$data/cypher/nodekey" && test ! -e "$data/cypher/chaindata" &&
+  ./build/bin/cypher --datadir "$data" init ./genesis.json
+```
 
 * [EIP-7851](https://eips.ethereum.org/EIPS/eip-7851) adds `SETSELFDELEGATE`
   (`0xa7`). In this release it runs in an already delegated account, typically
@@ -268,7 +279,7 @@ signature implementations as a static library under `build/cache/`. The
 first build downloads a pinned source archive and checks its SHA-256.
 `make geth` verifies the upstream module against `go.sum` and applies
 [`build/geth.patch`](build/geth.patch) to a local copy under `build/cache/`.
-This keeps the Osaka instruction set for the two optional EIPs and adapts
+This keeps the Osaka instruction set for the two additional EIPs and adapts
 Geth's WebTransport client to the existing QUIC dependency. The shared Go
 module cache stays unmodified. `make cypher` and `make pq-crypto` include
 this step. For direct Go tests on Linux, prepare both dependencies first.

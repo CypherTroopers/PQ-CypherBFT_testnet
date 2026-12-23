@@ -35610,6 +35610,7 @@
     "pqActivationKeyHeight": 0,
     "pragueBlock": 0,
     "rnetQUICKeyHeight": 0,
+    "selfDelegationBlock": 0,
     "shanghaiBlock": 0,
     "txTimeMillis": true
   },

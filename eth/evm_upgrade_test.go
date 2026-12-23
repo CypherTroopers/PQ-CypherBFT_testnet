@@ -58,6 +58,8 @@ func traceCallClientAt(t *testing.T, selfDelegation *big.Int) (*rpc.Client, *Eth
 		t.Fatal(err)
 	}
 	if selfDelegation != nil {
+		// A delayed test fork needs a distinct genesis from the pinned network.
+		tx.Nonce++
 		tx.Config.SelfDelegationBlock = selfDelegation
 		key.Config.SelfDelegationBlock = selfDelegation
 	}
@@ -68,7 +70,7 @@ func traceCallClientAt(t *testing.T, selfDelegation *big.Int) (*rpc.Client, *Eth
 	if err != nil {
 		t.Fatal(err)
 	}
-	if selfDelegation != nil && !cfg.IsSelfDelegation(selfDelegation) {
+	if selfDelegation != nil && (cfg.SelfDelegationBlock == nil || cfg.SelfDelegationBlock.Cmp(selfDelegation) != 0) {
 		t.Fatal("self-delegation fork was not configured")
 	}
 	engine := ethash.NewTester()
@@ -872,7 +874,7 @@ func (c *delegationTestChain) StateAt(root common.Hash) (*state.StateDB, error) 
 }
 
 func TestEIP7851BlockAndPool(t *testing.T) {
-	_, e := traceCallClientAt(t, big.NewInt(1))
+	_, e := traceCallClient(t)
 	bc := e.blockchain
 	cfg, parent := bc.Config(), bc.CurrentBlock()
 	st, err := bc.StateAt(parent.Root())
@@ -1013,12 +1015,23 @@ func TestEIP7851BlockAndPool(t *testing.T) {
 }
 
 func TestTraceCallSelfDelegation(t *testing.T) {
-	client, e := traceCallClientAt(t, big.NewInt(1))
+	t.Run("Newchain genesis", func(t *testing.T) {
+		client, e := traceCallClient(t)
+		checkSelfDelegationRPC(t, client, e, true)
+	})
+	t.Run("custom fork at block one", func(t *testing.T) {
+		client, e := traceCallClientAt(t, big.NewInt(1))
+		checkSelfDelegationRPC(t, client, e, false)
+	})
+}
+
+func checkSelfDelegationRPC(t *testing.T, client *rpc.Client, e *Ethereum, atGenesis bool) {
+	t.Helper()
 	var forks struct {
 		Current, Next *struct{ ActivationBlock uint64 }
 	}
-	if err := client.Call(&forks, "eth_config"); err != nil || forks.Current == nil || forks.Next == nil ||
-		forks.Current.ActivationBlock != 0 || forks.Next.ActivationBlock != 1 {
+	if err := client.Call(&forks, "eth_config"); err != nil || forks.Current == nil || forks.Current.ActivationBlock != 0 ||
+		(atGenesis && forks.Next != nil) || (!atGenesis && (forks.Next == nil || forks.Next.ActivationBlock != 1)) {
 		t.Fatal("RPC fork schedule", err)
 	}
 	key, err := crypto.GenerateKey()
@@ -1038,12 +1051,14 @@ func TestTraceCallSelfDelegation(t *testing.T) {
 		StructLogs []struct{ Op string }
 	}
 	trace := map[string]any{"stateOverrides": overrides}
-	if err := client.Call(&result, "debug_traceCall", args, "latest", trace); err != nil || !result.Failed {
-		t.Fatal("opcode accepted before activation", err)
-	}
-	if err := client.Call(&result, "debug_traceCall", args, "pending", trace); err != nil || result.Failed ||
-		result.Gas != 30103 || len(result.StructLogs) != 2 || result.StructLogs[1].Op != "SETSELFDELEGATE" {
-		t.Fatalf("delegation trace: %+v, %v", result, err)
+	for _, ref := range []string{"latest", "pending"} {
+		active := atGenesis || ref == "pending"
+		if err := client.Call(&result, "debug_traceCall", args, ref, trace); err != nil || result.Failed == active {
+			t.Fatalf("delegation at %s: failed=%v, err=%v", ref, result.Failed, err)
+		}
+		if active && (result.Gas != 30103 || len(result.StructLogs) != 2 || result.StructLogs[1].Op != "SETSELFDELEGATE") {
+			t.Fatalf("delegation trace at %s: %+v", ref, result)
+		}
 	}
 	digest := crypto.Keccak256([]byte("stateful recovery"))
 	sig, err := crypto.Sign(digest, key)
@@ -1057,13 +1072,14 @@ func TestTraceCallSelfDelegation(t *testing.T) {
 	// This in-process RPC fixture has no miner to supply a gas ceiling.
 	recovery := map[string]any{"to": common.HexToAddress("0x01"), "data": hexutil.Bytes(payload), "gas": "0x20000"}
 	overrides[a.Hex()] = map[string]any{"code": hexutil.Bytes(eth.AddressToEIP7851Delegation(impl))}
-	for _, tc := range []struct{ ref, want string }{
-		{"latest", common.BytesToHash(a.Bytes()).Hex()},
-		{"pending", "0x"},
-	} {
+	for _, ref := range []string{"latest", "pending"} {
+		want := "0x"
+		if !atGenesis && ref == "latest" {
+			want = common.BytesToHash(a.Bytes()).Hex()
+		}
 		var got string
-		if err := client.Call(&got, "eth_call", recovery, tc.ref, overrides); err != nil || got != tc.want {
-			t.Fatalf("ecrecover at %s: %q, %v", tc.ref, got, err)
+		if err := client.Call(&got, "eth_call", recovery, ref, overrides); err != nil || got != want {
+			t.Fatalf("ecrecover at %s: %q, %v", ref, got, err)
 		}
 	}
 	var estimate hexutil.Uint64

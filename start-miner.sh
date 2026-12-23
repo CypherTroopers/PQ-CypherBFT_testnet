@@ -106,7 +106,7 @@ launch_miner() {
     [[ -x "$bin" && -x "$root/build/bin/qc" ]] || die "Run make cypher to build cypher and qc."
     [[ $# == 0 || ( $# == 1 && ( $1 == --setup-only || ( $1 == --pm2 && -n ${pm_id:-} ) ) ) ]] ||
         die "Usage: $script [--setup-only]"
-    printf '%s  genesis.json\n' '7549596dbf07248e3ab831e529c329e03d3d966988ecac638a86e2981da50dd7' |
+    printf '%s  genesis.json\n' '29c02c11d69119f823b04bae3bc12922043beb5f34f49879f3bbbef998134d0b' |
         sha256sum --status -c - || die "Expected the bundled 1616666 genesis.json."
     seed=$(read_seed)
     if [[ ${1:-} == --pm2 ]]; then

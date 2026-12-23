@@ -65,13 +65,15 @@ func TestMainnetEVMUpgradeConfig(t *testing.T) {
 		for _, fork := range []*big.Int{c.HomesteadBlock, c.EIP150Block, c.EIP155Block, c.EIP158Block,
 			c.ByzantiumBlock, c.ConstantinopleBlock, c.PetersburgBlock, c.IstanbulBlock, c.MuirGlacierBlock,
 			c.EIP2565Block, c.FixedTransferBlock, c.BerlinBlock, c.LondonBlock, c.ShanghaiBlock,
-			c.CancunBlock, c.PragueBlock, c.OsakaBlock} {
+			c.CancunBlock, c.PragueBlock, c.OsakaBlock, c.SelfDelegationBlock} {
 			if fork == nil || fork.Sign() != 0 {
 				t.Fatalf("expected all scheduled upgrades at genesis, got %v", c)
 			}
 		}
 	}
 	check(params.MainnetChainConfig)
+	check(g.Config)
+	check(key.Config)
 	for _, spec := range []*Genesis{&g, &g, nil} {
 		var keySpec *GenesisKey
 		if spec != nil {
@@ -97,7 +99,7 @@ func TestMainnetEVMUpgradeConfig(t *testing.T) {
 		tx, kb := g, key
 		tc, kc := *tx.Config, *kb.Config
 		tx.Config, kb.Config = &tc, &kc
-		tc.SelfDelegationBlock = new(big.Int)
+		kc.SelfDelegationBlock = nil
 		if _, _, err := SetupGenesisBlocks(other, &kb, &tx); err == nil {
 			t.Fatal("accepted inconsistent self-delegation heights")
 		}
@@ -114,17 +116,36 @@ func TestMainnetEVMUpgradeConfig(t *testing.T) {
 			t.Fatalf("lost activation on restart: %v", err)
 		}
 		tc.SelfDelegationBlock, kc.SelfDelegationBlock = big.NewInt(1), big.NewInt(1)
-		var conflict *params.ConfigCompatError
-		if _, _, err := SetupGenesisBlocks(other, &kb, &tx); !errors.As(err, &conflict) {
-			t.Fatalf("changed an already active fork: %v", err)
+		if _, _, err := SetupGenesisBlocks(other, &kb, &tx); err == nil {
+			t.Fatal("accepted a conflicting Newchain activation height")
 		}
 		for _, h := range []common.Hash{params.MainnetGenesisHash, params.MainnetKeyGenesisHash} {
 			if stored := rawdb.ReadChainConfig(other, h); stored == nil || !stored.IsSelfDelegation(new(big.Int)) {
 				t.Fatal("rewrote schedule on failed reinitialization")
 			}
 		}
-		if params.MainnetChainConfig.SelfDelegationBlock != nil || g.Config.SelfDelegationBlock != nil {
-			t.Fatal("unscheduled network changed")
+		// An existing database from the previous release has the same hashes
+		// but no activation. Neither reopening nor init can rewrite its history.
+		previous := *cfg
+		previous.SelfDelegationBlock = nil
+		for _, h := range []common.Hash{params.MainnetGenesisHash, params.MainnetKeyGenesisHash} {
+			rawdb.WriteChainConfig(other, h, &previous)
+		}
+		for _, reopen := range []bool{true, false} {
+			var conflict *params.ConfigCompatError
+			if reopen {
+				_, _, err = SetupGenesisBlocks(other, nil, nil)
+			} else {
+				_, _, err = SetupGenesisBlocks(other, &key, &g)
+			}
+			if !errors.As(err, &conflict) || conflict.What != "EIP-7851 and EIP-8151" {
+				t.Fatalf("expected incompatible schedule, reopen=%v: %v", reopen, err)
+			}
+			for _, h := range []common.Hash{params.MainnetGenesisHash, params.MainnetKeyGenesisHash} {
+				if stored := rawdb.ReadChainConfig(other, h); stored == nil || stored.SelfDelegationBlock != nil {
+					t.Fatal("rewrote the previous schedule")
+				}
+			}
 		}
 	})
 	t.Run("inconsistent time units", func(t *testing.T) {
