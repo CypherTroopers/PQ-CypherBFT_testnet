@@ -219,7 +219,7 @@ func (evm *EVM) Call(caller ContractRef, addr common.Address, input []byte, gas 
 	if m := evm.Execution; m != nil {
 		m.StateDB.AddAddressToAccessList(ethcommon.Address(addr))
 		ret, left, err := m.Call(ethcommon.Address(caller.Address()), ethcommon.Address(addr), input, ethvm.NewGasBudget(gas, 0), uint256.MustFromBig(value))
-		return ret, left.ExecutionGas, ExecutionError(err)
+		return ret, left.ExecutionGas, finishExecution(m, err)
 	}
 	if evm.vmConfig.NoRecursion && evm.depth > 0 {
 		return nil, gas, nil
@@ -299,7 +299,7 @@ func (evm *EVM) Call(caller ContractRef, addr common.Address, input []byte, gas 
 func (evm *EVM) CallCode(caller ContractRef, addr common.Address, input []byte, gas uint64, value *big.Int) (ret []byte, leftOverGas uint64, err error) {
 	if m := evm.Execution; m != nil {
 		ret, left, err := m.CallCode(ethcommon.Address(caller.Address()), ethcommon.Address(addr), input, ethvm.NewGasBudget(gas, 0), uint256.MustFromBig(value))
-		return ret, left.ExecutionGas, ExecutionError(err)
+		return ret, left.ExecutionGas, finishExecution(m, err)
 	}
 	if evm.vmConfig.NoRecursion && evm.depth > 0 {
 		return nil, gas, nil
@@ -347,7 +347,7 @@ func (evm *EVM) DelegateCall(caller ContractRef, addr common.Address, input []by
 	if m := evm.Execution; m != nil {
 		parent := caller.(*Contract)
 		ret, left, err := m.DelegateCall(ethcommon.Address(parent.Caller()), ethcommon.Address(caller.Address()), ethcommon.Address(addr), input, ethvm.NewGasBudget(gas, 0), uint256.MustFromBig(parent.Value()))
-		return ret, left.ExecutionGas, ExecutionError(err)
+		return ret, left.ExecutionGas, finishExecution(m, err)
 	}
 	if evm.vmConfig.NoRecursion && evm.depth > 0 {
 		return nil, gas, nil
@@ -527,7 +527,7 @@ func (evm *EVM) create(caller ContractRef, codeAndHash *codeAndHash, gas uint64,
 func (evm *EVM) Create(caller ContractRef, code []byte, gas uint64, value *big.Int) (ret []byte, contractAddr common.Address, leftOverGas uint64, err error) {
 	if m := evm.Execution; m != nil {
 		ret, addr, left, err := m.Create(ethcommon.Address(caller.Address()), code, ethvm.NewGasBudget(gas, 0), uint256.MustFromBig(value))
-		return ret, common.Address(addr), left.ExecutionGas, ExecutionError(err)
+		return ret, common.Address(addr), left.ExecutionGas, finishExecution(m, err)
 	}
 	contractAddr = crypto.CreateAddress(caller.Address(), evm.StateDB.GetNonce(caller.Address()))
 	return evm.create(caller, &codeAndHash{code: code}, gas, value, contractAddr)
@@ -540,7 +540,7 @@ func (evm *EVM) Create(caller ContractRef, code []byte, gas uint64, value *big.I
 func (evm *EVM) Create2(caller ContractRef, code []byte, gas uint64, endowment *big.Int, salt *uint256.Int) (ret []byte, contractAddr common.Address, leftOverGas uint64, err error) {
 	if m := evm.Execution; m != nil {
 		ret, addr, left, err := m.Create2(ethcommon.Address(caller.Address()), code, ethvm.NewGasBudget(gas, 0), uint256.MustFromBig(endowment), salt)
-		return ret, common.Address(addr), left.ExecutionGas, ExecutionError(err)
+		return ret, common.Address(addr), left.ExecutionGas, finishExecution(m, err)
 	}
 	codeAndHash := &codeAndHash{code: code}
 	contractAddr = crypto.CreateAddress2(caller.Address(), common.Hash(salt.Bytes32()), codeAndHash.Hash().Bytes())
@@ -602,6 +602,15 @@ func (evm *EVM) newExecutionVM() *ethvm.EVM {
 	return m
 }
 
+// Direct runtime calls bypass Geth's ApplyMessage. Nested frames are run
+// entirely inside Geth and must leave these writes pending until this point.
+func finishExecution(m *ethvm.EVM, err error) error {
+	if err == nil {
+		m.StateDB.ApplyPendingDelegations()
+	}
+	return ExecutionError(err)
+}
+
 // ExecutionError retains the local sentinels used by RPC revert handling.
 func ExecutionError(err error) error {
 	switch err {
@@ -632,5 +641,5 @@ func (i executionInterpreter) Run(c *Contract, input []byte, readOnly bool) ([]b
 	frame.SetCallCode(ethcommon.Hash(c.CodeHash), c.Code)
 	out, err := i.m.Run(frame, input, readOnly)
 	c.Gas = frame.Gas.ExecutionGas
-	return out, ExecutionError(err)
+	return out, finishExecution(i.m, err)
 }

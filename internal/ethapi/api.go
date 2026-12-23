@@ -2612,7 +2612,7 @@ func (s *PublicEthereumAPI) Config(ctx context.Context) (map[string]interface{},
 		return nil, errors.New("missing genesis")
 	}
 	head := s.b.CurrentBlock().Number()
-	heights := []*big.Int{new(big.Int), c.IstanbulBlock, c.EIP2565Block, c.FixedTransferBlock, c.BerlinBlock, c.LondonBlock, c.ShanghaiBlock, c.CancunBlock, c.PragueBlock, c.OsakaBlock, c.BPO1Block, c.BPO2Block, c.AmsterdamBlock}
+	heights := []*big.Int{new(big.Int), c.IstanbulBlock, c.EIP2565Block, c.FixedTransferBlock, c.BerlinBlock, c.LondonBlock, c.ShanghaiBlock, c.CancunBlock, c.PragueBlock, c.OsakaBlock, c.BPO1Block, c.BPO2Block, c.SelfDelegationBlock, c.AmsterdamBlock}
 	var current, next, last *big.Int
 	for _, n := range heights {
 		if n == nil {

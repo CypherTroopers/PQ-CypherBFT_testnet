@@ -1282,6 +1282,23 @@ func (pool *TxPool) setNextBlock(parent *types.Header) {
 	child.SetExecutionFees(pool.chainconfig, parent)
 	pool.nextBlock, pool.nextBaseFee = child.Number, child.BaseFee
 
+	// A sponsored call can disable another account's key without changing
+	// its nonce. Recheck both queues on every new head, including reorgs.
+	if pool.chainconfig.IsSelfDelegation(child.Number) {
+		for _, accounts := range []map[common.Address]*txList{pool.pending, pool.queue} {
+			for addr, list := range accounts {
+				if validSenderCode(pool.currentState.GetCode(addr), true) {
+					continue
+				}
+				// Highest nonce first avoids demoting the rest of the list.
+				txs := list.Flatten()
+				for i := len(txs) - 1; i >= 0; i-- {
+					pool.removeTx(txs[i].Hash(), true)
+				}
+			}
+		}
+	}
+
 	// A fork, changed base fee or EIP-7702 delegation can invalidate a
 	// pending price. Free the nonce so a correctly priced transaction can
 	// replace it without the usual price bump. Range holds the lookup lock.

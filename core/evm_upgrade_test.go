@@ -90,6 +90,43 @@ func TestMainnetEVMUpgradeConfig(t *testing.T) {
 		}
 		check(rawdb.ReadChainConfig(db, kh))
 	}
+	t.Run("self delegation schedule", func(t *testing.T) {
+		other := rawdb.NewMemoryDatabase()
+		defer other.Close()
+		defer bftview.SetCommitteeConfig(db, nil, nil)
+		tx, kb := g, key
+		tc, kc := *tx.Config, *kb.Config
+		tx.Config, kb.Config = &tc, &kc
+		tc.SelfDelegationBlock = new(big.Int)
+		if _, _, err := SetupGenesisBlocks(other, &kb, &tx); err == nil {
+			t.Fatal("accepted inconsistent self-delegation heights")
+		}
+		if rawdb.ReadKeyBlockHash(other, 0) != (common.Hash{}) || rawdb.ReadCanonicalHash(other, 0) != (common.Hash{}) {
+			t.Fatal("wrote inconsistent schedules")
+		}
+		kc.SelfDelegationBlock = new(big.Int)
+		cfg, hash, err := SetupGenesisBlocks(other, &kb, &tx)
+		if err != nil || hash != params.MainnetGenesisHash || !cfg.IsSelfDelegation(new(big.Int)) {
+			t.Fatalf("explicit activation at genesis: %v", err)
+		}
+		cfg, _, err = SetupGenesisBlocks(other, nil, nil)
+		if err != nil || !cfg.IsSelfDelegation(new(big.Int)) {
+			t.Fatalf("lost activation on restart: %v", err)
+		}
+		tc.SelfDelegationBlock, kc.SelfDelegationBlock = big.NewInt(1), big.NewInt(1)
+		var conflict *params.ConfigCompatError
+		if _, _, err := SetupGenesisBlocks(other, &kb, &tx); !errors.As(err, &conflict) {
+			t.Fatalf("changed an already active fork: %v", err)
+		}
+		for _, h := range []common.Hash{params.MainnetGenesisHash, params.MainnetKeyGenesisHash} {
+			if stored := rawdb.ReadChainConfig(other, h); stored == nil || !stored.IsSelfDelegation(new(big.Int)) {
+				t.Fatal("rewrote schedule on failed reinitialization")
+			}
+		}
+		if params.MainnetChainConfig.SelfDelegationBlock != nil || g.Config.SelfDelegationBlock != nil {
+			t.Fatal("unscheduled network changed")
+		}
+	})
 	t.Run("inconsistent time units", func(t *testing.T) {
 		legacy := *params.MainnetChainConfig
 		legacy.TxTimeMillis = false
@@ -653,7 +690,7 @@ func TestTypedExecution(t *testing.T) {
 		if err != nil || r.Status != 1 || r.GasUsed != tc.gas || r.Type != tx.Type() {
 			t.Fatalf("height %d receipt %v: %v", tc.height, r, err)
 		}
-		if tx.Type() == 4 && !bytes.Equal(st.GetCode(authority), eth.AddressToDelegation(to)) {
+		if tx.Type() == 4 && !bytes.Equal(st.GetCode(authority), eth.AddressToEIP7702Delegation(to)) {
 			t.Fatal("missing delegation")
 		}
 		if tx.Type() >= 2 && st.GetBalance(h.Coinbase).Uint64() != 2*tc.gas {
@@ -1247,7 +1284,7 @@ func TestExecutionTransferActivation(t *testing.T) {
 	// A delegated recipient runs code even when calldata is empty.
 	target := common.HexToAddress("0x8002")
 	st.SetCode(target, common.FromHex("600160005500"))
-	st.SetCode(to, eth.AddressToDelegation(ethcommon.Address(target)))
+	st.SetCode(to, eth.AddressToEIP7702Delegation(ethcommon.Address(target)))
 	st.Finalise(true)
 	pool.setNextBlock(executionHeader(400599))
 	if err := pool.validateTx(tx, false); err != nil {
@@ -1258,4 +1295,245 @@ func TestExecutionTransferActivation(t *testing.T) {
 	if err != nil || receipt.Status != 1 || receipt.GasUsed <= 21000 || st.GetState(to, common.Hash{}) != common.BigToHash(big.NewInt(1)) {
 		t.Fatal("delegation did not execute", receipt, err)
 	}
+}
+
+// Use an explicit transaction height so the same tests cover the two sides
+// of the fork regardless of the schedule of a particular network.
+func TestExecutionSelfDelegationFork(t *testing.T) {
+	cfg := *params.MainnetChainConfig
+	cfg.SelfDelegationBlock = big.NewInt(10)
+	if err := cfg.CheckConfigForkOrder(); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []*big.Int{big.NewInt(-1), new(big.Int).Lsh(common.Big1, 64)} {
+		bad := cfg
+		bad.SelfDelegationBlock = n
+		if bad.CheckConfigForkOrder() == nil {
+			t.Fatalf("invalid activation height %s", n)
+		}
+	}
+	without := cfg
+	without.SelfDelegationBlock = nil
+	if without.CheckExecutionCompatibility(&cfg, 9) != nil ||
+		without.CheckExecutionCompatibility(&cfg, 10) == nil ||
+		cfg.CheckExecutionCompatibility(&without, 10) == nil {
+		t.Fatal("incorrect compatibility boundary")
+	}
+	bad := cfg
+	bad.OsakaBlock = big.NewInt(11)
+	if bad.CheckConfigForkOrder() == nil || bad.IsSelfDelegation(big.NewInt(10)) {
+		t.Fatal("allowed self-delegation before Osaka")
+	}
+	if params.LegacyMainnetChainConfig.IsSelfDelegation(big.NewInt(1 << 50)) {
+		t.Fatal("changed the legacy network")
+	}
+	table := func(n int64, active bool) ethvm.JumpTable {
+		t.Helper()
+		h := big.NewInt(n)
+		rules := cfg.ExecutionConfig(h).Rules(h, true, 0)
+		if !rules.IsOsaka || rules.IsAmsterdam || rules.IsBogota != active || cfg.Rules(h).IsSelfDelegation != active {
+			t.Fatalf("incorrect EVM configuration at %d", n)
+		}
+		jt, err := ethvm.LookupInstructionSet(rules)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return jt
+	}
+	before, after := table(9, false), table(10, true)
+	if vm.OpCode(0xa7).String() != "SETSELFDELEGATE" || vm.StringToOp("SETSELFDELEGATE") != 0xa7 {
+		t.Fatal("local tracer or assembler cannot identify SETSELFDELEGATE")
+	}
+	for op := range before {
+		if op == 0xa7 {
+			if !before[op].Undefined() || after[op].Undefined() {
+				t.Fatal("SETSELFDELEGATE opcode boundary")
+			}
+		} else if before[op].Undefined() != after[op].Undefined() {
+			t.Fatalf("unexpected opcode change: %#x", op)
+		}
+	}
+	st := executionState(t)
+	account, impl := common.HexToAddress("0x1200"), common.HexToAddress("0x1201")
+	st.SetCode(account, eth.AddressToEIP7702Delegation(ethcommon.Address(impl)))
+	st.SetCode(impl, common.FromHex("611201a7fe")) // PUSH2, SETSELFDELEGATE, unreachable INVALID
+	st.Finalise(false)
+	ctx := vm.Context{BlockNumber: big.NewInt(9), GasPrice: new(big.Int), CanTransfer: CanTransfer, Transfer: Transfer}
+	m := vm.NewEVM(ctx, st, &cfg, vm.Config{})
+	_, _, err := m.Call(vm.AccountRef(common.Address{}), account, nil, 100000, new(big.Int))
+	var invalid *ethvm.ErrInvalidOpCode
+	if !errors.As(err, &invalid) || !eth.IsEIP7702Delegation(st.GetCode(account)) {
+		t.Fatalf("early delegation: %v", err)
+	}
+	ctx.BlockNumber = big.NewInt(10)
+	call := func(to common.Address, gas uint64) (uint64, error) {
+		m := vm.NewEVM(ctx, st, &cfg, vm.Config{})
+		_, left, err := m.Call(vm.AccountRef(common.Address{}), to, nil, gas, new(big.Int))
+		return gas - left, err
+	}
+	m = vm.NewEVM(ctx, st, &cfg, vm.Config{})
+	if _, _, err := m.StaticCall(vm.AccountRef(common.Address{}), account, nil, 100000); !errors.Is(err, vm.ErrWriteProtection) {
+		t.Fatal("state change in static context", err)
+	}
+	if _, err := call(impl, 100000); !errors.Is(err, ethvm.ErrSelfDelegateNoDelegation) {
+		t.Fatal("ordinary contract allowed to delegate", err)
+	}
+	st.SetCode(impl, common.FromHex("5fa7"))
+	if _, err := call(account, 100000); !errors.Is(err, ethvm.ErrSelfDelegateZeroTarget) {
+		t.Fatal("zero target", err)
+	}
+	st.SetCode(impl, common.FromHex("611201a7fe"))
+	if _, err := call(account, 9102); !errors.Is(err, vm.ErrOutOfGas) || !eth.IsEIP7702Delegation(st.GetCode(account)) {
+		t.Fatal("underfunded write", err)
+	}
+	if used, err := call(account, 9103); err != nil || used != 9103 ||
+		!bytes.Equal(st.GetCode(account), eth.AddressToEIP7851Delegation(ethcommon.Address(impl))) {
+		t.Fatal("direct delegation", used, err)
+	}
+	if used, err := call(account, 103); err != nil || used != 103 {
+		t.Fatal("unchanged delegation charged for a write", used, err)
+	}
+	// The opcode table used for execution must agree with the exported table.
+	for _, op := range []ethvm.OpCode{ethvm.SLOTNUM, ethvm.DUPN, ethvm.SWAPN, ethvm.EXCHANGE} {
+		st.SetCode(impl, []byte{byte(op)})
+		if _, err := call(account, 100000); !errors.As(err, &invalid) {
+			t.Fatalf("Amsterdam opcode %v: %v", op, err)
+		}
+	}
+}
+
+func TestExecutionSelfDelegationRollback(t *testing.T) {
+	cfg := *params.MainnetChainConfig
+	cfg.SelfDelegationBlock = new(big.Int)
+	st := executionState(t)
+	caller := vm.AccountRef(common.Address{})
+	root, account, impl := common.HexToAddress("0x1110"), common.HexToAddress("0x1111"), common.HexToAddress("0x1112")
+	old := eth.AddressToEIP7702Delegation(ethcommon.Address(impl))
+	st.SetCode(account, old)
+	st.SetCode(impl, common.FromHex("611113a7"))
+	st.Finalise(false)
+	ctx := vm.Context{BlockNumber: new(big.Int), GasPrice: new(big.Int), CanTransfer: CanTransfer, Transfer: Transfer}
+	// CALL the delegated account, then copy its raw code before the outer
+	// frame returns. The new delegation is still pending at EXTCODECOPY.
+	call := "5f5f5f5f5f6111115af15060175f5f6111113c60175f"
+	for _, revert := range []bool{true, false} {
+		exit := "f3"
+		if revert {
+			exit = "fd"
+		}
+		st.SetCode(root, common.FromHex(call+exit))
+		m := vm.NewEVM(ctx, st, &cfg, vm.Config{})
+		out, _, err := m.Call(caller, root, nil, 100000, new(big.Int))
+		if !bytes.Equal(out, old) || (revert && !errors.Is(err, vm.ErrExecutionReverted)) || (!revert && err != nil) {
+			t.Fatalf("premature code change or wrong exit, revert=%v output=%x err=%v", revert, out, err)
+		}
+		want := eth.AddressToEIP7851Delegation(ethcommon.HexToAddress("0x1113"))
+		if revert {
+			want = old
+		}
+		if !bytes.Equal(st.GetCode(account), want) || m.Execution.StateDB.GetPendingDelegation(ethcommon.Address(account)) != (ethcommon.Address{}) {
+			t.Fatalf("delegation at outer exit, revert=%v", revert)
+		}
+	}
+
+	// A nested failure restores the previous pending value for the same
+	// authority and discards a new pending value for a second authority.
+	m := vm.NewEVM(ctx, st, &cfg, vm.Config{}).Execution
+	a, b := ethcommon.Address(account), ethcommon.Address(impl)
+	db := m.StateDB
+	db.SetPendingDelegation(a, b)
+	id := db.Snapshot()
+	db.SetPendingDelegation(a, a)
+	db.SetPendingDelegation(b, a)
+	db.RevertToSnapshot(id)
+	if db.GetPendingDelegation(a) != b || db.GetPendingDelegation(b) != (ethcommon.Address{}) {
+		t.Fatal("nested pending delegation rollback")
+	}
+	db.Prepare(m.GetRules(), a, b, nil, nil, nil)
+	if db.GetPendingDelegation(a) != (ethcommon.Address{}) {
+		t.Fatal("pending delegation crossed transaction boundary")
+	}
+}
+
+func TestExecutionEIP8151(t *testing.T) {
+	cfg := *params.MainnetChainConfig
+	cfg.SelfDelegationBlock = big.NewInt(2)
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer := crypto.PubkeyToAddress(key.PublicKey)
+	input := func(label string) []byte {
+		digest := crypto.Keccak256([]byte(label))
+		sig, err := crypto.Sign(digest, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data := make([]byte, 128)
+		copy(data, digest)
+		data[63] = sig[64] + 27
+		copy(data[64:], sig[:64])
+		return data
+	}
+	data := input("EIP-8151 test")
+	st := executionState(t)
+	precompile, impl := common.HexToAddress("0x01"), common.HexToAddress("0x1234")
+	caller := vm.AccountRef(common.Address{})
+	machine := func(height int64) *vm.EVM {
+		ctx := vm.Context{BlockNumber: big.NewInt(height), GasPrice: new(big.Int), CanTransfer: CanTransfer, Transfer: Transfer}
+		return vm.NewEVM(ctx, st, &cfg, vm.Config{})
+	}
+	check := func(m *vm.EVM, in []byte, gas, cost uint64, allowed bool, wantErr error) {
+		t.Helper()
+		ret, left, err := m.StaticCall(caller, precompile, in, gas)
+		var want []byte
+		if allowed {
+			want = common.LeftPadBytes(signer.Bytes(), 32)
+		}
+		if !errors.Is(err, wantErr) || !bytes.Equal(ret, want) || gas-left != cost {
+			t.Fatalf("recovery: result %x cost %d err %v, want %x cost %d err %v", ret, gas-left, err, want, cost, wantErr)
+		}
+	}
+	disabled := eth.AddressToEIP7851Delegation(ethcommon.Address(impl))
+	st.SetCode(signer, disabled)
+	check(machine(1), data, 3000, 3000, true, nil)
+	// Geth v1.17.12 charges 3,000 for recovery and, only on success,
+	// 3,100 or 200 for the raw account and code reads.
+	for _, tc := range []struct {
+		name    string
+		code    []byte
+		allowed bool
+	}{
+		{"empty", nil, true},
+		{"EIP7702", eth.AddressToEIP7702Delegation(ethcommon.Address(impl)), true},
+		{"EIP7851", disabled, false},
+		{"contract", []byte{0}, false},
+		{"invalid indicator", []byte{0xef, 1, 0}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st.SetCode(signer, tc.code)
+			m := machine(2)
+			check(m, nil, 10000, 3000, false, nil)
+			check(m, data, 6099, 6099, false, vm.ErrOutOfGas)
+			check(m, data, 10000, 6100, tc.allowed, nil)
+			check(m, data, 10000, 3200, tc.allowed, nil)
+		})
+	}
+	// The signer can vouch for a specific input in transient storage. A
+	// different caller, signature, or transaction cannot reuse that vouch.
+	st.SetCode(signer, disabled)
+	slot := crypto.Keccak256Hash(crypto.Keccak256([]byte("EIP-8151 vouch")), data)
+	code := append([]byte{0x60, 1, 0x7f}, slot[:]...)
+	st.SetCode(impl, append(code, 0x5d, 0))
+	m := machine(2)
+	if _, _, err := m.Call(caller, impl, nil, 10000, new(big.Int)); err != nil {
+		t.Fatal(err)
+	}
+	check(m, data, 10000, 6100, false, nil)
+	if _, _, err := m.Call(caller, signer, nil, 10000, new(big.Int)); err != nil {
+		t.Fatal(err)
+	}
+	check(m, data, 10000, 3200, true, nil)
+	check(m, input("different input"), 10000, 3200, false, nil)
+	check(machine(2), data, 10000, 6100, false, nil)
 }

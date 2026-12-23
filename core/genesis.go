@@ -151,6 +151,9 @@ func SetupGenesisBlocks(db ethdb.Database, key *GenesisKey, tx *Genesis) (*param
 		}
 		hash := tx.ToBlock(nil).Hash()
 		cfg := tx.configOrDefault(hash)
+		if a, b := tx.Config.SelfDelegationBlock, key.Config.SelfDelegationBlock; (a == nil) != (b == nil) || (a != nil && a.Cmp(b) != 0) {
+			return nil, hash, errors.New("inconsistent key and transaction self-delegation heights")
+		}
 		if cfg.TxTimeMillis != tx.Config.TxTimeMillis || cfg.TxTimeMillis != key.Config.TxTimeMillis ||
 			(cfg.TxTimeMillis && tx.Timestamp != key.Time) {
 			return nil, hash, errors.New("inconsistent key and transaction genesis timestamps")
@@ -175,11 +178,25 @@ func SetupGenesisBlocks(db ethdb.Database, key *GenesisKey, tx *Genesis) (*param
 			if err := tx.validateConfig(); err != nil {
 				return nil, common.Hash{}, err
 			}
-			if stored := rawdb.ReadCanonicalHash(db, 0); stored != (common.Hash{}) && stored != hash {
+			stored := rawdb.ReadCanonicalHash(db, 0)
+			if stored != (common.Hash{}) && stored != hash {
 				return nil, hash, &GenesisMismatchError{stored, hash}
 			}
+			// Re-init writes the key configuration first. Check the transaction
+			// fork against the transaction head before either write.
+			if stored == hash {
+				if prev := rawdb.ReadChainConfig(db, stored); prev != nil {
+					height := rawdb.ReadHeaderNumber(db, rawdb.ReadHeadHeaderHash(db))
+					if height == nil {
+						return nil, hash, errors.New("missing transaction head height")
+					}
+					if err := prev.CheckExecutionCompatibility(cfg, *height); err != nil {
+						return nil, hash, err
+					}
+				}
+			}
 			spec := *key
-			spec.Config = tx.configOrDefault(hash)
+			spec.Config = cfg
 			if builtin {
 				// Bind the Newchain transaction genesis to the ordered founding
 				// committee before either genesis can be written.
@@ -272,6 +289,9 @@ func SetupGenesisBlock(db ethdb.Database, genesis *Genesis) (*params.ChainConfig
 		if known && storedcfg.ChainID != nil && storedcfg.ChainID.Cmp(newcfg.ChainID) == 0 {
 			newcfg.GenCommittee = storedcfg.GenCommittee
 			newcfg.TransactionSizeLimit = storedcfg.TransactionSizeLimit
+			if stored == params.MainnetGenesisHash && newcfg.SelfDelegationBlock == nil {
+				newcfg.SelfDelegationBlock = storedcfg.SelfDelegationBlock
+			}
 		} else {
 			newcfg = storedcfg
 		}
@@ -343,6 +363,11 @@ func (g *Genesis) configOrDefault(ghash common.Hash) *params.ChainConfig {
 			}
 			cfg.GenCommittee = g.Config.GenCommittee
 			cfg.TransactionSizeLimit = g.Config.TransactionSizeLimit
+			// Preserve an explicit Newchain test schedule until a network-wide
+			// activation height is pinned. The legacy schedule stays fixed.
+			if ghash == params.MainnetGenesisHash && cfg.SelfDelegationBlock == nil {
+				cfg.SelfDelegationBlock = g.Config.SelfDelegationBlock
+			}
 		}
 		return &cfg
 	case g != nil:

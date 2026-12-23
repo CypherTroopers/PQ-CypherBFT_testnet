@@ -133,6 +133,35 @@ the precise transaction header time. A trace `blockOverrides.time` is
 already in seconds. Use a fresh database for this genesis. Do not mix
 nodes initialized with the earlier Newchain genesis.
 
+### Optional EIP-7851 and EIP-8151 activation
+
+The execution engine uses [Geth v1.17.12](https://github.com/ethereum/go-ethereum/releases/tag/v1.17.12).
+The bundled Newchain genesis leaves both EIPs unscheduled. To test them on a
+separate network, set `"selfDelegationBlock": 0` inside the genesis `config`
+object before initializing fresh data directories. A positive value schedules
+both changes at that transaction block, after Osaka is available. All nodes
+must use the same height. A height of zero changes neither the genesis hash
+nor the fork ID, so keep that network isolated from peers using other rules.
+Reopening the database retains the schedule. Re-initialization cannot move
+an activation that has already occurred.
+
+* [EIP-7851](https://eips.ethereum.org/EIPS/eip-7851) adds `SETSELFDELEGATE`
+  (`0xa7`). In this release it runs in an already delegated account, typically
+  bootstrapped with EIP-7702. A successful transaction installs the selected
+  delegation at the same address and permanently disables transactions and
+  EIP-7702 authorizations signed by the original ECDSA key. Ensure the target
+  implements authorization and recovery before using it. Activation alone
+  leaves accounts unchanged and does not register a PQ key.
+* [EIP-8151](https://eips.ethereum.org/EIPS/eip-8151) makes `ecrecover` check
+  the recovered account. Empty code and EIP-7702 delegations remain eligible.
+  Other code needs a matching approval in that account's transient storage for
+  this input and transaction. Recovery costs 3,000 gas plus 3,100 (cold) or
+  200 (warm) when an address is recovered.
+
+These are the rules in the pinned release. Later draft changes, including
+delegation during contract creation and a 2,800 gas base price, are outside
+this implementation. Amsterdam stays disabled.
+
 Native PQ testnet accounts
 --
 
@@ -231,16 +260,22 @@ not invalidate earlier signed transactions with a usable balance and nonce.
 
 ### Build and test
 
-The node requires cgo, CMake, curl, tar, flock, sha256sum and a platform supported by the
+The node requires cgo, CMake, curl, tar, flock, patch, sha256sum and a platform supported by the
 [leanVM Go bindings](https://pkg.go.dev/leanvm.org/go@v0.25.0).
 On Linux use GCC and keep the linker's relaxation disabled. `make cypher`
 sets the flag and builds both `cypher` and `qc`. It builds the five extra
 signature implementations as a static library under `build/cache/`. The
 first build downloads a pinned source archive and checks its SHA-256.
-For direct Go tests on Linux, first build this library.
+`make geth` verifies the upstream module against `go.sum` and applies
+[`build/geth.patch`](build/geth.patch) to a local copy under `build/cache/`.
+This keeps the Osaka instruction set for the two optional EIPs and adapts
+Geth's WebTransport client to the existing QUIC dependency. The shared Go
+module cache stays unmodified. `make cypher` and `make pq-crypto` include
+this step. For direct Go tests on Linux, prepare both dependencies first.
 
 ```sh
 make pq-crypto
+CGO_LDFLAGS=-Wl,--no-relax go test -mod=readonly ./core ./core/forkid ./eth -run '^Test(ExecutionSelfDelegation|ExecutionEIP8151|CypheriumSelfDelegation|EIP7851|TraceCallSelfDelegation|MainnetEVMUpgradeConfig)'
 CGO_LDFLAGS=-Wl,--no-relax go test -mod=readonly ./rlp ./core/types ./eth ./cmd/cypher -run '^Test(FullReadWithEOF|NativePQ.*|EthPooledTransactions|BFTSupply.*)$'
 ```
 
@@ -369,6 +404,8 @@ different proofs of the same QC.
 The repository uses a legacy vendor layout. To run checks from the repository root, use
 
 ```sh
+make pq-crypto
+export CGO_LDFLAGS=-Wl,--no-relax
 go test -mod=readonly -buildvcs=false ./...
 go vet -mod=readonly -buildvcs=false ./...
 ```

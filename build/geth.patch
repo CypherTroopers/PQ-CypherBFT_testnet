@@ -1,0 +1,28 @@
+--- a/core/vm/evm.go
++++ b/core/vm/evm.go
+@@ -159,0 +160,2 @@
++	case evm.chainRules.IsBogota && !evm.chainRules.IsAmsterdam:
++		evm.table = &osakaDelegationInstructionSet
+--- a/core/vm/jump_table.go
++++ b/core/vm/jump_table.go
+@@ -93,0 +94,10 @@
++// Newchain schedules EIPs 7851 and 8151 on Osaka, independently of
++// Amsterdam's opcodes, access repricing and two-dimensional gas accounting.
++var osakaDelegationInstructionSet = newOsakaDelegationInstructionSet()
++
++func newOsakaDelegationInstructionSet() JumpTable {
++	table := newOsakaInstructionSet()
++	enable7851(&table)
++	return validate(table)
++}
++
+--- a/core/vm/jump_table_export.go
++++ b/core/vm/jump_table_export.go
+@@ -26,0 +27,2 @@
++	case rules.IsBogota && !rules.IsAmsterdam:
++		return newOsakaDelegationInstructionSet(), nil
+--- a/p2p/quic/webtransport.go
++++ b/p2p/quic/webtransport.go
+@@ -145 +145 @@
+-	wd := &webtransport.Dialer{
++	wd := &webtransport.Transport{

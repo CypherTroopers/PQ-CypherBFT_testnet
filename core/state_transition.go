@@ -413,6 +413,11 @@ func (st *StateTransition) executeBerlin() (*ExecutionResult, error) {
 	return &ExecutionResult{UsedGas: res.UsedGas, Err: vm.ExecutionError(res.Err), ReturnData: res.ReturnData}, nil
 }
 
+// Only an EIP-7702 delegation keeps the original key authorized to send.
+func validSenderCode(code []byte, prague bool) bool {
+	return len(code) == 0 || (prague && eth.IsEIP7702Delegation(code))
+}
+
 // Use the same gas rules in the pool and in imported blocks. In particular
 // EIP-2028 becomes effective here at Berlin, without repricing past blocks.
 func validateExecutionGas(c *params.ChainConfig, n *big.Int, tx *types.Transaction, code []byte) error {
@@ -420,10 +425,8 @@ func validateExecutionGas(c *params.ChainConfig, n *big.Int, tx *types.Transacti
 	if err := ethcore.CheckGasLimitCap(tx.Gas(), rules); err != nil {
 		return err
 	}
-	if rules.IsLondon && len(code) != 0 {
-		if _, ok := eth.ParseDelegation(code); !rules.IsPrague || !ok {
-			return ethcore.ErrSenderNoEOA
-		}
+	if rules.IsLondon && !validSenderCode(code, rules.IsPrague) {
+		return ethcore.ErrSenderNoEOA
 	}
 	msg, err := tx.AsMessage(types.MakeSigner(c, n))
 	if err != nil {

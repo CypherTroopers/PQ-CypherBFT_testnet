@@ -37,7 +37,7 @@ if [[ -e "$prefix/go" && ! -x "$prefix/go/bin/go" ]]; then
 fi
 export PATH="$system_path:$PATH"
 packages=(
-    sudo build-essential cmake pkg-config libssl-dev openssl libgmp-dev
+    sudo build-essential cmake patch pkg-config libssl-dev openssl libgmp-dev
     bzip2 m4 git curl wget texinfo python3 file ca-certificates pcscd
     coreutils tar gzip xz-utils zstd iproute2 util-linux
 )

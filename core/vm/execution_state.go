@@ -4,7 +4,10 @@
 package vm
 
 import (
+	"bytes"
+	"maps"
 	"math/big"
+	"slices"
 
 	local "github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/core/types"
@@ -27,6 +30,7 @@ type executionState struct {
 	warm         map[common.Address]bool
 	slots        map[storageSlot]bool
 	transient    map[storageSlot]common.Hash
+	delegations  map[common.Address]common.Address
 	created      map[common.Address]bool
 	undo         []func()
 	snapshots    map[int]int
@@ -68,6 +72,46 @@ func (s *executionState) SetCode(a common.Address, c []byte, _ tracing.CodeChang
 	s.db.SetCode(local.Address(a), c)
 	return prev
 }
+
+// SETSELFDELEGATE takes effect only after the outer frame succeeds. Until
+// then all callers, including EXTCODE* and ecrecover, see the original code.
+func (s *executionState) GetPendingDelegation(a common.Address) common.Address {
+	return s.delegations[a]
+}
+
+func (s *executionState) SetPendingDelegation(a, target common.Address) {
+	prev := s.delegations[a]
+	if prev == target {
+		return
+	}
+	if s.delegations == nil {
+		s.delegations = make(map[common.Address]common.Address)
+	}
+	s.undo = append(s.undo, func() { s.setDelegation(a, prev) })
+	s.setDelegation(a, target)
+}
+
+func (s *executionState) setDelegation(a, target common.Address) {
+	if target == (common.Address{}) {
+		delete(s.delegations, a)
+	} else {
+		s.delegations[a] = target
+	}
+}
+
+func (s *executionState) ApplyPendingDelegations() {
+	if len(s.delegations) == 0 {
+		return
+	}
+	for _, a := range slices.SortedFunc(maps.Keys(s.delegations), common.Address.Cmp) {
+		code := eth.AddressToEIP7851Delegation(s.delegations[a])
+		if !bytes.Equal(s.GetCode(a), code) {
+			s.SetCode(a, code, tracing.CodeChangeSetSelfDelegate)
+		}
+	}
+	clear(s.delegations)
+}
+
 func (s *executionState) GetCodeSize(a common.Address) int { return s.db.GetCodeSize(local.Address(a)) }
 func (s *executionState) AddRefund(v uint64)               { s.db.AddRefund(v) }
 func (s *executionState) SubRefund(v uint64)               { s.db.SubRefund(v) }
@@ -122,6 +166,7 @@ func (s *executionState) Prepare(r params.Rules, from, coinbase common.Address, 
 	s.warm = map[common.Address]bool{from: true}
 	s.slots = make(map[storageSlot]bool)
 	s.transient = make(map[storageSlot]common.Hash)
+	s.delegations = nil
 	s.created = make(map[common.Address]bool)
 	s.snapshots = make(map[int]int)
 	s.undo = nil

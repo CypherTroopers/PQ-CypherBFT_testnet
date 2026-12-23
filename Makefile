@@ -22,7 +22,11 @@ ifeq ($(shell uname -s),Linux)
 cypher test test-pq: export CGO_LDFLAGS += -Wl,--no-relax
 endif
 
-pq-crypto:
+.PHONY: geth
+geth:
+	bash build/geth.sh
+
+pq-crypto: geth
 	bash build/pq-crypto.sh native
 
 cypher all bootnode: pq-crypto
