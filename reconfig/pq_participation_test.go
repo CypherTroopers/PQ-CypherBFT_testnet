@@ -23,10 +23,16 @@ type pqRotationTest struct {
 	*ReconfigBackend
 	keys   map[string]*mldsa.PrivateKey
 	newKey func() string
+	miners []string
 	commit func(*types.KeyBlock, ...int)
 }
 
 func newPQRotationTest(t *testing.T) *pqRotationTest {
+	t.Helper()
+	return newPQRotationWithMiners(t, 21, 0)
+}
+
+func newPQRotationWithMiners(t *testing.T, seats, count int) *pqRotationTest {
 	t.Helper()
 	cfg := *params.MainnetChainConfig
 	cfg.GenCommittee = make(params.GenesisCommittee)
@@ -42,7 +48,7 @@ func newPQRotationTest(t *testing.T) *pqRotationTest {
 	}
 	// No endpoint or reward address can disambiguate these signers.
 	payout := common.Address{1}.Hex()
-	for i := range 21 {
+	for i := range seats {
 		cfg.GenCommittee[i] = common.Cnode{Public: newKey(), CoinBase: payout}
 	}
 	db := rawdb.NewMemoryDatabase()
@@ -62,7 +68,11 @@ func newPQRotationTest(t *testing.T) *pqRotationTest {
 	t.Cleanup(func() { engine.Close() })
 	be := &ReconfigBackend{chainDb: db, eventMux: new(event.TypeMux), engine: engine, calcGasLimitFunc: func(b *types.Block) uint64 { return b.GasLimit() }}
 	t.Cleanup(be.eventMux.Stop)
-	kbc, err := core.NewKeyBlockChain(be, db, nil, &cfg, engine, be.eventMux)
+	miners := make([]string, count)
+	for i := range miners {
+		miners[i] = newKey()
+	}
+	kbc, err := newTestPQKeyChain(be, &cfg, miners...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,15 +136,26 @@ func newPQRotationTest(t *testing.T) *pqRotationTest {
 			t.Fatal("insert", err)
 		}
 	}
-	return &pqRotationTest{be, keys, newKey, commit}
+	return &pqRotationTest{be, keys, newKey, miners, commit}
+}
+
+// The key chain snapshots the trusted set at construction. Keep test keys local to it.
+func newTestPQKeyChain(b *ReconfigBackend, cfg *params.ChainConfig, trusted ...string) (*core.KeyBlockChain, error) {
+	before := params.TrustedPQAddressList
+	defer func() { params.TrustedPQAddressList = before }()
+	params.TrustedPQAddressList = slices.Clone(before)
+	for _, pub := range trusted {
+		params.TrustedPQAddressList = append(params.TrustedPQAddressList, pq.Address(common.Hex2Bytes(pub)))
+	}
+	return core.NewKeyBlockChain(b, b.chainDb, nil, cfg, b.engine, b.eventMux)
 }
 
 func TestPQParticipationAcrossRotations(t *testing.T) {
-	r := newPQRotationTest(t)
+	r := newPQRotationWithMiners(t, 21, 2)
 	bc, kbc, engine := r.blockchain, r.keyBlockchain, r.engine
 	s, ks := r.service, r.service.keyService
 	payout := bftview.GetServerCoinBase().Hex()
-	commit, newKey := r.commit, r.newKey
+	commit := r.commit
 	stats := func() *pqParticipation {
 		t.Helper()
 		p, err := ks.pqParticipation(kbc.CurrentBlock(), bc.CurrentBlock(), true)
@@ -150,7 +171,7 @@ func TestPQParticipationAcrossRotations(t *testing.T) {
 	}
 	// All adjusted scores are zero. With a winner use the usual
 	// outgoing seat even though an earlier voter missed a signature.
-	ks.bestCandidate = types.NewCandidate(kbc.CurrentBlock().Hash(), big.NewInt(1), 1, bc.CurrentBlockN(), nil, []byte{127, 0, 0, 1}, newKey(), payout, 9500)
+	ks.bestCandidate = types.NewCandidate(kbc.CurrentBlock().Hash(), big.NewInt(1), 1, bc.CurrentBlockN(), nil, []byte{127, 0, 0, 1}, r.miners[0], payout, 9500)
 	ordinary, _, _, err := ks.tryProposalChangeCommittee(4, true)
 	if err != nil || ordinary.OutPubKey() != initial.List[3].Public || ordinary.OutAddress(0) != payout {
 		t.Fatal("ordinary rotation marked or replaced the wrong seat", err)
@@ -192,7 +213,7 @@ func TestPQParticipationAcrossRotations(t *testing.T) {
 	if ks.getBadAddress() != cm.List[5].Public || ks.getNextLeaderIndex(4) != 6 {
 		t.Fatal("did not reserve the most absent key")
 	}
-	candidate := types.NewCandidate(first.Hash(), big.NewInt(1), 2, bc.CurrentBlockN(), nil, []byte{127, 0, 0, 1}, newKey(), payout, 9500)
+	candidate := types.NewCandidate(first.Hash(), big.NewInt(1), 2, bc.CurrentBlockN(), nil, []byte{127, 0, 0, 1}, r.miners[1], payout, 9500)
 	sealed, err := engine.SealCandidate(candidate, t.Context().Done())
 	if err != nil || sealed == nil {
 		t.Fatal("test PoW", err)

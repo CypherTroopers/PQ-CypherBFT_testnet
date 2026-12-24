@@ -4,8 +4,9 @@ import { concat, encodeRlp, getAddress, getBytes, hexlify, keccak256, toBeHex, t
 
 export const CHAIN = 1616666;
 export const CHAIN_HEX = toBeHex(CHAIN);
-export const GENESIS = '0x81051e5e7405480011901e5eb276123c9122bbc4d6b8f3ffcb8b939e906ae2b7';
-export const RPC = 'https://rpc.funoncypherium.org/';
+export const GENESIS = '0x37e47ab6507ce3b92a615a77fee4da0c45c6886ea053780d01d3d8c60218defd';
+export const LOCAL_TRIAL = typeof TRIAL_RPC !== 'undefined' && !!TRIAL_RPC;
+export const RPC = LOCAL_TRIAL ? TRIAL_RPC : 'https://rpc.funoncypherium.org/';
 export const EXPLORER = 'https://exp.funoncypherium.org/';
 export const GAS_PRICE = 1_000_000_000n;
 export const MAX_GAS = 16_777_216n;
@@ -14,6 +15,7 @@ export const SCHEMES = Object.freeze([
   { name: 'ML-DSA-65', keyTag: 'MLDSA65', type: 0x4c, domain: 'ML-DSA-65/v1', seed: 32, pub: 1952, sig: 3309, label: 'Lattice-based', detail: 'FIPS 204', symbol: 'lattice' },
   { name: 'ML-DSA-87', keyTag: 'MLDSA87', type: 0x4d, domain: 'ML-DSA-87/v1', seed: 32, pub: 2592, sig: 4627, label: 'Lattice-based', detail: 'FIPS 204', symbol: 'lattice' },
   { name: 'SLH-DSA', keyTag: 'SLHDSA', type: 0x46, domain: 'SLH-DSA-SHA2-128s/v1', seed: 48, pub: 32, sig: 7856, label: 'Hash-based', detail: 'FIPS 205 · SHA2-128s', symbol: 'tree' },
+  // Keep the address domain in sync with NativePQAddress across leanVM upgrades.
   { name: 'LeanSPHINCS', keyTag: 'LEANSPHINCS', type: 0x45, domain: 'leanSPHINCS/0.25.0', seed: 32, pub: 40, sig: 6772, label: 'Hash-based', detail: 'Experimental', symbol: 'leaves' },
   { name: 'Falcon-512', keyTag: 'FALCON512', type: 0x47, domain: 'Falcon-padded-512/v1', oqs: 'Falcon-padded-512', seed: 48, pub: 897, sig: 666, label: 'Padded', detail: 'Experimental', symbol: 'feather' },
   { name: 'Falcon-1024', keyTag: 'FALCON1024', type: 0x48, domain: 'Falcon-padded-1024/v1', oqs: 'Falcon-padded-1024', seed: 48, pub: 1793, sig: 1280, label: 'Padded', detail: 'Experimental', symbol: 'feather' },
@@ -28,13 +30,21 @@ export function schemeFor(type) {
   return scheme;
 }
 
+// Match core/types.TransferGas. Use the fixed reference envelope, never the
+// length of the live transaction, which varies with amount and nonce.
+export function transferGas(scheme) {
+  const rlpSize = n => n + (n < 56 ? 1 : n < 256 ? 2 : 3);
+  const bytes = 48 + rlpSize(scheme.pub) + rlpSize(scheme.sig);
+  return (21_000n * BigInt(bytes) + 111n) / 112n;
+}
+
 export function addressFor(scheme, publicKey) {
   if (publicKey.length !== scheme.pub || !publicKey.some(Boolean)) throw new Error('Invalid public key.');
   const prefix = toUtf8Bytes('Cypherium/EVM/native/address/' + scheme.domain);
   return getAddress('0x' + keccak256(concat([prefix, publicKey])).slice(-40));
 }
 
-function integer(n, bits) {
+export function integer(n, bits) {
   const i = BigInt(n);
   if (i < 0n || i >= 1n << BigInt(bits)) throw new Error('Transaction field out of range.');
   return i === 0n ? '0x' : toBeHex(i);

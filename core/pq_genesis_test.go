@@ -102,7 +102,7 @@ type pqTrustBackend struct {
 
 func (b pqTrustBackend) KeyBlockChain() *KeyBlockChain { return b.chain }
 
-func TestPQGenesisTrustLimit(t *testing.T) {
+func TestPQGenesisTrustDoesNotLimitPoW(t *testing.T) {
 	db := rawdb.NewMemoryDatabase()
 	defer db.Close()
 	bftview.SetCommitteeConfig(db, nil, nil)
@@ -140,18 +140,13 @@ func TestPQGenesisTrustLimit(t *testing.T) {
 		}
 		lookup := newCandidateLookup(pqTrustBackend{chain: kbc})
 		candidate = types.NewCandidate(key.Hash(), common.Big1, uint64(n+1), 0, nil, []byte{127, 0, 0, 1}, outsider, first.CoinBase, 9010)
-		if rejected := lookup.Add(candidate); rejected != (n == 2) {
-			t.Fatalf("untrusted seats %d, rejected %t", n, rejected)
+		if err := kbc.ValidateMiningCandidate(key, candidate); err != nil {
+			t.Fatalf("outside seats %d, mining rejected: %v", n, err)
 		}
-		var want error
-		if n == 2 {
-			want = ErrCandidateTrustLimit
+		if lookup.Add(candidate) || !lookup.Add(candidate) {
+			t.Fatalf("outside seats %d, expected one admission for the outside miner", n)
 		}
-		if err := kbc.ValidateMiningCandidate(key, candidate); err != want {
-			t.Errorf("untrusted seats %d, candidate validation returned %v, want %v", n, err, want)
-		}
-		// The former member shares a payout with the outsider. Only its PQ
-		// wallet qualifies for admission when both outside seats are taken.
+		// Different mining keys can compete with the same EVM reward address.
 		back := types.NewCandidate(key.Hash(), common.Big1, uint64(n+1), 0, nil, candidate.IP, original.List[1].Public, first.CoinBase, 9011)
 		if n == 0 {
 			if err := kbc.ValidateMiningCandidate(key, back); err != ErrCandidateIsMember {
@@ -166,8 +161,7 @@ func TestPQGenesisTrustLimit(t *testing.T) {
 			t.Errorf("untrusted seats %d, returning miner should be admitted exactly once", n)
 		}
 	}
-	// A wallet added separately to the trust list also qualifies while
-	// neither of the two sitting outsiders is on the list.
+	// Extending the trusted set must not change PoW eligibility.
 	kbc.trustedPQ = trustedPQWallets(original, []common.Address{pq.Address(common.Hex2Bytes(outsider))})
 	if newCandidateLookup(pqTrustBackend{chain: kbc}).Add(candidate) {
 		t.Fatal("additional trusted PQ wallet was blocked at the limit")
@@ -175,7 +169,7 @@ func TestPQGenesisTrustLimit(t *testing.T) {
 	extra := pq.Address(common.Hex2Bytes(cm.List[1].Public))
 	kbc.trustedPQ = trustedPQWallets(original, []common.Address{extra})
 	if !kbc.IsTrustedMember(cm.List[1]) || kbc.IsTrustedMember(cm.List[2]) || newCandidateLookup(pqTrustBackend{chain: kbc}).Add(candidate) {
-		t.Fatal("additional trusted PQ wallet did not reopen admission")
+		t.Fatal("trust classification or mining eligibility changed")
 	}
 	legacy := &KeyBlockChain{chainConfig: params.LegacyMainnetChainConfig}
 	if !legacy.IsTrustedMember(cm.List[2]) {

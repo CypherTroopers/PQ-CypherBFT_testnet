@@ -377,8 +377,25 @@ func (b *EthAPIBackend) GetPoolTransaction(hash common.Hash) *types.Transaction 
 }
 
 func (b *EthAPIBackend) GetTransaction(ctx context.Context, txHash common.Hash) (*types.Transaction, common.Hash, uint64, uint64, error) {
-	tx, blockHash, blockNumber, index := rawdb.ReadTransaction(b.eth.ChainDb(), txHash)
-	return tx, blockHash, blockNumber, index, nil
+	// Resolve the canonical hash on every lookup, but reuse the decoded block
+	// across requests for different transactions at the same height.
+	number := rawdb.ReadTxLookupEntry(b.eth.ChainDb(), txHash)
+	if number == nil {
+		return nil, common.Hash{}, 0, 0, nil
+	}
+	block := b.eth.blockchain.GetBlockByNumber(*number)
+	if block == nil {
+		// Keep the raw database lookup for a body without a cached header.
+		tx, hash, height, index := rawdb.ReadTransaction(b.eth.ChainDb(), txHash)
+		return tx, hash, height, index, nil
+	}
+	for i, tx := range block.Transactions() {
+		if tx.Hash() == txHash {
+			return tx, block.Hash(), *number, uint64(i), nil
+		}
+	}
+	log.Error("Transaction not found", "number", *number, "hash", block.Hash(), "txhash", txHash)
+	return nil, common.Hash{}, 0, 0, nil
 }
 
 func (b *EthAPIBackend) GetPoolNonce(ctx context.Context, addr common.Address) (uint64, error) {

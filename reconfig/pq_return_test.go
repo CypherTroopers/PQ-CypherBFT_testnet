@@ -1,6 +1,8 @@
 package reconfig
 
 import (
+	"bytes"
+	"math/big"
 	"net"
 	"testing"
 	"time"
@@ -8,6 +10,7 @@ import (
 	"github.com/cypherium/cypher/PQ"
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/core"
+	"github.com/cypherium/cypher/core/rawdb"
 	"github.com/cypherium/cypher/core/types"
 	"github.com/cypherium/cypher/miner"
 	"github.com/cypherium/cypher/params"
@@ -18,7 +21,7 @@ import (
 // Run the production insert callback and CPU worker. Drive the other seats
 // with test keys so that no wall-clock pacemaker or external peer is needed.
 func TestPQTrustedMinerReturn(t *testing.T) {
-	r := newPQRotationTest(t)
+	r := newPQRotationWithMiners(t, 7, 2)
 	b, s := r.ReconfigBackend, r.service
 	bc, kbc := b.blockchain, b.keyBlockchain
 	cfg := bc.Config()
@@ -91,14 +94,13 @@ func TestPQTrustedMinerReturn(t *testing.T) {
 		}
 	}
 	checkRole(true)
-	outside := func() *types.Candidate {
+	challenger := func(pub string) *types.Candidate {
 		t.Helper()
 		socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ip})
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { socket.Close() })
-		pub := r.newKey()
 		peer := newPQTestPeer(t, s.netService, socket, r.keys[pub])
 		t.Cleanup(func() { peer.Close() })
 		parent := kbc.CurrentBlock()
@@ -106,7 +108,7 @@ func TestPQTrustedMinerReturn(t *testing.T) {
 		c := types.NewCandidate(parent.Hash(), common.Big1, parent.NumberU64()+1, bc.CurrentBlockN(), nil, ip, pub, payout.Hex(), port)
 		sealed, err := b.engine.SealCandidate(c, t.Context().Done())
 		if err != nil || sealed == nil {
-			t.Fatal("outside miner", err)
+			t.Fatal("trusted miner", err)
 		}
 		return sealed
 	}
@@ -132,14 +134,14 @@ func TestPQTrustedMinerReturn(t *testing.T) {
 	}
 
 	// The first rotation moves our key from seat zero to seat one. The
-	// next winner takes the second outside seat and displaces our signer.
-	first := outside()
+	// second trusted winner displaces our signer.
+	first := challenger(r.miners[0])
 	rotate(2, first, cfg.GenCommittee[1].Public)
 	checkRole(true)
-	second := outside()
+	second := challenger(r.miners[1])
 	rotate(2, second, self)
 	checkRole(false)
-	t.Log("key 2: removed from the committee with two outside seats, voting disabled")
+	t.Log("key 2: displaced by a trusted miner, voting disabled")
 
 	// Allow one pacemaker interval for the CPU search, including under -race.
 	var back *types.Candidate
@@ -156,119 +158,159 @@ func TestPQTrustedMinerReturn(t *testing.T) {
 		t.Fatal("returning candidate missing from NewView")
 	}
 	t.Log("key 3: automatic CPU PoW verified and admitted to the candidate pool")
-	// With no misses, the first outside seat is reserved. The normal
-	// outgoing seat for leader one would be a trusted wallet.
-	rotate(1, back, first.PubKey)
+	// With no missed votes, use the normal outgoing seat.
+	displaced := bftview.GetCurrentMember().Leader().Public
+	rotate(1, back, displaced)
 	checkRole(true)
 	cm := bftview.GetCurrentMember()
 	if cm.In().Public != self || cm.In().Address != address || !kbc.IsTrustedMember(cm.In()) ||
-		bftview.GetMemberIndex(second.PubKey) < 0 || bftview.GetMemberIndex(first.PubKey) >= 0 {
+		bftview.GetMemberIndex(displaced) >= 0 {
 		t.Fatal("wrong member or route after return")
 	}
-	// The displaced outsider can compete for the newly available slot.
-	retry := types.NewCandidate(kbc.CurrentBlock().Hash(), common.Big1, 4, bc.CurrentBlockN(), nil,
-		first.IP, first.PubKey, first.Coinbase, first.Port)
-	if err := kbc.ValidateMiningCandidate(kbc.CurrentBlock(), retry); err != nil {
-		t.Fatal("outside admission did not reopen", err)
-	}
-	t.Log("key 3: original PQ wallet re-elected, NewView signature verified, outside admission reopened")
+	t.Log("key 3: original PQ wallet re-elected, NewView signature verified")
 }
 
-func TestPQTrustedRotationAtLimit(t *testing.T) {
-	r := newPQRotationTest(t)
+// Keep two signers offline while an unlisted miner wins both kinds of
+// PoW rotation. A trusted winner can still replace a missed signer.
+func TestPQTrustedOnlyRotation(t *testing.T) {
+	r := newPQRotationWithMiners(t, 7, 1)
 	bc, kbc, ks := r.blockchain, r.keyBlockchain, r.service.keyService
 	pool := core.NewCandidatePool(r.ReconfigBackend, r.eventMux, r.chainDb)
 	ks.candidatepool = pool
-	pool.CheckMinerPort = func(string, uint64, uint64) { t.Error("probed a rejected candidate") }
-	payout := bftview.GetServerCoinBase().Hex()
-	seal := func(public string) *types.Candidate {
+	var probe string
+	pool.CheckMinerPort = func(addr string, _, _ uint64) { probe = addr }
+	outside, trusted := r.newKey(), r.miners[0]
+	pay, other := common.Address{22}, common.Address{33}
+	commit := func(key *types.KeyBlock) {
+		t.Helper()
+		var missing []int
+		for _, seat := range []int{5, 6} {
+			if i := bftview.GetMemberIndex(bc.Config().GenCommittee[seat].Public); i >= 0 {
+				missing = append(missing, i)
+			}
+		}
+		r.commit(key, missing...)
+	}
+	checkBalance := func(addr common.Address, want int64) {
+		t.Helper()
+		db, err := bc.StateAt(bc.CurrentBlock().Root())
+		if err != nil || db.GetBalance(addr).Cmp(new(big.Int).Mul(big.NewInt(want), big.NewInt(params.Ether))) != 0 {
+			t.Fatalf("unexpected balance at key %d, want %d BFT, err %v", kbc.CurrentBlockN(), want, err)
+		}
+	}
+	seal := func(public string, addr common.Address) *types.Candidate {
 		t.Helper()
 		parent := kbc.CurrentBlock()
 		c := types.NewCandidate(parent.Hash(), common.Big1, parent.NumberU64()+1, bc.CurrentBlockN(), nil,
-			net.IPv4(127, 0, 0, 1), public, payout, 9500)
+			net.IPv4(127, 0, 0, 1), public, addr.Hex(), 9500)
 		sealed, err := r.engine.SealCandidate(c, t.Context().Done())
 		if err != nil || sealed == nil || r.engine.VerifyCandidate(kbc, sealed) != nil {
 			t.Fatal("test PoW", err)
 		}
 		return sealed
 	}
-	for range 2 {
-		winner := seal(r.newKey())
-		ks.setBestCandidate([]*types.Candidate{winner})
-		next, _, _, err := ks.tryProposalChangeCommittee(2, true)
-		if err != nil || next.InPubKey() != winner.PubKey {
-			t.Fatal("outside miner below the limit", err)
-		}
-		r.commit(next)
-	}
-	parent, cm := kbc.CurrentBlock(), bftview.GetCurrentMember()
-	last := len(cm.List) - 1
-	if ks.getBadAddress() != cm.List[last-1].Public || ks.getNextLeaderIndex(uint(last-2)) != uint(last) {
-		t.Fatal("first outside seat must be reserved before a winner is known")
-	}
-	other := seal(r.newKey())
-	if err := pool.AddRemote(other, false); err != core.ErrCandidateTrustLimit {
-		t.Fatal("outside candidate at the limit", err)
-	}
-	ks.setBestCandidate([]*types.Candidate{other})
-	empty, unchanged, best, err := ks.tryProposalChangeCommittee(1, true)
+	// The first five BFT carry over to the next winner.
+	empty, _, best, err := ks.tryProposalChangeCommittee(1, true)
 	if err != nil || best != nil || empty.HasNewNode() || empty.OutPubKey() != "" {
-		t.Fatal("NewView admitted an outside miner at the limit", err)
+		t.Fatal("rotation without a winner", err)
 	}
-	for _, m := range cm.List {
-		if member, _ := unchanged.Get(m.Public, bftview.PublicKey); member == nil {
-			t.Fatal("rotation without a winner removed a member")
+	commit(empty)
+	checkBalance(pay, 0)
+	for i, done := range []bool{false, true, true} {
+		parent, cm := kbc.CurrentBlock(), bftview.GetCurrentMember()
+		view := &bftview.View{KeyNumber: parent.NumberU64(), KeyHash: parent.Hash(), CommitteeHash: parent.CommitteeHash(),
+			TxNumber: bc.CurrentBlockN(), TxHash: bc.CurrentBlock().Hash(), LeaderIndex: 1, NoDone: !done}
+		admit := i == 2
+		win, lose := seal(outside, pay), seal(trusted, other)
+		if admit {
+			win, lose = lose, win
+		}
+		// Choose two genuine seals in the desired order. Both compete by nonce.
+		for tries := 0; win.KeyCandidate.Nonce.Uint64() >= lose.KeyCandidate.Nonce.Uint64(); tries++ {
+			if tries == 64 {
+				t.Fatal("could not order the two test seals")
+			}
+			win, lose = seal(win.PubKey, common.HexToAddress(win.Coinbase)), seal(lose.PubKey, common.HexToAddress(lose.Coinbase))
+		}
+		if i == 0 {
+			if err := pool.AddRemote(win, false); err != nil || probe == "" || len(pool.Content()) != 0 {
+				t.Fatal("outside miner did not reach the endpoint check", err)
+			}
+			pool.CheckQUICMinerAck(probe, trusted, parent.NumberU64())
+			if len(pool.Content()) != 0 {
+				t.Fatal("wrong QUIC identity admitted")
+			}
+			pool.CheckQUICMinerAck(probe, outside, parent.NumberU64())
+			if got := pool.Content(); len(got) != 1 || got[0].Hash() != win.Hash() {
+				t.Fatal("verified outside PoW missing from pool")
+			}
+		}
+		ks.setBestCandidate([]*types.Candidate{lose, win})
+		key, roster, selected, err := ks.tryProposalChangeCommittee(1, done)
+		if err != nil || selected == nil || selected.PubKey != win.PubKey || key.HasNewNode() != admit ||
+			key.InPubKey() != win.PubKey || key.InAddress() != win.Coinbase || key.LeaderPubKey() != cm.List[1].Public {
+			t.Fatal("winner, payout, admission or leader", i, err)
+		}
+		if err := ks.verifyKeyBlock(key, win, view); err != nil {
+			t.Fatal("Prepare rejected winner", err)
+		}
+		if ks.verifyKeyBlock(key, nil, view) == nil || ks.verifyKeyBlock(key, lose, view) == nil {
+			t.Fatal("missing or different PoW accepted")
+		}
+		derived, err := kbc.DerivePQCommittee(key, "")
+		if err != nil || derived.RlpHash() != roster.RlpHash() {
+			t.Fatal("sync disagrees with Prepare", err)
+		}
+		// Test the opposite decision with a matching committee hash.
+		wrong := cm.Copy()
+		var outKey, outPay string
+		if admit {
+			if key.OutPubKey() != ks.getBadAddress() || key.OutAddress(0) != "*"+key.OutAddress(1) {
+				t.Fatal("trusted winner missed the reserved seat")
+			}
+			wrong.Add(nil, 1, "")
+		} else {
+			want := cm.Copy()
+			want.Add(nil, 1, "")
+			if roster.RlpHash() != want.RlpHash() || key.OutAddress(0) != "" || key.OutPubKey() != "" {
+				t.Fatal("outside winner displaced a validator")
+			}
+			out := wrong.AddByPublicKey(&common.Cnode{Public: outside, CoinBase: pay.Hex()}, 1, "")
+			outKey, outPay = out.Public, out.CoinBase
+		}
+		h := key.Header()
+		h.CommitteeHash = wrong.RlpHash()
+		invalid := types.NewKeyBlock(h).WithBody(win.PubKey, win.Coinbase, outKey, outPay, key.LeaderPubKey(), key.LeaderAddress())
+		if ks.verifyKeyBlock(invalid, win, view) == nil {
+			t.Fatal("Prepare accepted incorrect seat change")
+		}
+		if _, err := kbc.DerivePQCommittee(invalid, ""); err == nil {
+			t.Fatal("sync accepted incorrect seat change")
+		}
+		commit(key)
+		stored := rawdb.ReadKeyBlock(r.chainDb, key.Hash(), key.NumberU64())
+		if stored == nil || !bytes.Equal(stored.EncodeToBytes(), key.EncodeToBytes()) {
+			t.Fatal("stored winner changed")
+		}
+		if !admit {
+			tx := types.NewBlockWithHeader(bc.CurrentBlock().Header())
+			tx.SetKeyblock(key.WithBody(outside, other.Hex(), "", "", key.LeaderPubKey(), key.LeaderAddress()))
+			if err := bc.Validator().VerifySignature(tx); err != types.ErrInvalidSignature {
+				t.Fatal("expected invalid signature after substituting the outside payout", err)
+			}
+		}
+		if bftview.GetMemberIndex(outside) >= 0 || (bftview.GetMemberIndex(trusted) >= 0) != admit {
+			t.Fatal("incorrect voting membership")
+		}
+		checkBalance(pay, []int64{10, 15, 15}[i])
+		checkBalance(other, []int64{0, 0, 5}[i])
+		if i == 1 {
+			// Give the offline founding keys more misses than the genesis discount.
+			commit(nil)
+			commit(nil)
 		}
 	}
-
-	// A trusted seat has a higher adjusted miss count than either
-	// outsider. The second outsider is the only one with a missed vote.
-	r.commit(nil, 3, last)
-	r.commit(nil, 3)
-	r.commit(nil, 3)
-	if ks.getBadAddress() != cm.List[last].Public {
-		t.Fatal("did not rank missed votes within the outside seats")
-	}
-	if _, _, _, err := ks.tryProposalChangeCommittee(uint(last), true); err == nil {
-		t.Fatal("reserved seat became key leader")
-	}
-	view := &bftview.View{KeyNumber: parent.NumberU64(), KeyHash: parent.Hash(), CommitteeHash: parent.CommitteeHash(),
-		TxNumber: bc.CurrentBlockN(), TxHash: bc.CurrentBlock().Hash(), LeaderIndex: 1}
-	back := seal(bc.Config().GenCommittee[0].Public)
-	ks.setBestCandidate([]*types.Candidate{back})
-	next, _, _, err := ks.tryProposalChangeCommittee(1, true)
-	if err != nil || next.OutPubKey() != cm.List[last].Public || next.OutAddress(0) != "*"+payout {
-		t.Fatal("wrong outside seat selected", err)
-	}
-	if err := ks.verifyKeyBlock(next, back, view); err != nil {
-		t.Fatal("valid replacement", err)
-	}
-
-	// Recompute the roster hash for each alternative. Sync must enforce
-	// the exchange even without a live PoW candidate or transaction view.
-	for _, test := range []struct {
-		winner *types.Candidate
-		target string
-	}{
-		{other, cm.List[last].Public},
-		{back, cm.List[0].Public},
-		{back, ""},
-	} {
-		in := &common.Cnode{Public: test.winner.PubKey, CoinBase: payout}
-		roster := cm.Copy()
-		out := roster.AddByPublicKey(in, 1, test.target)
-		outAddress := out.CoinBase
-		if test.target != "" {
-			outAddress = "*" + outAddress
-		}
-		h := types.CopyKeyBlockHeader(test.winner.KeyCandidate)
-		h.T_Number, h.CommitteeHash = bc.CurrentBlockN(), roster.RlpHash()
-		wrong := types.NewKeyBlock(h).WithBody(in.Public, payout, out.Public, outAddress, roster.Leader().Public, payout)
-		if ks.verifyKeyBlock(wrong, test.winner, view) == nil {
-			t.Fatal("Prepare accepted an invalid exchange")
-		}
-		if _, err := kbc.DerivePQCommittee(wrong, ""); err == nil {
-			t.Fatal("sync accepted an invalid exchange")
-		}
-	}
+	commit(nil)
+	checkBalance(pay, 15)
+	checkBalance(other, 5)
 }

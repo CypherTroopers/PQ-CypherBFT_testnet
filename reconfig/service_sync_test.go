@@ -28,7 +28,12 @@ func TestTransitionRecipient(t *testing.T) {
 	}
 	key := types.NewKeyBlock(&types.KeyBlockHeader{
 		Number: big.NewInt(2), ParentHash: parent, BlockType: types.PowReconfig, T_Number: 399999,
-	}).WithBody("new", "", out.Public, "", other.Public, "")
+	}).WithBody("new", common.Address{1}.Hex(), out.Public, common.Address{2}.Hex(), other.Public, "")
+	// A PoW reward alone cannot authorize any late transition messages.
+	rewardOnly := key.WithBody("winner", common.Address{3}.Hex(), "", "", other.Public, "")
+	if transitionRecipient(nil, out.Address, &hotstuff.HotstuffMessage{Code: hotstuff.MsgDecide, Number: 400000}, rewardOnly) != nil {
+		t.Fatal("transition recipient without an outgoing seat")
+	}
 	for _, tc := range []struct {
 		id    string
 		code  uint32

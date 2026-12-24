@@ -278,6 +278,33 @@ func (ec *Client) TransactionReceipt(ctx context.Context, txHash common.Hash) (*
 	return r, err
 }
 
+// BlockReceipts returns receipts in transaction order, or cypher.NotFound
+// when the requested block is unavailable.
+func (ec *Client) BlockReceipts(ctx context.Context, block rpc.BlockNumberOrHash) ([]*types.Receipt, error) {
+	var arg interface{} = block
+	if number, ok := block.Number(); ok {
+		if block.BlockHash != nil || block.RequireCanonical || number < rpc.PendingBlockNumber {
+			return nil, errors.New("invalid receipt block selector")
+		}
+		switch number {
+		case rpc.LatestBlockNumber:
+			arg = "latest"
+		case rpc.PendingBlockNumber:
+			arg = "pending"
+		default:
+			arg = hexutil.Uint64(number)
+		}
+	} else if block.BlockHash == nil {
+		return nil, errors.New("missing receipt block selector")
+	}
+	var receipts []*types.Receipt
+	err := ec.c.CallContext(ctx, &receipts, "eth_getBlockReceipts", arg)
+	if err == nil && receipts == nil {
+		return nil, cypher.NotFound
+	}
+	return receipts, err
+}
+
 func toBlockNumArg(number *big.Int) string {
 	if number == nil {
 		return "latest"

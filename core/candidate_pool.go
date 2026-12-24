@@ -194,8 +194,14 @@ func (kbc *KeyBlockChain) IsTrustedMember(m *common.Cnode) bool {
 	return false
 }
 
-// NonTrustedAtLimit returns the outside seats in committee order once the
-// limit is reached. Below the limit the ordinary rotation rules still apply.
+// CanJoinPQCommittee only controls seats. All eligible miners compete for PoW.
+func (kbc *KeyBlockChain) CanJoinPQCommittee(cm *bftview.Committee, miner *common.Cnode) bool {
+	// A zero limit must exclude even the first unlisted winner.
+	return kbc.IsTrustedMember(miner) ||
+		(params.NonTrustedCountThresold > 0 && len(kbc.NonTrustedAtLimit(cm)) == 0)
+}
+
+// NonTrustedAtLimit identifies existing outside seats for replacement.
 func (kbc *KeyBlockChain) NonTrustedAtLimit(cm *bftview.Committee) []*common.Cnode {
 	var outside []*common.Cnode
 	for _, member := range cm.List {
@@ -203,7 +209,11 @@ func (kbc *KeyBlockChain) NonTrustedAtLimit(cm *bftview.Committee) []*common.Cno
 			outside = append(outside, member)
 		}
 	}
-	if len(outside) < params.NonTrustedCountThresold {
+	limit := params.LegacyNonTrustedLimit
+	if kbc != nil && kbc.Config().PQFromGenesis() {
+		limit = params.NonTrustedCountThresold
+	}
+	if len(outside) < limit {
 		return nil
 	}
 	return outside
@@ -457,10 +467,6 @@ func (kbc *KeyBlockChain) ValidateMiningCandidate(parent *types.KeyBlock, candid
 	if member, _ := cm.Get(candidate.PubKey, bftview.PublicKey); member != nil {
 		return ErrCandidateIsMember
 	}
-	if kbc.Config().PQFromGenesis() && !kbc.IsTrustedMember(&common.Cnode{Public: candidate.PubKey}) &&
-		len(kbc.NonTrustedAtLimit(cm)) != 0 {
-		return ErrCandidateTrustLimit
-	}
 	return nil
 }
 
@@ -589,7 +595,7 @@ func (cp *CandidatePool) AddLocal(candidate *types.Candidate) error {
 		log.Warn("Candidate Existed")
 		return ErrCandidateExisted
 	}
-	log.Info("Now you will be waitting for at least 10-40 minutes to become leader or committee member.")
+	log.Info("Submitting local PoW candidate")
 	return cp.add(candidate, true, true)
 }
 

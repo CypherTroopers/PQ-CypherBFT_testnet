@@ -17,6 +17,7 @@
 package core
 
 import (
+	"bytes"
 	"errors"
 	"math"
 	"math/big"
@@ -215,7 +216,12 @@ var ErrTransferPrice = errors.New("ordinary BFT transfers require an effective g
 // bytecode. Callers must exclude calldata, access lists, blobs and authorizations.
 // Always check the state immediately preceding the transaction during replay.
 func IsFixedTransferRecipient(c *params.ChainConfig, n *big.Int, db vm.StateDB, to *common.Address) bool {
-	if to == nil || !c.IsFixedTransfer(n) || db.GetCodeSize(*to) != 0 {
+	if to == nil || !c.IsFixedTransfer(n) {
+		return false
+	}
+	// A registered key changes authorization only. This exact indicator
+	// delegates to the empty default account and runs no recipient bytecode.
+	if db.GetCodeSize(*to) != 0 && !(c.IsSetKey(n) && bytes.Equal(db.GetCode(*to), keyedCode) && db.GetCodeSize(defaultAccount) == 0) {
 		return false
 	}
 	addr := ethcommon.Address(*to)
@@ -242,6 +248,9 @@ func IsFixedTransferRecipient(c *params.ChainConfig, n *big.Int, db vm.StateDB, 
 func (st *StateTransition) TransitionDb() (*ExecutionResult, error) {
 	if st.evm.Execution != nil {
 		return st.executeBerlin()
+	}
+	if _, ok := frameAuthorization(st.msg); ok {
+		return nil, ethcore.ErrTxTypeNotSupported
 	}
 	if m, ok := st.msg.(interface{ Typed() *eth.Transaction }); ok && m.Typed() != nil {
 		return nil, ethcore.ErrTxTypeNotSupported
@@ -384,6 +393,30 @@ func (st *StateTransition) executeBerlin() (*ExecutionResult, error) {
 		return nil, err
 	}
 	c, n := st.evm.ChainConfig(), st.evm.BlockNumber
+	if auth, ok := frameAuthorization(st.msg); ok {
+		if err := checkFrameAuthority(c, n, st.state, st.msg.From(), auth, evm.Context.Time); err != nil {
+			return nil, err
+		}
+		if !auth.Initial() {
+			// Only the registered PQ proof authorizes this code-bearing sender.
+			// Geth's original EOA rule remains in force for all other messages.
+			msg.SkipEOACheck()
+		}
+		if auth.ChangesKey() {
+			if msg.To == nil || *msg.To != msg.From || !msg.Value.IsZero() || msg.GasLimit != types.SetKeyGas {
+				return nil, ErrFrameAuthority
+			}
+			// This one verified top-level self-call has no child calls. A private
+			// table keeps the write inside Geth's ordinary gas and revert journal.
+			table := vm.ExecutionPrecompiles(c, evm.GetRules())
+			table[msg.From] = setKeyCall{st.state, st.msg.From(), auth}
+			evm.SetPrecompiles(table)
+			defer func() {
+				delete(table, msg.From)
+				evm.SetPrecompiles(table)
+			}()
+		}
+	}
 	if (msg.BlobHashes != nil || msg.BlobGasFeeCap != nil) && !c.IsBlob(n) {
 		return nil, ethcore.ErrTxTypeNotSupported
 	}
@@ -391,6 +424,9 @@ func (st *StateTransition) executeBerlin() (*ExecutionResult, error) {
 		IsFixedTransferRecipient(c, n, st.state, st.msg.To()) {
 		if st.msg.CheckNonce() && !msg.GasPrice.Eq(uint256.NewInt(params.TransferGasPrice)) {
 			return nil, ErrTransferPrice
+		}
+		if pq, ok := st.msg.(interface{ PQType() byte }); ok && pq.PQType() != 0 && c.IsNativePQ(n) {
+			msg.NewchainTransferGas = types.TransferGas(pq.PQType())
 		}
 		// Never burn more than the transfer pays. Only the transaction-local
 		// context changes. The header and every contract keep the real base fee.
@@ -413,21 +449,100 @@ func (st *StateTransition) executeBerlin() (*ExecutionResult, error) {
 	return &ExecutionResult{UsedGas: res.UsedGas, Err: vm.ExecutionError(res.Err), ReturnData: res.ReturnData}, nil
 }
 
+// Only an EIP-7702 delegation keeps the original key authorized to send.
+func validSenderCode(code []byte, prague bool) bool {
+	return len(code) == 0 || (prague && eth.IsEIP7702Delegation(code))
+}
+
+var (
+	ErrFrameAuthority = errors.New("Set-key proof does not match the current account authority")
+	ErrFrameExpired   = errors.New("Set-key approval expired")
+	defaultAccount    = common.HexToAddress("0x8141")
+	keyedCode         = eth.AddressToEIP7851Delegation(ethcommon.Address(defaultAccount))
+	keySlot           = common.HexToHash("0x4cf110af0614b7abfdf5bfd60516d2af6541bc1d8bea938b4179b8d8c495c500")
+	keySlotNext       = common.BigToHash(new(big.Int).Add(keySlot.Big(), common.Big1))
+)
+
+func frameAuthorization(msg Message) (types.FrameAuthorization, bool) {
+	switch m := msg.(type) {
+	case types.Message:
+		return m.FrameAuthorization()
+	case *types.Message:
+		return m.FrameAuthorization()
+	}
+	return types.FrameAuthorization{}, false
+}
+
+// Never cache authorization by hash or signature. Every imported transaction
+// observes the writes of the preceding transaction, even in the same block.
+func checkFrameAuthority(c *params.ChainConfig, n *big.Int, db vm.StateDB, from common.Address, auth types.FrameAuthorization, timestamp uint64) error {
+	if !auth.Enabled(c, n) {
+		return ethcore.ErrTxTypeNotSupported
+	}
+	if auth.Expired(timestamp) {
+		return ErrFrameExpired
+	}
+	if bytes.Equal(from[:18], make([]byte, 18)) || ethcommon.Address(from) == ethparams.SystemAddress ||
+		ethcommon.Address(from) == ethparams.HistoryStorageAddress || db.GetCodeSize(defaultAccount) != 0 {
+		return ErrFrameAuthority
+	}
+	code := db.GetCode(from)
+	if auth.Initial() {
+		if !auth.ChangesKey() || len(code) != 0 {
+			return ErrFrameAuthority
+		}
+	} else if !bytes.Equal(code, keyedCode) || db.GetState(from, keySlot) != common.Hash(auth.Current[:32]) ||
+		db.GetState(from, keySlotNext) != common.Hash(auth.Current[32:]) {
+		return ErrFrameAuthority
+	}
+	return nil
+}
+
+type setKeyCall struct {
+	db     vm.StateDB
+	sender common.Address
+	auth   types.FrameAuthorization
+}
+
+func (s setKeyCall) Name() string { return "NEWCHAIN_SET_KEY" }
+func (s setKeyCall) RequiredGas([]byte) uint64 {
+	// One indicator and two cold storage words. Rotation keeps the indicator.
+	if s.auth.Initial() {
+		return 9000 + 2*(params.SstoreSetGas+ethparams.ColdSloadCostEIP2929)
+	}
+	return 2 * ethparams.SstoreResetGasEIP2200
+}
+func (s setKeyCall) Run(input []byte) ([]byte, error) {
+	w := s.auth.Next
+	if len(input) != 21+int(w[20]) || input[0] != 1 || !bytes.Equal(input[1:21], w[:20]) ||
+		!bytes.Equal(input[21:], w[21:len(input)]) {
+		return nil, ErrFrameAuthority
+	}
+	s.db.SetState(s.sender, keySlot, common.Hash(w[:32]))
+	s.db.SetState(s.sender, keySlotNext, common.Hash(w[32:]))
+	if s.auth.Initial() {
+		s.db.SetCode(s.sender, common.CopyBytes(keyedCode))
+	}
+	return nil, nil
+}
+
 // Use the same gas rules in the pool and in imported blocks. In particular
 // EIP-2028 becomes effective here at Berlin, without repricing past blocks.
-func validateExecutionGas(c *params.ChainConfig, n *big.Int, tx *types.Transaction, code []byte) error {
+func validateExecutionGas(c *params.ChainConfig, n *big.Int, tx *types.Transaction, db vm.StateDB, timestamp uint64) error {
 	rules := c.ExecutionConfig(n).Rules(n, c.IsShanghai(n), 0)
 	if err := ethcore.CheckGasLimitCap(tx.Gas(), rules); err != nil {
 		return err
 	}
-	if rules.IsLondon && len(code) != 0 {
-		if _, ok := eth.ParseDelegation(code); !rules.IsPrague || !ok {
-			return ethcore.ErrSenderNoEOA
-		}
-	}
 	msg, err := tx.AsMessage(types.MakeSigner(c, n))
 	if err != nil {
 		return err
+	}
+	if auth, ok := msg.FrameAuthorization(); ok {
+		if err := checkFrameAuthority(c, n, db, msg.From(), auth, timestamp); err != nil {
+			return err
+		}
+	} else if rules.IsLondon && !validSenderCode(db.GetCode(msg.From()), rules.IsPrague) {
+		return ethcore.ErrSenderNoEOA
 	}
 	m, err := executionMessage(msg, c.ChainID, nil)
 	if err != nil {

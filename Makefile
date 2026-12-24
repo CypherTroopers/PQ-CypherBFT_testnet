@@ -22,7 +22,11 @@ ifeq ($(shell uname -s),Linux)
 cypher test test-pq: export CGO_LDFLAGS += -Wl,--no-relax
 endif
 
-pq-crypto:
+.PHONY: geth
+geth:
+	bash build/geth.sh
+
+pq-crypto: geth
 	bash build/pq-crypto.sh native
 
 cypher all bootnode: pq-crypto
@@ -51,7 +55,7 @@ test-pq: pq-crypto pq-wallet
 	@set -e; dir=$$(mktemp -d); export BFT_WALLET_VECTORS="$$dir"; \
 		trap 'rm -f "$$dir"/*.json; rmdir "$$dir"' EXIT; \
 		node wallet/backup.test.mjs; \
-		GOFLAGS=-mod=readonly go test -count=1 -timeout 10m -run '^TestNativePQ' ./core/types ./eth
+		GOFLAGS=-mod=readonly go test -count=1 -timeout 10m -run '^TestNativePQ' ./core/types ./core ./eth
 
 bootnode:
 	$(GORUN) build/ci.go install ./cmd/bootnode

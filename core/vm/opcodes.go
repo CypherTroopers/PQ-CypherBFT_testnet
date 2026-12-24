@@ -200,13 +200,14 @@ const (
 	SWAP16
 )
 
-// 0xa0 range - logging ops.
+// 0xa0 range - logging and delegation.
 const (
 	LOG0 OpCode = 0xa0 + iota
 	LOG1
 	LOG2
 	LOG3
 	LOG4
+	SETSELFDELEGATE OpCode = 0xa7
 )
 
 // unofficial opcodes used for parsing.
@@ -390,6 +391,8 @@ var opCodeToString = map[OpCode]string{
 	LOG3:   "LOG3",
 	LOG4:   "LOG4",
 
+	SETSELFDELEGATE: "SETSELFDELEGATE",
+
 	// 0xf0 range.
 	CREATE:       "CREATE",
 	CALL:         "CALL",
@@ -569,6 +572,8 @@ var stringToOp = map[string]OpCode{
 	"CALLCODE":       CALLCODE,
 	"REVERT":         REVERT,
 	"SELFDESTRUCT":   SELFDESTRUCT,
+
+	"SETSELFDELEGATE": SETSELFDELEGATE,
 }
 
 // StringToOp finds the opcode whose name is stored in `str`.

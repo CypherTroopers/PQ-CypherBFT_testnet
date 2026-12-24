@@ -117,8 +117,8 @@ aside { min-width:0 }
 .benefit svg { width:22px; height:22px; margin:1px 0 0 2px; color:var(--accent) }
 .benefit b { font-weight:780; letter-spacing:-.22px }
 .benefit p { font-size:14px; line-height:1.65; color:var(--text); margin-top:4px }
-.panel,#activity { border:1px solid #dde5e6; border-radius:24px; background:white; box-shadow:0 4px 16px #11393505,0 1px 3px #11393504; padding:clamp(24px,3vw,39px); min-width:0; scroll-margin-top:16px }
-.panel:focus { outline:none }
+.panel,#activity,#scheme-guide { border:1px solid #dde5e6; border-radius:24px; background:white; box-shadow:0 4px 16px #11393505,0 1px 3px #11393504; padding:clamp(24px,3vw,39px); min-width:0; scroll-margin-top:16px }
+.panel:focus,#scheme-guide:focus { outline:none }
 .steps { height:18px; font-size:12px; text-transform:uppercase; font-weight:800; color:var(--accent); letter-spacing:1.45px }
 .steps div { display:flex; gap:5px }
 .steps i { background:#e2ebea; height:4px; width:31px; border-radius:5px }
@@ -127,12 +127,49 @@ h1 { margin:14px 0 6px; font-size:clamp(25px,2.4vw,32px); font-weight:800; lette
 h2 { font-size:19px; font-weight:800; letter-spacing:-.45px; margin-bottom:10px }
 .panel p,dialog p { color:var(--text); font-size:14px; line-height:1.65 }
 .panel p.intro { font-size:15px }
-fieldset { min-width:0; padding:0; margin:24px 0 0; border:0 }
-#choose fieldset { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; margin-top:18px }
-.scheme {
-  position:relative; cursor:pointer; padding:12px; min-width:0;
-  border:1px solid #d9e2e4; border-radius:14px; gap:9px; transition:background .18s,border-color .18s;
+.migration-link {
+  display:flex; gap:12px; margin-top:17px; padding:13px 15px; border:1px solid #cfe7de;
+  background:#f4fbf8; color:var(--accent); border-radius:14px; font-size:14px; line-height:1.45;
 }
+.migration-link:hover { background:#ebf9f2; border-color:#83bdab }
+.migration-link span { flex:1 }
+.migration-link small { display:block; font-size:12px; font-weight:580; color:#486660 }
+.key-owner { display:grid; gap:5px; background:#f3f8f7; border-radius:12px; margin-block:18px; padding:13px 15px }
+.key-owner span { color:var(--accent); font-size:12px; font-weight:760 }
+.key-steps { list-style:none; margin:23px 0 0; padding:0; counter-reset:step }
+.key-steps li { position:relative; padding:0 0 16px 42px; counter-increment:step }
+.key-steps li:last-child { padding-bottom:0 }
+.key-steps li::before, .key-success {
+  content:counter(step); display:grid; place-items:center; width:29px; height:29px; font-weight:800;
+  background:var(--light); color:var(--accent); border-radius:50%;
+}
+.key-steps li::before { position:absolute; left:0; top:0; font-size:13px }
+.key-steps li:not(:last-child)::after { content:""; position:absolute; top:33px; bottom:4px; left:14px; border-left:1px solid #cce6dc }
+.key-steps span { display:block; color:var(--text); font-size:14px; margin-top:2px }
+.key-success { width:48px; height:48px }
+.key-success svg { width:26px; height:26px }
+.key-summary .summary-row b { min-width:0 }
+@media (max-width:480px) {
+  .key-summary .summary-row:nth-child(-n+2) {display:grid; grid-template-columns:minmax(0,1fr); gap:4px}
+  .key-summary .summary-row:nth-child(-n+2) b {text-align:left}
+  .migration-link { padding:11px; gap:8px; font-size:13px }
+}
+fieldset { min-width:0; padding:0; margin:24px 0 0; border:0 }
+.panel .transfer-rates { margin-top:18px; font-size:13px; line-height:1.5 }
+.transfer-rates b { display:block; font-size:14px; color:var(--ink) }
+#choose fieldset { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; margin-top:10px }
+.scheme {
+  display:grid; grid-template-columns:34px minmax(0,1fr) 16px;
+  position:relative; cursor:pointer; padding:12px; min-width:0;
+  border:1px solid #d9e2e4; border-radius:14px; gap:2px 9px; transition:background .18s,border-color .18s;
+}
+.scheme .symbol {grid-area:1 / 1 / 3}
+.scheme .scheme-status {grid-area:1 / 2; font-size:11px; font-weight:650; color:var(--text); line-height:1.35}
+.scheme .scheme-name {grid-area:2 / 2; min-width:0}
+.scheme .scheme-use {margin:0; line-height:1.4; font-weight:600; color:var(--text)}
+.scheme .scheme-fee { margin:0; color:var(--accent); font-size:11.5px; line-height:1.35; font-variant-numeric:tabular-nums; white-space:nowrap; letter-spacing:-.12px }
+.scheme-fee b { font-weight:780 }
+.scheme i {grid-area:1 / 3 / 3}
 .scheme:hover { background:#f8fbfb; border-color:#9bbcb3 }
 .scheme:has(input:checked) { background:#f0fbf6; border-color:#008266; box-shadow:inset 0 0 0 .5px #008266 }
 .scheme:has(input:focus-visible) { outline:3px solid #4bbfa6; outline-offset:2px }
@@ -221,10 +258,69 @@ details code, #output { display:block; padding:11px; background:#f1f7f5; border-
 .panel .error, dialog .error, #notice.warning { background:#fff0e9; color:#8c3414; border:1px solid #f4cba9 }
 .panel .error, dialog .error { margin-top:15px; border-radius:10px; padding:11px; font-size:13px }
 #notice { pointer-events:none; position:fixed; width:max-content; max-width:calc(100% - 32px); text-align:center; font-size:14px; padding:13px 22px; background:#103535; color:white; border-radius:12px; bottom:23px; left:50%; transform:translateX(-50%); z-index:8; box-shadow:0 4px 20px #0002 }
-footer { font-size:13px; color:var(--text); gap:15px; border-top:1px solid var(--line); padding-block:23px 30px }
+footer { flex-wrap:wrap; font-size:13px; color:var(--text); gap:15px; border-top:1px solid var(--line); padding-block:23px 30px }
 footer>span { gap:8px }
 footer a { color:var(--accent); margin-left:10px }
 footer svg { height:17px; width:17px }
+footer .release-note { width:100%; line-height:1.65; text-wrap:pretty }
+footer .release-note span { white-space:nowrap }
+footer .release-note a { display:inline; margin:0; text-decoration:underline; text-underline-offset:2px }
+/* Wallet guidance is confined to the creation screen. */
+.compare-link { min-height:34px; margin-top:3px }
+.compare-link svg { transform:rotate(90deg) }
+.choice-note { margin-top:24px; padding:20px; background:white; border:1px solid var(--line); border-radius:18px }
+.choice-note b { font-size:16px; font-weight:800; letter-spacing:-.25px }
+.choice-note p,#scheme-guide p { color:var(--text); font-size:14px; line-height:1.6 }
+.choice-note p { margin-top:5px }
+.choice-note dl { margin:16px 0 0; padding-top:14px; border-top:1px solid var(--line); display:grid; grid-template-columns:repeat(3,1fr); gap:8px }
+.choice-note dt { font-size:12px; color:var(--text) }
+.choice-note dd { font-variant-numeric:tabular-nums; margin:2px 0 0; font-weight:800 }
+.choice-note dl div:last-child { color:var(--accent) }
+#scheme-guide { margin-top:32px }
+#guide-title { font-size:clamp(21px,2.1vw,26px); margin-bottom:5px; letter-spacing:-.75px }
+#scheme-guide table { width:100%; margin-top:22px; border-collapse:collapse; text-align:left; font-size:13px }
+#scheme-guide :is(th,td) { padding:15px 10px; border-bottom:1px solid var(--line) }
+#scheme-guide thead th { padding-block:11px; background:#f3f8f6; font-size:12px; font-weight:750; white-space:nowrap }
+#scheme-guide tbody th { width:17%; min-width:156px }
+#scheme-guide th small { display:block; font-size:11.5px; font-weight:600; color:var(--text); margin-top:3px }
+#scheme-guide th button { text-align:left; justify-content:flex-start; min-height:26px }
+#scheme-guide th button svg { height:14px; width:14px; transform:rotate(-90deg) }
+#scheme-guide .explanation { color:var(--text); line-height:1.6 }
+#scheme-guide .speed { font-weight:700 }
+#scheme-guide :is(.size,.quote),#scheme-guide thead th:nth-child(n+4) { text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums }
+#scheme-guide .quote { font-weight:750 }
+#scheme-guide .quote:last-child { color:var(--accent) }
+#scheme-guide .guide-foot { margin-top:14px; font-size:13px }
+#scheme-guide .guide-foot + .guide-foot { margin-top:5px }
+#scheme-guide > button { margin-top:12px; min-height:38px }
+@media (min-width:1024px) and (max-width:1140px) {
+  #scheme-guide :is(th,td) { padding-inline:5px }
+  #scheme-guide table { font-size:12px }
+}
+@media (max-width:1023px) {
+  #scheme-guide table,#scheme-guide tbody { display:block; margin-top:0 }
+  #scheme-guide thead { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap }
+  #scheme-guide thead tr { display:block; width:max-content }
+  #scheme-guide thead th { display:block }
+  #scheme-guide tbody tr { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; padding:17px 0; border-bottom:1px solid var(--line) }
+  #scheme-guide :is(th,td) { padding:0; border:0 }
+  #scheme-guide tbody th { width:auto; grid-column:1 / -1 }
+  #scheme-guide th button { font-size:16px; min-height:32px }
+  #scheme-guide th small { margin-top:0; font-size:12px }
+  #scheme-guide .explanation,#scheme-guide .speed { grid-column:1 / -1 }
+  #scheme-guide .speed { font-size:12px }
+  #scheme-guide [data-label]::before { content:attr(data-label); font-size:11.5px; color:var(--text); font-weight:600 }
+  #scheme-guide .speed::before { margin-right:6px }
+  #scheme-guide .size::before { display:block; margin-bottom:2px }
+  #scheme-guide .size { padding-top:6px; text-align:left; font-size:14px; font-weight:750 }
+  #scheme-guide .quote { grid-column:1 / -1; display:flex; align-items:baseline; justify-content:space-between; gap:4px; flex-wrap:wrap }
+  #scheme-guide .size + .quote { margin-top:5px }
+}
+@media (min-width:830px) and (max-width:1023px) {
+  #scheme-guide tbody { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); column-gap:32px }
+  #scheme-guide .explanation { align-self:start }
+  #scheme-guide tbody tr { grid-template-rows:auto 1fr repeat(4,auto) }
+}
 @media (max-width:970px){
   .container {width:calc(100% - 62px)}
   .layout { gap:23px }
@@ -262,7 +358,9 @@ footer svg { height:17px; width:17px }
   .chip svg {width:25px; height:25px}
   .wallet-tools {margin:14px 0; gap:10px}
   .addressline, .exact {margin:9px 0 0}
-  .panel, #activity {border-radius:20px; padding:24px}
+  .panel, #activity, #scheme-guide {border-radius:20px; padding:24px}
+  .choice-note { display:none }
+  #scheme-guide { margin-top:6px }
   footer {align-items:flex-start; flex-direction:column;font-size:12px}
   input,select,input[type=text],textarea {font-size:16px}
   .tabs svg {display:inline}
@@ -277,7 +375,7 @@ footer svg { height:17px; width:17px }
   nav .external {font-size:0;gap:0}
   nav .external svg {width:19px;height:19px}
   .outline {gap:6px}
-  .panel, #activity {padding:21px}
+  .panel, #activity, #scheme-guide {padding:21px}
   .panel p.intro {font-size:14px}
   .steps {font-size:11px}
   h1 {margin-top:10px}
@@ -323,14 +421,27 @@ footer svg { height:17px; width:17px }
 #choose { container-type:inline-size }
 @container (max-width:455px) {
   #choose fieldset { gap:8px }
-  .scheme { display:grid; grid-template-columns:1fr auto; padding:10px 11px; gap:6px; align-content:start }
-  .scheme .symbol { width:27px; height:27px; border-radius:8px }
-  .scheme i { grid-row:1; grid-column:2 }
-  .scheme-name { grid-column:1 / -1 }
+  .scheme { grid-template-columns:27px minmax(0,1fr) 16px; padding:10px 11px; gap:6px; align-content:start }
+  .scheme .symbol { grid-area:1 / 1; width:27px; height:27px; border-radius:8px }
+  .scheme i { grid-area:1 / 3 }
+  .scheme .scheme-name { grid-column:1 / -1 }
   .scheme-name small { font-size:11.5px }
 }
 @container (max-width:314px) {
-  .scheme { padding:9px 8px }
+  .scheme { padding:9px 8px; gap:6px 3px; grid-template-columns:22px minmax(0,1fr) 16px }
+  .scheme .symbol { width:22px; height:22px; border-radius:6px }
+  .scheme .symbol svg { width:17px; height:17px }
+  .scheme .scheme-status { font-size:10px; letter-spacing:-.25px }
   .scheme-name strong { font-size:14px }
+  .scheme .scheme-fee { font-size:11px; letter-spacing:-.2px }
+}
+@container (max-width:292px) {
+  #choose fieldset { margin-inline:-6px }
+  .scheme { padding-inline:6px }
+  .scheme .scheme-fee { font-size:10.5px; letter-spacing:-.25px }
+}
+@container (max-width:259px) {
+  #choose fieldset { grid-template-columns:1fr; margin-inline:0 }
+  .scheme .scheme-fee { font-size:12px }
 }
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}

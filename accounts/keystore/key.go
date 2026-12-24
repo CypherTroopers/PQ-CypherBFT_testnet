@@ -17,8 +17,8 @@
 package keystore
 
 import (
-	"bytes"
 	"crypto/ecdsa"
+	crand "crypto/rand"
 
 	//"crypto/ed25519"
 	"encoding/hex"
@@ -28,7 +28,6 @@ import (
 	"io/ioutil"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"golang.org/x/crypto/ed25519"
@@ -143,25 +142,23 @@ func newKeyFromECDSA(privateKeyECDSA *ecdsa.PrivateKey) *Key {
 	return key
 }
 
-// NewKeyForDirectICAP generates a key whose address fits into < 155 bits so it can fit
-// into the Direct ICAP spec. for simplicity and easier compatibility with other libs, we
-// retry until the first byte is 0.
-func NewKeyForDirectICAP(rand io.Reader) *Key {
-	randBytes := make([]byte, 64)
-	_, err := rand.Read(randBytes)
-	if err != nil {
-		panic("key generation: could not read from random source: " + err.Error())
+// NewKeyForDirectICAP generates an address whose first byte is zero.
+// Only accept the system reader, even when cryptocustomrand is enabled.
+// Return nil rather than accepting a short or caller-seeded buffer.
+func NewKeyForDirectICAP(source io.Reader) *Key {
+	if source != crand.Reader {
+		return nil
 	}
-	reader := bytes.NewReader(randBytes)
-	privateKeyECDSA, err := ecdsa.GenerateKey(crypto.S256(), reader)
-	if err != nil {
-		panic("key generation: ecdsa.GenerateKey failed: " + err.Error())
+	for {
+		priv, err := crypto.GenerateKey()
+		if err != nil {
+			return nil
+		}
+		if crypto.PubkeyToAddress(priv.PublicKey)[0] == 0 {
+			return newKeyFromECDSA(priv)
+		}
+		zeroKey(priv)
 	}
-	key := newKeyFromECDSA(privateKeyECDSA)
-	if !strings.HasPrefix(key.Address.Hex(), "0x00") {
-		return NewKeyForDirectICAP(rand)
-	}
-	return key
 }
 
 func newKey(rand io.Reader) (*Key, error) {
@@ -213,7 +210,8 @@ func storeNewKey(ks keyStore, rand io.Reader, auth string, keyType string) (*Key
 	}
 	if err := ks.StoreKey(a.URL.Path, key, auth); err != nil {
 		zeroKey(key.PrivateKey)
-		return nil, a, err
+		zeroKey25519(key.PrivateKey25519)
+		return nil, accounts.Account{}, err
 	}
 	return key, a, err
 }
@@ -236,7 +234,10 @@ func writeTemporaryKeyFile(file string, content []byte) (string, error) {
 		os.Remove(f.Name())
 		return "", err
 	}
-	f.Close()
+	if err := f.Close(); err != nil {
+		os.Remove(f.Name())
+		return "", err
+	}
 	return f.Name(), nil
 }
 
@@ -245,6 +246,7 @@ func writeKeyFile(file string, content []byte) error {
 	if err != nil {
 		return err
 	}
+	defer os.Remove(name)
 	return os.Rename(name, file)
 }
 

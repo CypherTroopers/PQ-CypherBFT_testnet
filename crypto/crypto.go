@@ -33,6 +33,7 @@ import (
 	"io/ioutil"
 	"math/big"
 	"os"
+	"sync"
 
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/common/math"
@@ -363,16 +364,23 @@ func (s *Seed) Read(buf []byte) (int, error) {
 	return n, nil
 }
 
+// The legacy BLS binding has one process-wide randomness callback. Keep
+// each deterministic derivation and the restoration of the system reader atomic.
+var legacyBLSMu sync.Mutex
+
 func EDDSAToBLS(pri []byte) (pubByte []byte, priByte []byte, err error) {
 	hash := sha256.Sum256(pri)
 
 	s := NewSeed(hash)
+	defer clear(s.data)
+	legacyBLSMu.Lock()
+	defer legacyBLSMu.Unlock()
 	bls.SetRandFunc(s)
+	defer bls.SetRandFunc(rand.Reader)
 	var sec bls.SecretKey
 	sec.SetByCSPRNG()
 
 	pub := sec.GetPublicKey()
-	bls.SetRandFunc(rand.Reader)
 
 	return pub.Serialize(), sec.Serialize(), nil
 }

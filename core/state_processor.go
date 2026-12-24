@@ -175,6 +175,10 @@ func validateEnvelope(c *params.ChainConfig, n *big.Int, tx *types.Transaction) 
 		return nil
 	}
 	switch tx.Type() {
+	case types.FrameTxType:
+		if auth, ok := tx.FrameAuthorization(); ok && auth.Enabled(c, n) {
+			return nil
+		}
 	case eth.LegacyTxType:
 		return nil
 	case eth.AccessListTxType:
@@ -232,6 +236,16 @@ func ValidateExecutionBody(c *params.ChainConfig, b *types.Block) error {
 		return fmt.Errorf("block exceeds EIP-7934 size limit")
 	}
 	h := b.Header()
+	for _, tx := range b.Transactions() {
+		if auth, ok := tx.FrameAuthorization(); ok {
+			if !auth.Enabled(c, n) {
+				return ethcore.ErrTxTypeNotSupported
+			}
+			if auth.Expired(c.TimestampSeconds(h.Time)) {
+				return ErrFrameExpired
+			}
+		}
+	}
 	if !c.IsBlob(n) {
 		if h.BlobGasUsed != nil || h.ExcessBlobGas != nil {
 			return fmt.Errorf("blob fields while blob transactions are disabled")

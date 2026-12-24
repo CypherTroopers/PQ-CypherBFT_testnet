@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
+	"os"
+	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/cloudflare/circl/sign/slhdsa"
@@ -21,8 +24,10 @@ import (
 	"github.com/cypherium/cypher/internal/ethapi"
 	"github.com/cypherium/cypher/params"
 	"github.com/cypherium/cypher/rlp"
+	"github.com/cypherium/cypher/rpc"
 	"github.com/cypherium/cypher/trie"
 	ethcommon "github.com/ethereum/go-ethereum/common"
+	ethcore "github.com/ethereum/go-ethereum/core"
 	eth "github.com/ethereum/go-ethereum/core/types"
 	leanpq "leanvm.org/go"
 )
@@ -37,10 +42,84 @@ type pqTestParent struct {
 func (p pqTestParent) CurrentBlock() *types.Block                  { return p.head }
 func (p pqTestParent) StateAt(common.Hash) (*state.StateDB, error) { return p.initial.Copy(), nil }
 
+// Exercise the wire decoder as well as native and migrated receipt fields.
+func checkBlockReceipts(t *testing.T, client *rpc.Client, block *types.Block) func(int, map[string]interface{}) {
+	t.Helper()
+	var raw []json.RawMessage
+	if err := client.Call(&raw, "eth_getBlockReceipts", block.Hash()); err != nil || len(raw) != len(block.Transactions()) {
+		t.Fatalf("block %d: %d receipts: %v", block.NumberU64(), len(raw), err)
+	}
+	return func(i int, single map[string]interface{}) {
+		t.Helper()
+		want, err := json.Marshal(single)
+		if err != nil || !bytes.Equal(raw[i], want) {
+			t.Fatalf("individual and bulk receipts disagree at block %d index %d: %v", block.NumberU64(), i, err)
+		}
+		var receipt types.Receipt
+		tx := block.Transactions()[i]
+		if err := json.Unmarshal(raw[i], &receipt); err != nil || receipt.Type != tx.Type() || receipt.TxHash != tx.Hash() || receipt.TransactionIndex != uint(i) {
+			t.Fatalf("receipt decoding at block %d index %d: %v", block.NumberU64(), i, err)
+		}
+	}
+}
+
+func TestNativePQTransferEstimates(t *testing.T) {
+	client, e := traceCallClientWithForks(t, nil, common.Big0, common.Big0)
+	e.config.RPCGasCap = 50_000_000
+	recipient := common.HexToAddress("0x21345")
+	for kind := byte(0x44); kind <= 0x4d; kind++ {
+		// The in-process backend has no miner to supply a pending gas ceiling.
+		args := map[string]any{"to": recipient, "gas": "0x1000000", "pqType": hexutil.Uint64(kind)}
+		var gas hexutil.Uint64
+		if err := client.Call(&gas, "eth_estimateGas", args); err != nil || uint64(gas) != types.TransferGas(kind) {
+			t.Fatalf("estimate %#x: %d %v", kind, gas, err)
+		}
+		var trace struct{ Gas uint64 }
+		if err := client.Call(&trace, "debug_traceCall", args, "latest"); err != nil || trace.Gas != uint64(gas) {
+			t.Fatalf("trace %#x: %d %v", kind, trace.Gas, err)
+		}
+		args["gas"] = gas - 1
+		var output hexutil.Bytes
+		if err := client.Call(&output, "eth_call", args, "latest"); err == nil {
+			t.Fatalf("simulated underfunded gas limit %#x", kind)
+		}
+	}
+	for _, invalid := range []string{"0x0", "0x6", "0x4e", "0x144"} {
+		var gas hexutil.Uint64
+		if err := client.Call(&gas, "eth_estimateGas", map[string]any{"to": recipient, "gas": "0x1000000", "pqType": invalid}); err == nil {
+			t.Fatalf("accepted pqType %s", invalid)
+		}
+	}
+	// ECDSA, a precompile and an empty-calldata contract retain normal EVM gas.
+	for _, tc := range []struct {
+		to   common.Address
+		hint bool
+		code string
+		gas  uint64
+	}{
+		{recipient, false, "", 21000},
+		{common.HexToAddress("0x04"), true, "", 21015},
+		{recipient, true, "0x60015000", 21005},
+	} {
+		args := map[string]any{"to": tc.to}
+		if tc.hint {
+			args["pqType"] = "0x44"
+		}
+		opts := map[string]any{}
+		if tc.code != "" {
+			opts["stateOverrides"] = map[string]any{tc.to.Hex(): map[string]any{"code": tc.code}}
+		}
+		var trace struct{ Gas uint64 }
+		if err := client.Call(&trace, "debug_traceCall", args, "latest", opts); err != nil || trace.Gas != tc.gas {
+			t.Fatalf("normal execution gas at %s: %d %v", tc.to.Hex(), trace.Gas, err)
+		}
+	}
+}
+
 // Exercise all 110 directed pairs and 11 self-transfers, both kinds of
 // Ethereum envelopes and each of the single-signature PQ envelopes.
 func TestNativePQSharedLedger(t *testing.T) {
-	_, e := traceCallClient(t)
+	client, e := traceCallClient(t)
 	bc := e.blockchain
 	cfg := bc.Config()
 	if !cfg.IsNativePQ(big.NewInt(0)) || params.LegacyMainnetChainConfig.IsNativePQ(big.NewInt(0)) {
@@ -212,6 +291,7 @@ func TestNativePQSharedLedger(t *testing.T) {
 		receipts = append(receipts, r)
 		return r
 	}
+	var accountIndex supplyAccountIndex
 	finish := func() {
 		t.Helper()
 		e.engine.Finalize(bc, h, st, pending, nil, 0)
@@ -250,6 +330,7 @@ func TestNativePQSharedLedger(t *testing.T) {
 		rawdb.WriteCanonicalHash(e.chainDb, b.Hash(), b.NumberU64())
 		rawdb.WriteReceipts(e.chainDb, b.Hash(), b.NumberU64(), receipts)
 		rawdb.WriteTxLookupEntries(e.chainDb, b)
+		checkReceipt := checkBlockReceipts(t, client, b)
 		for j, tx := range pending {
 			sender, err := types.Sender(signer, tx)
 			if err != nil {
@@ -259,6 +340,7 @@ func TestNativePQSharedLedger(t *testing.T) {
 			if err != nil || r["from"] != sender || r["type"] != hexutil.Uint64(tx.Type()) || r["gasUsed"] != hexutil.Uint64(receipts[j].GasUsed) {
 				t.Fatal("receipt RPC", err)
 			}
+			checkReceipt(j, r)
 			if tx.To() == nil && r["contractAddress"] != receipts[j].ContractAddress {
 				t.Fatal("stored creation address")
 			}
@@ -279,22 +361,45 @@ func TestNativePQSharedLedger(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		counts, err := accountIndex.snapshot(t.Context(), bc, b)
+		if err != nil {
+			t.Fatal("mixed signature counts", err)
+		}
+		for _, label := range supplySchemes {
+			if counts[label] != 1 {
+				t.Fatalf("block %d: expected one sender per scheme, got %v", b.NumberU64(), counts)
+			}
+		}
 		parent = b
 		t.Logf("block %d, %d transactions, gas %d, matched state and receipt roots", b.NumberU64(), len(pending), gas)
 	}
 
 	amount := new(big.Int).Mul(big.NewInt(100), big.NewInt(params.Ether))
-	fee := new(big.Int).Mul(big.NewInt(21000), price)
+	wantGas := []uint64{21000, 709875, 1287000, 1488750, 303188, 586313, 370125, 62813, 117750, 996563, 1363688}
+	var totalGas uint64
 	for i := range addresses {
+		if types.TransferGas(kinds[i]) != wantGas[i] {
+			t.Fatalf("wrong transfer tariff for scheme %#x", kinds[i])
+		}
+		totalGas += wantGas[i] * uint64(len(addresses))
 		if i != 0 {
-			badPrice := sign(i, &addresses[0], amount, 21000, big.NewInt(2e9), nil)
+			for _, limit := range []uint64{params.TxGas, wantGas[i] - 1} {
+				short := sign(i, &addresses[0], amount, limit, price, nil)
+				if err := e.txPool.AddRemote(short); !errors.Is(err, core.ErrIntrinsicGas) {
+					t.Fatalf("pool accepted gas %d for %#x: %v", limit, kinds[i], err)
+				}
+				if _, err := core.ApplyTransaction(cfg, bc, nil, gp, st.Copy(), h, short, new(uint64), vm.Config{}); !errors.Is(err, core.ErrIntrinsicGas) {
+					t.Fatalf("block accepted gas %d for %#x: %v", limit, kinds[i], err)
+				}
+			}
+			badPrice := sign(i, &addresses[0], amount, wantGas[i], big.NewInt(2e9), nil)
 			if err := e.txPool.AddRemote(badPrice); !errors.Is(err, core.ErrTransferPrice) {
 				t.Fatal("transfer price", err)
 			}
 			if _, err := core.ApplyTransaction(cfg, bc, nil, gp, st.Copy(), h, badPrice, new(uint64), vm.Config{}); !errors.Is(err, core.ErrTransferPrice) {
 				t.Fatal("block price", err)
 			}
-			raw, _ := sign(i, &addresses[0], amount, 21000, price, nil).MarshalBinary()
+			raw, _ := sign(i, &addresses[0], amount, wantGas[i], price, nil).MarshalBinary()
 			raw[len(raw)-1] ^= 1
 			var invalid types.Transaction
 			if err := invalid.UnmarshalBinary(raw); err != nil {
@@ -308,7 +413,7 @@ func TestNativePQSharedLedger(t *testing.T) {
 			}
 			foreign := *cfg
 			foreign.PQActivationKeyHeight = nil
-			valid := sign(i, &addresses[0], amount, 21000, price, nil)
+			valid := sign(i, &addresses[0], amount, wantGas[i], price, nil)
 			if _, err := core.ApplyTransaction(&foreign, bc, nil, gp, st.Copy(), h, valid, new(uint64), vm.Config{}); err == nil {
 				t.Fatal("disabled transaction executed")
 			}
@@ -322,7 +427,9 @@ func TestNativePQSharedLedger(t *testing.T) {
 			to := addresses[j]
 			before := new(big.Int).Set(st.GetBalance(from))
 			receiver := new(big.Int).Set(st.GetBalance(to))
-			send := sign(i, &to, amount, 21000, price, nil)
+			// Over-provision all but the first round and check the refund.
+			fee := new(big.Int).Mul(new(big.Int).SetUint64(wantGas[i]), price)
+			send := sign(i, &to, amount, wantGas[i]+uint64(round), price, nil)
 			r := submit(i, send, true)
 			before.Sub(before, fee)
 			if i == j {
@@ -331,7 +438,7 @@ func TestNativePQSharedLedger(t *testing.T) {
 				before.Sub(before, amount)
 				receiver.Add(receiver, amount)
 			}
-			if r.GasUsed != 21000 || st.GetBalance(from).Cmp(before) != 0 || st.GetBalance(to).Cmp(receiver) != 0 || st.GetNonce(from) != send.Nonce()+1 {
+			if r.GasUsed != wantGas[i] || st.GetBalance(from).Cmp(before) != 0 || st.GetBalance(to).Cmp(receiver) != 0 || st.GetNonce(from) != send.Nonce()+1 {
 				t.Fatalf("balance or fee %d -> %d", i, j)
 			}
 			if _, err := core.ApplyTransaction(cfg, bc, nil, gp, st.Copy(), h, send, new(uint64), vm.Config{}); !errors.Is(err, core.ErrNonceTooLow) {
@@ -340,10 +447,11 @@ func TestNativePQSharedLedger(t *testing.T) {
 			t.Logf("%#x -> %#x: 100 BFT, gas %d, fee %s wei", kinds[i], kinds[j], r.GasUsed, fee)
 		}
 	}
-	if len(pending) != 121 || h.GasUsed != uint64(len(pending))*21000 {
+	if len(pending) != 121 || h.GasUsed != totalGas {
 		t.Fatal("missing transfer or unexpected gas")
 	}
-	for _, from := range addresses {
+	for i, from := range addresses {
+		fee := new(big.Int).Mul(new(big.Int).SetUint64(wantGas[i]), price)
 		want := new(big.Int).Mul(big.NewInt(500), big.NewInt(params.Ether))
 		want.Sub(want, new(big.Int).Mul(fee, big.NewInt(int64(len(addresses)))))
 		if want.Cmp(st.GetBalance(from)) != 0 || st.GetNonce(from) != uint64(len(addresses)) {
@@ -409,7 +517,7 @@ func TestNativePQSharedLedger(t *testing.T) {
 		for i := range addresses {
 			switch (i + pass) % 3 {
 			case 0:
-				submit(i, sign(i, &addresses[(i+1)%len(addresses)], amount, 21000, price, nil), true)
+				submit(i, sign(i, &addresses[(i+1)%len(addresses)], amount, wantGas[i], price, nil), true)
 			case 1:
 				submit(i, sign(i, nil, big.NewInt(7), 300000, price, init), true)
 			case 2:
@@ -473,4 +581,232 @@ func testAllSignerSets(t *testing.T, e *Ethereum, parent *state.StateDB, header 
 		transactions += len(selection)
 	}
 	t.Logf("%d signer sets, %d replayed transactions", blocks, transactions)
+}
+
+// The wallet supplies only public, signed transactions. Use existing accounts
+// with nonzero nonces and state so an accidental migration to a new address,
+// or a reset of existing storage, cannot pass this test.
+func TestNativePQSetKeyWallet(t *testing.T) {
+	dir := os.Getenv("BFT_WALLET_VECTORS")
+	if dir == "" {
+		t.Skip("run make test-pq for wallet interoperability")
+	}
+	client, e := traceCallClientWithForks(t, nil, new(big.Int), new(big.Int))
+	bc := e.blockchain
+	cfg := bc.Config()
+	parent := bc.CurrentBlock()
+	st, err := bc.StateAt(parent.Root())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var head map[string]any
+	if err := client.Call(&head, "eth_getBlockByNumber", "latest", false); err != nil || head["setKeyProfile"] != types.SetKeyProfile || head["metaMaskSetKey"] != true {
+		t.Fatal("Set-key capability", err)
+	}
+	type account struct {
+		Address common.Address
+		Binding hexutil.Bytes
+		Vectors []struct {
+			Raw  hexutil.Bytes
+			Hash common.Hash
+		}
+	}
+	var accounts [10]account
+	var balances [10]*big.Int
+	for i := range accounts {
+		item := &accounts[i]
+		b, err := os.ReadFile(filepath.Join(dir, "set-key-"+strconv.Itoa(0x44+i)+".json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(b, item); err != nil || len(item.Vectors) != 3 || len(item.Binding) != 64 || item.Address == (common.Address{}) {
+			t.Fatal("wallet vectors", err)
+		}
+		balances[i] = big.NewInt(params.Ether)
+		st.SetBalance(item.Address, new(big.Int).Set(balances[i]))
+		st.SetNonce(item.Address, 3)
+		st.SetState(item.Address, common.Hash{}, common.HexToHash("0x42"))
+	}
+	destination := common.HexToAddress("0x1111111111111111111111111111111111111111")
+	contract := common.HexToAddress("0x2222222222222222222222222222222222222222")
+	st.SetCode(contract, common.FromHex("0x335f5500")) // store CALLER
+	st.Finalise(true)
+	pool := core.DefaultTxPoolConfig
+	pool.Journal = ""
+	api := ethapi.NewPublicTransactionPoolAPI(e.APIBackend, new(ethapi.AddrLocker))
+	t.Cleanup(func() {
+		if e.txPool != nil {
+			e.txPool.Stop()
+		}
+	})
+	slot := common.HexToHash("0x4cf110af0614b7abfdf5bfd60516d2af6541bc1d8bea938b4179b8d8c495c500")
+	second := common.BigToHash(new(big.Int).Add(slot.Big(), common.Big1))
+	// The same decoded transaction and cached proofs must be evaluated
+	// against each chain's activation, block timestamp and current state.
+	trial := new(types.Transaction)
+	if err := trial.UnmarshalBinary(accounts[0].Vectors[0].Raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := types.Sender(types.NewEIP155Signer(cfg.ChainID), trial); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name         string
+		enable, meta *big.Int
+		timeMS       uint64
+		want         error
+	}{
+		{"off", nil, nil, parent.Time(), ethcore.ErrTxTypeNotSupported},
+		{"raw only", common.Big0, nil, parent.Time(), ethcore.ErrTxTypeNotSupported},
+		{"pending activation", common.Big0, big.NewInt(2), parent.Time(), ethcore.ErrTxTypeNotSupported},
+		{"expired", common.Big0, common.Big0, 2000000001000, core.ErrFrameExpired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			profile := *cfg
+			profile.SetKeyBlock, profile.MetaMaskSetKeyBlock = tc.enable, tc.meta
+			previous := parent.Header()
+			previous.Time = tc.timeMS
+			h := types.CopyHeader(previous)
+			h.Number = common.Big1
+			h.SetExecutionFees(&profile, previous)
+			tmp := core.NewTxPool(pool, &profile, pqTestParent{bc, types.NewBlockWithHeader(previous), st.Copy()})
+			defer tmp.Stop()
+			if err := tmp.AddRemote(trial); !errors.Is(err, tc.want) || tmp.Has(trial.Hash()) {
+				t.Fatal("pool", err)
+			}
+			body := types.NewBlock(h, types.Transactions{trial}, nil, nil, new(trie.Trie))
+			if err := core.ValidateExecutionBody(&profile, body); !errors.Is(err, tc.want) {
+				t.Fatal("body", err)
+			}
+			if _, err := core.ApplyTransaction(&profile, bc, nil, new(core.GasPool).AddGas(h.GasLimit), st.Copy(), h, trial, &h.GasUsed, vm.Config{}); !errors.Is(err, tc.want) || h.GasUsed != 0 {
+				t.Fatal("execution", err)
+			}
+		})
+	}
+	var accountIndex supplyAccountIndex
+	for phase := 0; phase < 3; phase++ {
+		initial := st.Copy()
+		h := parent.Header()
+		h.Number, h.ParentHash, h.Time, h.GasUsed = new(big.Int).Add(parent.Number(), common.Big1), parent.Hash(), parent.Time()+1000, 0
+		h.SetExecutionFees(cfg, parent.Header())
+		gp := new(core.GasPool).AddGas(h.GasLimit)
+		if e.txPool != nil {
+			e.txPool.Stop()
+		}
+		e.txPool = core.NewTxPool(pool, cfg, pqTestParent{bc, parent, initial})
+		core.PrepareExecutionState(cfg, h, st)
+		var txs types.Transactions
+		var receipts types.Receipts
+		for i, acc := range accounts {
+			if phase == 0 {
+				if _, err := api.SendRawTransaction(t.Context(), acc.Vectors[1].Raw); !errors.Is(err, core.ErrFrameAuthority) {
+					t.Fatalf("unregistered key %d: %v", i, err)
+				}
+			}
+			input := acc.Vectors[phase]
+			hash, err := api.SendRawTransaction(t.Context(), input.Raw)
+			if err != nil || hash != input.Hash {
+				t.Fatalf("pool %d/%d: %v", i, phase, err)
+			}
+			tx := e.txPool.Get(hash)
+			if tx == nil || tx.FrameScheme() != byte(0x44+i) || tx.Type() != types.FrameTxType || tx.Nonce() != uint64(phase+3) {
+				t.Fatalf("pool metadata %d/%d", i, phase)
+			}
+			pending, err := api.GetTransactionByHash(t.Context(), hash)
+			if err != nil || pending == nil || pending.From != acc.Address || pending.SetKey != (phase == 0) || byte(pending.PQType) != tx.FrameScheme() || !bytes.Equal(pending.FrameRaw, input.Raw) || pending.V != nil {
+				t.Fatal("pending RPC", err)
+			}
+			packed, err := json.Marshal(pending)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var read types.Transaction
+			if err := json.Unmarshal(packed, &read); err != nil || read.Hash() != hash {
+				t.Fatal("JSON round trip", err)
+			}
+			st.Prepare(hash, common.Hash{}, i)
+			r, err := core.ApplyTransaction(cfg, bc, nil, gp, st, h, tx, &h.GasUsed, vm.Config{})
+			if err != nil || r.Status != types.ReceiptStatusSuccessful || r.Type != tx.Type() {
+				t.Fatalf("execution %d/%d: %v", i, phase, err)
+			}
+			if phase == 0 && (r.GasUsed < 74200 || r.GasUsed > types.SetKeyGas) || phase == 1 && r.GasUsed != types.TransferGas(tx.FrameScheme()) {
+				t.Fatalf("gas %d/%d: %d", i, phase, r.GasUsed)
+			}
+			if phase == 2 && st.GetState(contract, common.Hash{}) != common.BytesToHash(acc.Address[:]) {
+				t.Fatal("CALLER changed")
+			}
+			balances[i].Sub(balances[i], new(big.Int).Mul(new(big.Int).SetUint64(r.GasUsed), tx.GasPrice()))
+			balances[i].Sub(balances[i], tx.Value())
+			txs = append(txs, tx)
+			receipts = append(receipts, r)
+		}
+		t.Run("pooled frames "+strconv.Itoa(phase), func(t *testing.T) {
+			testPooledTransactionExchange(t, txs)
+		})
+		e.engine.Finalize(bc, h, st, txs, nil, 0)
+		b := types.NewBlock(h, txs, nil, receipts, new(trie.Trie))
+		raw, err := rlp.EncodeToBytes(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var imported types.Block
+		if err := rlp.DecodeBytes(raw, &imported); err != nil || types.DeriveSha(imported.Transactions(), new(trie.Trie)) != b.TxHash() {
+			t.Fatal("block round trip", err)
+		}
+		replayed, _, gas, err := bc.Processor().Process(&imported, initial, vm.Config{})
+		if err != nil || gas != h.GasUsed || initial.IntermediateRoot(true) != b.Root() || types.DeriveSha(replayed, new(trie.Trie)) != b.ReceiptHash() {
+			t.Fatal("block replay", err)
+		}
+		for _, version := range []int{66, 68, 69} {
+			wire, err := encodeReceipts(version, receipts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rs, err := decodeReceipts(version, wireMsg(t, ReceiptsMsg, []rlp.RawValue{wire}))
+			if err != nil || len(rs) != 1 || types.DeriveSha(types.Receipts(rs[0]), new(trie.Trie)) != b.ReceiptHash() {
+				t.Fatal("receipt sync", version, err)
+			}
+		}
+		rawdb.WriteBlock(e.chainDb, b)
+		rawdb.WriteCanonicalHash(e.chainDb, b.Hash(), b.NumberU64())
+		rawdb.WriteReceipts(e.chainDb, b.Hash(), b.NumberU64(), receipts)
+		rawdb.WriteTxLookupEntries(e.chainDb, b)
+		checkReceipt := checkBlockReceipts(t, client, b)
+		root, err := st.Commit(true)
+		if err != nil || root != b.Root() {
+			t.Fatal("commit", err)
+		}
+		st, err = bc.StateAt(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, acc := range accounts {
+			address := acc.Address
+			if st.GetBalance(address).Cmp(balances[i]) != 0 || st.GetNonce(address) != uint64(phase+4) ||
+				!bytes.Equal(st.GetCode(address), common.FromHex("0xef01010000000000000000000000000000000000008141")) ||
+				st.GetState(address, slot) != common.Hash(acc.Binding[:32]) || st.GetState(address, second) != common.Hash(acc.Binding[32:]) ||
+				st.GetState(address, common.Hash{}) != common.HexToHash("0x42") {
+				t.Fatalf("persisted account %d/%d", i, phase)
+			}
+			r, err := api.GetTransactionReceipt(t.Context(), txs[i].Hash())
+			if err != nil || r["from"] != address || r["type"] != hexutil.Uint64(types.FrameTxType) {
+				t.Fatal("receipt RPC", err)
+			}
+			checkReceipt(i, r)
+		}
+		counts, err := accountIndex.snapshot(t.Context(), bc, b)
+		if err != nil || counts["ECDSA"] != 0 {
+			t.Fatal("Set-key retained a former signer", err, counts)
+		}
+		for i := range accounts {
+			if counts[supplySchemes[byte(0x44+i)]] != 1 {
+				t.Fatalf("Set-key phase %d: expected one account per PQ scheme, got %v", phase, counts)
+			}
+		}
+		parent = b
+		t.Logf("Set-key phase %d: %d transactions, gas %d, replay and committed state matched", phase, len(txs), gas)
+	}
+	if st.GetBalance(destination).Cmp(big.NewInt(1230)) != 0 || st.GetBalance(contract).Cmp(big.NewInt(1230)) != 0 {
+		t.Fatal("recipient balances")
+	}
 }

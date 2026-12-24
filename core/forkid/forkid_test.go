@@ -408,3 +408,18 @@ func TestCypheriumForkIDsThroughOsaka(t *testing.T) {
 		}
 	}
 }
+
+func TestCypheriumSelfDelegationForkIDs(t *testing.T) {
+	cfg, genesis := *params.MainnetChainConfig, params.MainnetGenesisHash
+	cfg.SelfDelegationBlock = nil
+	original := IDAt(&cfg, genesis, 12)
+	cfg.SelfDelegationBlock = big.NewInt(12)
+	before, after := IDAt(&cfg, genesis, 11), IDAt(&cfg, genesis, 12)
+	if before.Hash != original.Hash || before.Next != 12 || after.Hash == before.Hash || after.Next != 0 {
+		t.Fatalf("self-delegation fork IDs %v -> %v, unscheduled %v", before, after, original)
+	}
+	filter := newFilterForChain(&cfg, genesis, func() uint64 { return 12 })
+	if filter(before) != nil || filter(after) != nil || filter(original) != ErrRemoteStale {
+		t.Fatal("wrong peer compatibility after activation")
+	}
+}

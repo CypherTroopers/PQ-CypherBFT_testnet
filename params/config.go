@@ -34,8 +34,8 @@ const NewchainID = 1616666
 
 // Genesis hashes to enforce below configs on.
 var (
-	MainnetGenesisHash       = common.HexToHash("0x81051e5e7405480011901e5eb276123c9122bbc4d6b8f3ffcb8b939e906ae2b7")
-	MainnetKeyGenesisHash    = common.HexToHash("0x380168395733cd8f00e58a9b1b326a85e4bad8289b0aeb0e8b0b15747585675c")
+	MainnetGenesisHash       = common.HexToHash("0x37e47ab6507ce3b92a615a77fee4da0c45c6886ea053780d01d3d8c60218defd")
+	MainnetKeyGenesisHash    = common.HexToHash("0x1bd098b5a3a28c81015c6b2965f67524ce675e734623828c124c28ed02206b5c")
 	LegacyMainnetGenesisHash = common.HexToHash("0xe8186a2e15328b38547348dec5d25b051bc1d17681c66b8c8ac15c06afa223c6")
 	RopstenGenesisHash       = common.HexToHash("0x1d2bc30c28ad041bc4e426dfe92327d5dff58d442d671106e32309d4e374bd85")
 	RinkebyGenesisHash       = common.HexToHash("0x6341fd3daf94b748c72ced5a5b26028f2474f5f00d824504e4fa37a75767e177")
@@ -95,6 +95,7 @@ var (
 		BlobBlock:           nil,
 		PragueBlock:         big.NewInt(0),
 		OsakaBlock:          big.NewInt(0),
+		SelfDelegationBlock: big.NewInt(0),
 		AmsterdamBlock:      nil,
 
 		// Newchain starts with ML-DSA-44 seats and QUIC. There is no
@@ -293,7 +294,7 @@ var (
 	AllEthashProtocolChanges = &ChainConfig{big.NewInt(1337), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0),
 		nil, nil, nil, // Muir Glacier, EIP-2565, fixed transfers
 		nil, nil, nil, nil, nil, nil, nil, // Berlin through Osaka, including optional blobs
-		nil, nil, nil, false, // BPO1, BPO2, Amsterdam, TxTimeMillis
+		nil, nil, nil, nil, nil, nil, false, // BPO1, BPO2, self-delegation, Set-key, MetaMask, Amsterdam, TxTimeMillis
 		nil, nil, // YOLO, eWASM
 		new(EthashConfig), nil, nil, false, 32, 35, big.NewInt(0), nil, nil, "", false, nil, nil, nil, nil}
 
@@ -305,14 +306,14 @@ var (
 	AllCliqueProtocolChanges = &ChainConfig{big.NewInt(1337), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0),
 		nil, nil, nil, // Muir Glacier, EIP-2565, fixed transfers
 		nil, nil, nil, nil, nil, nil, nil, // Berlin through Osaka, including optional blobs
-		nil, nil, nil, false, // BPO1, BPO2, Amsterdam, TxTimeMillis
+		nil, nil, nil, nil, nil, nil, false, // BPO1, BPO2, self-delegation, Set-key, MetaMask, Amsterdam, TxTimeMillis
 		nil, nil, // YOLO, eWASM
 		nil, &CliqueConfig{Period: 0, Epoch: 30000}, nil, false, 32, 32, big.NewInt(0), nil, nil, "", false, nil, nil, nil, nil}
 
 	TestChainConfig = &ChainConfig{big.NewInt(10), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0),
 		nil, nil, nil, // Muir Glacier, EIP-2565, fixed transfers
 		nil, nil, nil, nil, nil, nil, nil, // Berlin through Osaka, including optional blobs
-		nil, nil, nil, false, // BPO1, BPO2, Amsterdam, TxTimeMillis
+		nil, nil, nil, nil, nil, nil, false, // BPO1, BPO2, self-delegation, Set-key, MetaMask, Amsterdam, TxTimeMillis
 		nil, nil, // YOLO, eWASM
 		new(EthashConfig), nil, nil, false, 32, 32, big.NewInt(0), nil, nil, "", false, nil, nil, nil, nil}
 	TestRules = TestChainConfig.Rules(new(big.Int))
@@ -320,7 +321,7 @@ var (
 	CypherTestChainConfig = &ChainConfig{big.NewInt(10), big.NewInt(0), nil, false, big.NewInt(0), common.Hash{}, big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0),
 		nil, nil, nil, // Muir Glacier, EIP-2565, fixed transfers
 		nil, nil, nil, nil, nil, nil, nil, // Berlin through Osaka, including optional blobs
-		nil, nil, nil, false, // BPO1, BPO2, Amsterdam, TxTimeMillis
+		nil, nil, nil, nil, nil, nil, false, // BPO1, BPO2, self-delegation, Set-key, MetaMask, Amsterdam, TxTimeMillis
 		nil, nil, // YOLO, eWASM
 		new(EthashConfig), nil, nil, true, 64, 32, big.NewInt(0), nil, nil, "", false, nil, nil, nil, nil}
 )
@@ -408,6 +409,9 @@ type ChainConfig struct {
 	OsakaBlock          *big.Int `json:"osakaBlock,omitempty"`
 	BPO1Block           *big.Int `json:"bpo1Block,omitempty"` // optional EIP-7892 parameter-only changes
 	BPO2Block           *big.Int `json:"bpo2Block,omitempty"`
+	SelfDelegationBlock *big.Int `json:"selfDelegationBlock,omitempty"` // EIP-7851 and EIP-8151 together
+	SetKeyBlock         *big.Int `json:"setKeyBlock,omitempty"`         // opt-in Newchain Set-key profile
+	MetaMaskSetKeyBlock *big.Int `json:"metaMaskSetKeyBlock,omitempty"` // optional initial EIP-712 approval
 	AmsterdamBlock      *big.Int `json:"amsterdamBlock,omitempty"`
 
 	// TxTimeMillis keeps millisecond transaction headers and genesis input,
@@ -485,7 +489,7 @@ func (c *ChainConfig) String() string {
 	default:
 		engine = "unknown"
 	}
-	return fmt.Sprintf("{ChainID: %v Homestead: %v DAO: %v DAOSupport: %v EIP150: %v EIP155: %v EIP158: %v Byzantium: %v HasPrivate: %v Constantinople: %v TransactionSizeLimit: %v MaxCodeSize: %v Petersburg: %v Istanbul: %v, Muir Glacier: %v EIP2565: %v FixedTransfer: %v Berlin: %v London: %v Shanghai: %v Cancun: %v Blob: %v Prague: %v Osaka: %v Amsterdam: %v YOLO v1: %v Engine: %v}",
+	return fmt.Sprintf("{ChainID: %v Homestead: %v DAO: %v DAOSupport: %v EIP150: %v EIP155: %v EIP158: %v Byzantium: %v HasPrivate: %v Constantinople: %v TransactionSizeLimit: %v MaxCodeSize: %v Petersburg: %v Istanbul: %v, Muir Glacier: %v EIP2565: %v FixedTransfer: %v Berlin: %v London: %v Shanghai: %v Cancun: %v Blob: %v Prague: %v Osaka: %v SelfDelegation: %v SetKey: %v MetaMaskSetKey: %v Amsterdam: %v YOLO v1: %v Engine: %v}",
 		c.ChainID,
 		c.HomesteadBlock,
 		c.DAOForkBlock,
@@ -502,7 +506,7 @@ func (c *ChainConfig) String() string {
 		c.IstanbulBlock,
 		c.MuirGlacierBlock,
 		c.EIP2565Block, c.FixedTransferBlock,
-		c.BerlinBlock, c.LondonBlock, c.ShanghaiBlock, c.CancunBlock, c.BlobBlock, c.PragueBlock, c.OsakaBlock, c.AmsterdamBlock, c.YoloV1Block,
+		c.BerlinBlock, c.LondonBlock, c.ShanghaiBlock, c.CancunBlock, c.BlobBlock, c.PragueBlock, c.OsakaBlock, c.SelfDelegationBlock, c.SetKeyBlock, c.MetaMaskSetKeyBlock, c.AmsterdamBlock, c.YoloV1Block,
 		engine,
 	)
 }
@@ -590,6 +594,21 @@ func (c *ChainConfig) IsCancun(num *big.Int) bool        { return isForked(c.Can
 func (c *ChainConfig) IsPrague(num *big.Int) bool        { return isForked(c.PragueBlock, num) }
 func (c *ChainConfig) IsOsaka(num *big.Int) bool         { return isForked(c.OsakaBlock, num) }
 func (c *ChainConfig) IsAmsterdam(num *big.Int) bool     { return isForked(c.AmsterdamBlock, num) }
+
+// IsSelfDelegation gates both the delegation opcode and stateful ecrecover.
+func (c *ChainConfig) IsSelfDelegation(num *big.Int) bool {
+	return c.IsOsaka(num) && isForked(c.SelfDelegationBlock, num)
+}
+
+// IsSetKey is independent of the existing native PQ envelopes. It requires the
+// ECDSA-disabled delegation rules, including state-aware ecrecover.
+func (c *ChainConfig) IsSetKey(num *big.Int) bool {
+	return c != nil && isForked(c.SetKeyBlock, num) && c.IsSelfDelegation(num) && c.IsNativePQ(num)
+}
+
+func (c *ChainConfig) IsMetaMaskSetKey(num *big.Int) bool {
+	return c.IsSetKey(num) && isForked(c.MetaMaskSetKeyBlock, num)
+}
 
 // IsYoloV1 returns whether num is either equal to the YoloV1 fork block or greater.
 func (c *ChainConfig) IsYoloV1(num *big.Int) bool {
@@ -858,6 +877,15 @@ func (c *ChainConfig) CheckConfigForkOrder() error {
 	if err := c.CheckPQWindow(); err != nil {
 		return err
 	}
+	if c.SelfDelegationBlock != nil && !c.SelfDelegationBlock.IsUint64() {
+		return errors.New("selfDelegationBlock must be a non-negative uint64 transaction height")
+	}
+	if h := c.SetKeyBlock; h != nil && (!h.IsUint64() || !c.IsSetKey(h)) {
+		return errors.New("setKeyBlock requires a Newchain transaction height with native PQ and self-delegation active")
+	}
+	if h := c.MetaMaskSetKeyBlock; h != nil && (!h.IsUint64() || !c.IsSetKey(h)) {
+		return errors.New("metaMaskSetKeyBlock requires Set-key at or before that transaction height")
+	}
 	if c.BlobBlock != nil && !configNumEqual(c.BlobBlock, c.CancunBlock) {
 		return errors.New("blobBlock must be nil or match cancunBlock")
 	}
@@ -892,6 +920,9 @@ func (c *ChainConfig) CheckConfigForkOrder() error {
 		{name: "osakaBlock", block: c.OsakaBlock},
 		{name: "bpo1Block", block: c.BPO1Block, optional: true},
 		{name: "bpo2Block", block: c.BPO2Block, optional: true},
+		{name: "selfDelegationBlock", block: c.SelfDelegationBlock, optional: true},
+		{name: "setKeyBlock", block: c.SetKeyBlock, optional: true},
+		{name: "metaMaskSetKeyBlock", block: c.MetaMaskSetKeyBlock, optional: true},
 		{name: "amsterdamBlock", block: c.AmsterdamBlock},
 	} {
 		if lastFork.name != "" {
@@ -954,6 +985,9 @@ func (c *ChainConfig) CheckExecutionCompatibility(next *ChainConfig, height uint
 		{"Osaka", c.OsakaBlock, next.OsakaBlock},
 		{"BPO1", c.BPO1Block, next.BPO1Block},
 		{"BPO2", c.BPO2Block, next.BPO2Block},
+		{"EIP-7851 and EIP-8151", c.SelfDelegationBlock, next.SelfDelegationBlock},
+		{"Newchain Set-key", c.SetKeyBlock, next.SetKeyBlock},
+		{"Newchain MetaMask Set-key", c.MetaMaskSetKeyBlock, next.MetaMaskSetKeyBlock},
 		{"Amsterdam", c.AmsterdamBlock, next.AmsterdamBlock},
 	} {
 		if isForkIncompatible(f.prev, f.next, head) {
@@ -1028,7 +1062,7 @@ type Rules struct {
 	IsHomestead, IsEIP150, IsEIP155, IsEIP158               bool
 	IsByzantium, IsConstantinople, IsPetersburg, IsIstanbul bool
 	IsBerlin, IsLondon, IsShanghai, IsCancun                bool
-	IsPrague, IsOsaka, IsAmsterdam                          bool
+	IsPrague, IsOsaka, IsSelfDelegation, IsAmsterdam        bool
 	IsEIP2565, IsYoloV1                                     bool
 }
 
@@ -1056,6 +1090,7 @@ func (c *ChainConfig) Rules(num *big.Int) Rules {
 		IsCancun:         c.IsCancun(num),
 		IsPrague:         c.IsPrague(num),
 		IsOsaka:          c.IsOsaka(num),
+		IsSelfDelegation: c.IsSelfDelegation(num),
 		IsAmsterdam:      c.IsAmsterdam(num),
 	}
 }
@@ -1089,6 +1124,9 @@ func (c *ChainConfig) ExecutionConfig(number *big.Int) *ethparams.ChainConfig {
 	cfg.BPO1Time = active(c.IsBlob(number) && isForked(c.BPO1Block, number))
 	cfg.BPO2Time = active(c.IsBlob(number) && isForked(c.BPO2Block, number))
 	// Amsterdam needs block access lists and a separate state gas budget.
-	// Keep it disabled until the Cypherium block format can carry both.
+	// The pinned Geth adapter selects Osaka + SETSELFDELEGATE for this pair
+	// of switches. Bogota also activates the stateful ecrecover precompile.
+	cfg.AmsterdamTime = nil
+	cfg.BogotaTime = active(c.IsSelfDelegation(number))
 	return &cfg
 }

@@ -33,6 +33,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/ioutil"
@@ -114,19 +115,15 @@ func (ks keyStorePassphrase) StoreKey(filename string, key *Key, auth string) er
 	if err != nil {
 		return err
 	}
+	defer os.Remove(tmpName)
 	if !ks.skipKeyFileVerification {
-		// Verify that we can decrypt the file with the given password.
-		_, err = ks.GetKey(key.Address, tmpName, auth)
+		// Publish only an encrypted file that we can open again.
+		verified, err := ks.GetKey(key.Address, tmpName, auth)
 		if err != nil {
-			msg := "An error was encountered when saving and verifying the keystore file. \n" +
-				"This indicates that the keystore is corrupted. \n" +
-				"The corrupted file is stored at \n%v\n" +
-				"Please file a ticket at:\n\n" +
-				"https://github.com/cypherium/cypher/issues." +
-				"The error was : %s"
-			//lint:ignore ST1005 This is a message for the user
-			return fmt.Errorf(msg, tmpName, err)
+			return errors.New("keystore: failed to verify new key file")
 		}
+		zeroKey(verified.PrivateKey)
+		zeroKey25519(verified.PrivateKey25519)
 	}
 	return os.Rename(tmpName, filename)
 }
@@ -143,17 +140,18 @@ func EncryptDataV3(data, auth []byte, scryptN, scryptP int, keyType string) (Cry
 
 	salt := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
-		panic("reading from crypto/rand failed: " + err.Error())
+		return CryptoJSON{}, errors.New("keystore: secure salt unavailable")
 	}
 	derivedKey, err := scrypt.Key(auth, salt, scryptN, scryptR, scryptP, scryptDKLen)
 	if err != nil {
 		return CryptoJSON{}, err
 	}
+	defer clear(derivedKey)
 	encryptKey := derivedKey[:16]
 
 	iv := make([]byte, aes.BlockSize) // 16
 	if _, err := io.ReadFull(rand.Reader, iv); err != nil {
-		panic("reading from crypto/rand failed: " + err.Error())
+		return CryptoJSON{}, errors.New("keystore: secure IV unavailable")
 	}
 	cipherText, err := aesCTRXOR(encryptKey, data, iv)
 	if err != nil {
@@ -195,10 +193,12 @@ func EncryptKey(key *Key, auth string, scryptN, scryptP int) ([]byte, error) {
 
 	if key.PrivateKey25519 != nil {
 		keyBytes = make([]byte, 64)
+		defer clear(keyBytes)
 		copy(keyBytes, key.PrivateKey25519[:])
 		cryptoStruct, err = EncryptDataV3(keyBytes, []byte(auth), scryptN, scryptP, "ed25519")
 	} else {
 		keyBytes = math.PaddedBigBytes(key.PrivateKey.D, 32)
+		defer clear(keyBytes)
 		cryptoStruct, err = EncryptDataV3(keyBytes, []byte(auth), scryptN, scryptP, "")
 	}
 	if err != nil {

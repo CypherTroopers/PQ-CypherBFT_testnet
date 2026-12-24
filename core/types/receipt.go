@@ -69,8 +69,28 @@ type Receipt struct {
 	TransactionIndex uint        `json:"transactionIndex"`
 }
 
+// Keep the receipt type check in the field override so regenerated codecs
+// accept the same native PQ and frame envelopes as DecodeRLP.
+type receiptJSONType byte
+
+func (t receiptJSONType) MarshalText() ([]byte, error) {
+	return hexutil.Uint64(t).MarshalText()
+}
+
+func (t *receiptJSONType) UnmarshalJSON(input []byte) error {
+	var kind hexutil.Uint64
+	if err := kind.UnmarshalJSON(input); err != nil {
+		return err
+	}
+	if kind > 0xff || (kind > 4 && kind != hexutil.Uint64(FrameTxType) && !IsNativePQType(byte(kind))) {
+		return errors.New("invalid receipt type")
+	}
+	*t = receiptJSONType(kind)
+	return nil
+}
+
 type receiptMarshaling struct {
-	Type              hexutil.Uint64
+	Type              receiptJSONType
 	PostState         hexutil.Bytes
 	Status            hexutil.Uint64
 	CumulativeGasUsed hexutil.Uint64
@@ -165,7 +185,7 @@ func (r *Receipt) DecodeRLP(s *rlp.Stream) error {
 		if err != nil {
 			return err
 		}
-		if len(raw) < 2 || raw[0] == 0 || (raw[0] > 4 && !IsNativePQType(raw[0])) {
+		if len(raw) < 2 || raw[0] == 0 || (raw[0] > 4 && raw[0] != FrameTxType && !IsNativePQType(raw[0])) {
 			return errors.New("invalid typed receipt")
 		}
 		r.Type = raw[0]
@@ -254,7 +274,7 @@ func (r *ReceiptForStorage) DecodeRLP(s *rlp.Stream) error {
 		if err != nil {
 			return err
 		}
-		if len(raw) < 2 || raw[0] == 0 || (raw[0] > 4 && !IsNativePQType(raw[0])) {
+		if len(raw) < 2 || raw[0] == 0 || (raw[0] > 4 && raw[0] != FrameTxType && !IsNativePQType(raw[0])) {
 			return errors.New("invalid stored receipt envelope")
 		}
 		r.Type = raw[0]

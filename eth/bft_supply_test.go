@@ -2,10 +2,14 @@ package eth
 
 import (
 	"bytes"
+	"context"
 	"crypto/mldsa"
 	"encoding/json"
+	"errors"
+	"maps"
 	"math/big"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -17,11 +21,14 @@ import (
 	"github.com/cypherium/cypher/core/state"
 	"github.com/cypherium/cypher/core/types"
 	"github.com/cypherium/cypher/core/vm"
+	"github.com/cypherium/cypher/crypto"
 	"github.com/cypherium/cypher/event"
 	"github.com/cypherium/cypher/internal/ethapi"
 	"github.com/cypherium/cypher/params"
 	"github.com/cypherium/cypher/reconfig/bftview"
 	"github.com/cypherium/cypher/rpc"
+	"github.com/cypherium/cypher/trie"
+	gethparams "github.com/ethereum/go-ethereum/params"
 )
 
 // Query the shipped network through the public Ethereum service and JS console.
@@ -80,12 +87,35 @@ func TestBFTSupply(t *testing.T) {
 		"powRewardPerKeyBlock": 5, "powCap": 3_200_000_000, "powPaid": 0, "powRemaining": 3_200_000_000,
 		"powCarry": 0, "aiPaid": 0, "aiRemaining": 3_200_000_000, "aiCap": 3_200_000_000,
 		"powSubmissions": 0, "powSubmitters": 0, "powCandidates": 0,
-		"nonTrustedMembers": 0, "nonTrustedLimit": 2,
 	} {
 		if report[name] != float64(want) {
 			t.Errorf("%s = %v, want %d", name, report[name], want)
 		}
 	}
+	for _, obsolete := range []string{"nonTrustedMembers", "nonTrustedLimit"} {
+		if _, ok := report[obsolete]; ok {
+			t.Errorf("unexpected field %s", obsolete)
+		}
+	}
+	// Imported nonces are not Newchain signatures. Exclude the zero
+	// address and deployed contracts, including the EIP-2935 contract.
+	var unknown int
+	for addr, account := range tx.Alloc {
+		if addr != (common.Address{}) && len(account.Code) == 0 {
+			unknown++
+		}
+	}
+	counts, ok := report["accountCounts"].(map[string]any)
+	if !ok || len(counts) != 12 || counts["Unknown"] != float64(unknown) {
+		t.Fatalf("genesis counts %v, want %d unknown accounts", counts, unknown)
+	}
+	for _, scheme := range []string{"ECDSA", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87", "SLH-DSA",
+		"LeanSPHINCS", "Falcon-512", "Falcon-1024", "MAYO-1", "SQIsign Level I", "SQIsign Level V"} {
+		if counts[scheme] != float64(0) {
+			t.Errorf("unexpected genesis count for %s: %v", scheme, counts[scheme])
+		}
+	}
+	t.Logf("genesis: %d unknown accounts, no confirmed senders", unknown)
 	if report["unit"] != "BFT" || report["genesisHash"] != hash.Hex() ||
 		report["keyGenesisHash"] != e.keyBlockChain.Genesis().Hash().Hex() || report["committeeHash"] != tx.ExtraData {
 		t.Fatal("wrong units or chain identity")
@@ -108,6 +138,12 @@ func TestBFTSupply(t *testing.T) {
 	js.Evaluate("eth.BFTsupply.totalSupply")
 	if !strings.Contains(out.String(), "1600000000") {
 		t.Fatal("missing eth.BFTsupply property")
+	}
+
+	out.Reset()
+	js.Evaluate("eth.BFTsupply.accountCounts.Unknown")
+	if !strings.Contains(out.String(), strconv.Itoa(unknown)) {
+		t.Fatal("missing account counts in the IPC console")
 	}
 
 	// Exercise the real validation, pool and port-confirmation paths without
@@ -187,6 +223,108 @@ func TestBFTSupply(t *testing.T) {
 	defer e.KeyBlockChain().CurrentBlockStore(genesis)
 	if client.Call(&report, "eth_BFTsupply") == nil {
 		t.Fatal("mixed different key and transaction heads")
+	}
+}
+
+// Verify canonical indexing independently of the optional browser vectors.
+func TestBFTSupplyAccounts(t *testing.T) {
+	_, e := traceCallClient(t)
+	bc := e.BlockChain()
+	e.candidatePool = core.NewCandidatePool(e, e.eventMux, e.chainDb)
+	api := NewPublicEthereumAPI(e)
+	query := func() map[string]uint64 {
+		t.Helper()
+		s, err := api.BFTSupply(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s.AccountCounts
+	}
+	initial := query()
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	receiver := common.Address{1, 2, 3}
+	signer := types.NewEIP155Signer(bc.Config().ChainID)
+	// A second branch at the same height must forget both the original
+	// signature and its receiver. All writes are to the in-memory test DB.
+	extend := func(parent *types.Block, send bool) *types.Block {
+		t.Helper()
+		st, err := bc.StateAt(parent.Root())
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := parent.Header()
+		h.Number, h.ParentHash, h.Time, h.GasUsed = new(big.Int).Add(parent.Number(), common.Big1), parent.Hash(), parent.Time()+1000, 0
+		h.KeyHash = e.KeyBlockChain().Genesis().Hash()
+		h.SetExecutionFees(bc.Config(), parent.Header())
+		core.PrepareExecutionState(bc.Config(), h, st)
+		var txs types.Transactions
+		var receipts types.Receipts
+		if send {
+			if parent.NumberU64() == 0 {
+				st.SetBalance(sender, big.NewInt(params.Ether))
+			}
+			tx, err := types.SignTx(types.NewTransaction(st.GetNonce(sender), receiver, big.NewInt(1), params.TxGas, big.NewInt(params.TransferGasPrice), nil), signer, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st.Prepare(tx.Hash(), common.Hash{}, 0)
+			r, err := core.ApplyTransaction(bc.Config(), bc, nil, new(core.GasPool).AddGas(h.GasLimit), st, h, tx, &h.GasUsed, vm.Config{})
+			if err != nil || r.Status != types.ReceiptStatusSuccessful {
+				t.Fatal("transfer", err)
+			}
+			txs, receipts = types.Transactions{tx}, types.Receipts{r}
+		} else {
+			st.SetBalance(common.Address{6}, big.NewInt(5))
+			st.SetCode(common.Address{7}, []byte{0x60, 0x00})
+			st.SetNonce(common.Address(gethparams.SystemAddress), 1)
+		}
+		h.Root, err = st.Commit(true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		block := types.NewBlock(h, txs, nil, receipts, new(trie.Trie))
+		rawdb.WriteBlock(e.chainDb, block)
+		rawdb.WriteCanonicalHash(e.chainDb, block.Hash(), block.NumberU64())
+		rawdb.WriteReceipts(e.chainDb, block.Hash(), block.NumberU64(), receipts)
+		if err := bc.FastSyncCommitHead(block.Hash()); err != nil {
+			t.Fatal(err)
+		}
+		return block
+	}
+	first := extend(bc.Genesis(), true)
+	once := query()
+	if once["ECDSA"] != 1 || once["Unknown"] != initial["Unknown"]+1 {
+		t.Fatal("sender and first-time receiver", once)
+	}
+	once["ECDSA"] = 99
+	if query()["ECDSA"] != 1 {
+		t.Fatal("caller mutated the cached counts")
+	}
+	second := extend(first, true)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := api.BFTSupply(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatal("cancelled query", err)
+	}
+	twice := query()
+	if twice["ECDSA"] != 1 || twice["Unknown"] != initial["Unknown"]+1 {
+		t.Fatal("counted transfers instead of unique accounts", twice)
+	}
+	cold, err := new(supplyAccountIndex).snapshot(t.Context(), bc, second)
+	if err != nil || !maps.Equal(cold, twice) {
+		t.Fatal("cold and incremental counts differ", cold, err)
+	}
+	extend(bc.Genesis(), false)
+	fork := query()
+	if fork["ECDSA"] != 0 || fork["Unknown"] != initial["Unknown"]+1 {
+		t.Fatal("replaced history, contract or system account counted", fork)
+	}
+	if err := bc.FastSyncCommitHead(bc.Genesis().Hash()); err != nil || !maps.Equal(initial, query()) {
+		t.Fatal("failed to restore genesis counts", err)
 	}
 }
 

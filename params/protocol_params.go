@@ -192,7 +192,8 @@ const (
 	Roll139976ParentHash    = "0xd77e54ac71f75fddcd81678a0bd0dbb6ee1d64c6a7b4a4821e1ebce04b2e3f07"
 	Roll139976backTarget    = 139976
 	BadKeyBlockNumber       = 131881
-	NonTrustedCountThresold = 2
+	NonTrustedCountThresold = 0 // Newchain committee seats available to unlisted PQ miners.
+	LegacyNonTrustedLimit   = 2 // Older chains use the EVM recipient list.
 )
 
 // Gas discount table for BLS12-381 G1 and G2 multi exponentiation operations

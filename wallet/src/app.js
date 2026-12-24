@@ -1,9 +1,18 @@
-import { formatEther } from 'ethers';
+import { formatEther, keccak256 } from 'ethers';
 import qrcode from 'qrcode-generator';
-import { EXPLORER, SCHEMES, schemeFor } from './protocol.js';
-import { Notice, asAddress, balance, broadcast, connectMeta, fundMeta, prepare, readContract, receipt, recheck, status } from './network.js';
+import { EXPLORER, GAS_PRICE, LOCAL_TRIAL, SCHEMES, schemeFor, transferGas } from './protocol.js';
+import { Notice, approveRegistration, asAddress, balance, broadcast, connectForMigration, connectMeta,
+  fundMeta, migrationTx, prepare, readContract, receipt, recheck, registered, status } from './network.js';
 
 const $ = id => document.getElementById(id);
+if (LOCAL_TRIAL) {
+  document.querySelector('nav .external').remove();
+  document.querySelector('.testnet').textContent = 'Local trial';
+  if (location.hostname !== '127.0.0.1') {
+    $('panel').textContent = 'This local trial must be served from 127.0.0.1.';
+    throw new Error('Local trial origin required.');
+  }
+}
 const esc = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const shorten = a => a.slice(0,7) + '…' + a.slice(-5);
 const icons = {
@@ -33,19 +42,83 @@ document.querySelectorAll('[data-icon]').forEach(n => { n.innerHTML = icon(n.dat
 const wallets = [];
 // An imported wallet has no portable JSON until its owner sets a password.
 // Keep its temporary encryption key separate from the downloadable objects.
-const sessions = new WeakMap();
+let sessions = new WeakMap();
 const records = [];
 const phases = ['choose','protect','backup'];
 let selected = SCHEMES[0], file, draft, meta, metaBalance, funds, height, noticeTimer;
 let page = 'choose', busy = false, checking = false, refreshQueued = false, review, formValues = {};
-const signedIn = () => file && !['choose','protect','backup','restore','import'].includes(page);
+let migration;
+const signedIn = () => file && !['choose','protect','backup','restore','import','migrate'].includes(page);
 const panel = $('panel');
 const dialog = $('key-dialog');
-let revealTimer;
+let revealTimer, revealDeadline;
+const IDLE_MS = 5 * 60 * 1000;
+const BACKGROUND_MS = 30 * 1000;
+let idleDeadline, hiddenDeadline, lockTimer, locked = false;
+const pendingTasks = new Set();
+
+// Browsers can suspend timers. Check both clocks on resume and before
+// accepting input, revealing a key, signing or broadcasting.
+const deadline = ms => ({ wall: Date.now() + ms, tick: performance.now() + ms });
+const remaining = d => d ? Math.min(d.wall - Date.now(), d.tick - performance.now()) : Infinity;
+function lockWallet() {
+  if (locked) return;
+  locked = true;
+  clearTimeout(lockTimer);
+  clearTimeout(noticeTimer);
+  for (const cancel of pendingTasks) cancel();
+  hideSecrets();
+  // Keep the option to save a new encrypted backup after a timeout.
+  const unsaved = draft || (migration?.stage === 'backup' && !migration.restored && migration.backup);
+  wallets.length = records.length = 0;
+  sessions = new WeakMap();
+  draft = migration = file = review = funds = meta = metaBalance = undefined;
+  formValues = {};
+  page = 'locked';
+  document.body.classList.remove('busy');
+  $('notice').hidden = $('activity').hidden = $('meta').hidden = true;
+  $('activity').replaceChildren();
+  $('meta-text').textContent = 'Connect MetaMask';
+  $('account').replaceChildren();
+  $('guidance').replaceChildren();
+  comparison.hidden = true;
+  panel.innerHTML = '<h1>Wallet locked</h1><p class="intro">Reopen with your encrypted backup and password or your testnet private key.</p>' +
+    (unsaved?.encrypted ? '<button class="download" type="button" id="locked-download">Save encrypted backup</button>' : '') +
+    '<button type="button" class="primary" id="reopen">Return to wallet</button>';
+  if (unsaved?.encrypted) $('locked-download').addEventListener('click', () => download(unsaved));
+  $('reopen').addEventListener('click', () => {
+    history.replaceState(null, '', location.pathname);
+    location.reload();
+  });
+  panel.focus();
+}
+function expired() {
+  if (remaining(idleDeadline) <= 0 || remaining(hiddenDeadline) <= 0) lockWallet();
+  if (remaining(revealDeadline) <= 0) dismissKeyDialog();
+  return locked;
+}
+function requireSession() {
+  if (expired()) throw new Notice('This session has ended.');
+}
+function scheduleLock() {
+  clearTimeout(lockTimer);
+  if (!idleDeadline || expired()) return;
+  lockTimer = setTimeout(scheduleLock, Math.max(1, Math.min(remaining(idleDeadline), remaining(hiddenDeadline))));
+}
+function touchSession(event) {
+  if (!event.isTrusted || document.hidden || expired()) return;
+  if (page === 'choose' && !wallets.length && !meta && !busy) return;
+  idleDeadline = deadline(IDLE_MS);
+  scheduleLock();
+}
+for (const name of ['pointerdown', 'keydown', 'input', 'click', 'wheel']) {
+  document.addEventListener(name, touchSession, { capture: true, passive: true });
+}
 const demo = '0x6015600a5f3960155ff33615600c575f546001015f555b5f545f5260205ff3';
-const txLabel = { send: 'Send BFT', call: 'Execute contract', deploy: 'Deploy contract', fund: 'Fund from MetaMask', read: 'Read contract' };
+const txLabel = { send: 'Send BFT', call: 'Execute contract', deploy: 'Deploy contract', fund: 'Fund from MetaMask', read: 'Read contract', migrate: 'Register PQ key' };
 
 function notify(text, warning = false) {
+  if (locked) return;
   clearTimeout(noticeTimer);
   const el = $('notice');
   el.textContent = text;
@@ -55,6 +128,7 @@ function notify(text, warning = false) {
 }
 
 function showError(message) {
+  if (locked) return;
   const box = dialog.open ? $('dialog-error') : $('error');
   if (box) {
     box.textContent = message;
@@ -64,21 +138,27 @@ function showError(message) {
 }
 
 function localTask(payload) {
+  requireSession();
   return new Promise((resolve,reject) => {
     const worker = new Worker('./' + SIGNER_FILE);
-    const stop = () => { clearTimeout(timer); worker.terminate(); };
+    const stop = () => { clearTimeout(timer); pendingTasks.delete(fail); worker.terminate(); };
     const fail = () => {
       stop();
       const failures = {
         create: 'Key creation failed. Use a recent browser with WebAssembly and Web Crypto enabled.',
+        createSetKey: 'PQ key creation failed. Use a browser with WebAssembly and Web Crypto enabled.',
+        register: 'Could not verify the new PQ key. Check your encrypted backup and its password.',
+        reveal: 'Check the password or original BFT private key.',
         import: 'Invalid BFT private key. Copy the full key, including its prefix and checksum.',
-        backup: 'Could not create an encrypted backup. Keep this tab open and try again.',
+        backup: 'Check the original BFT private key and the new password.',
       };
       reject(new Notice(failures[payload.action] || 'Could not open this wallet. Check your password, file and browser support.'));
     };
     const timer = setTimeout(fail, 120000);
+    pendingTasks.add(fail);
     worker.onerror = event => { event.preventDefault(); fail(); };
     worker.onmessage = ({ data }) => {
+      if (expired()) return;
       if (!data.result) { fail(); return; }
       stop();
       resolve(data.result);
@@ -116,6 +196,76 @@ function wave() {
   }
   return '<svg class="wave" viewBox="0 0 478 260" preserveAspectRatio="none" aria-hidden="true"><defs><linearGradient id="tide"><stop stop-color="#77ffdc" stop-opacity=".04"/><stop offset=".48" stop-color="#7dffc8" stop-opacity=".26"/><stop offset="1" stop-color="#97f5d6" stop-opacity=".95"/></linearGradient></defs><g stroke="url(#tide)" fill="none" stroke-width=".92">' + paths + '</g></svg>';
 }
+// Presentation only. The protocol is the single source of key and signature sizes.
+const guide = {
+  MLDSA44: { use:'Frequent transfers', level:'Category 2', speed:'Quick',
+    note:'The lightest ML-DSA option. A good fit if you send test BFT often.' },
+  MLDSA65: { use:'Balanced daily use', level:'Category 3', speed:'Quick',
+    note:'A middle ground between the smaller ML-DSA-44 and the higher security category of ML-DSA-87.' },
+  MLDSA87: { use:'For HODLers · Military-grade security', level:'Category 5', speed:'Moderate',
+    note:'Choose the highest ML-DSA security category for long-term holding. Each signature uses more data.' },
+  SLHDSA: { use:'Hash-based standard', level:'Category 1', speed:'Slower',
+    note:'A hash-based standard with the smallest public key and the largest signature here.' },
+  LEANSPHINCS: { use:'Compact hash design', level:'Research', speed:'Slower',
+    note:'Try a hash-based design with a smaller signature than SLH-DSA on this testnet.' },
+  FALCON512: { use:'Compact transfers', level:'Target 1', speed:'Quick',
+    note:'Sends less key and signature data than any ML-DSA option.' },
+  FALCON1024: { use:'Higher-tier Falcon', level:'Target 5', speed:'Quick',
+    note:'Targets a higher security category than Falcon-512 while keeping signatures compact.' },
+  MAYO1: { use:'Short signatures', level:'Target 1', speed:'Quick',
+    note:'Pairs a short signature with a larger public key. Both travel with each transfer.' },
+  SQISIGN1: { use:'Least data sent', level:'Target 1', speed:'Moderate',
+    note:'Uses the least data for the key and signature combined. Signing takes more time on your device.' },
+  SQISIGN5: { use:'Compact at Level V', level:'Target 5', speed:'Slowest',
+    note:'Targets a higher category than SQIsign Level I with little added data. Signing can take several seconds.' },
+};
+const bytes = n => n.toLocaleString('en-US') + ' B';
+const oneBFT = 10n ** 18n;
+const transferFee = scheme => transferGas(scheme) * GAS_PRICE;
+
+function feeAmount(wei) {
+  const [whole, fraction] = formatEther(wei).split('.');
+  return whole + '.' + fraction.padEnd(9, '0');
+}
+
+const comparison = document.createElement('section');
+comparison.id = 'scheme-guide';
+comparison.tabIndex = -1;
+comparison.setAttribute('aria-labelledby', 'guide-title');
+$('activity').before(comparison);
+
+function showComparison() {
+  comparison.hidden = page !== 'choose';
+  if (comparison.hidden || comparison.childElementCount) return;
+  comparison.innerHTML = `<h2 id="guide-title">Compare all 10 wallets</h2>
+    <p>A signature approves a transaction. The public key lets the network check it. Select a wallet name to preview it before you create one.</p>
+    <p class="guide-foot">Simple transfers have a fixed fee based on the sender’s signature, including after a key migration. Contract fees vary with gas used.</p>
+    <table aria-labelledby="guide-title">
+      <thead><tr><th scope="col">Wallet</th><th scope="col">What to expect</th><th scope="col">Signing</th>
+        <th scope="col">Public key</th><th scope="col">Signature</th><th scope="col">Combined</th>
+        <th scope="col">Transfer fee</th><th scope="col">Total<br>to send 1 BFT</th></tr></thead>
+      <tbody>${SCHEMES.map(s=>{
+        const info = guide[s.keyTag];
+        const fee = transferFee(s);
+        return `<tr>
+          <th scope="row"><button type="button" class="text-btn" data-pick="${s.type}" aria-label="Select ${s.name}">${s.name} ${icon('arrow')}</button>
+            <small>${s.detail} · ${info.level}</small></th>
+          <td class="explanation">${info.note}</td>
+          <td class="speed" data-label="Signing">${info.speed}</td>
+          <td class="size" data-label="Public key">${bytes(s.pub)}</td>
+          <td class="size" data-label="Signature">${bytes(s.sig)}</td>
+          <td class="size" data-label="Combined">${bytes(s.pub+s.sig)}</td>
+          <td class="quote" data-label="Transfer fee">${feeAmount(fee)} BFT</td>
+          <td class="quote" data-label="Total for 1 BFT">${feeAmount(oneBFT + fee)} BFT</td>
+        </tr>`;
+      }).join('')}</tbody>
+    </table>
+    <p class="guide-foot">Fees use the size of a signed 1 BFT transfer relative to a 112-byte ECDSA transfer. The fee stays the same for any amount.</p>
+    <p class="guide-foot">Combined counts the public key and signature in a regular transfer. Signing speed reflects a local wallet test and varies by device. It does not predict confirmation time.</p>
+    <p class="guide-foot">FIPS identifies a NIST standard. Categories describe the security level a design aims for. Experimental targets are research claims. Use test BFT only.</p>
+    <button class="text-btn" type="button" data-action="back-to-choices">${icon('back')} Back to wallet choices</button>`;
+}
+
 const art = wave();
 function card() {
   const active = signedIn();
@@ -123,7 +273,7 @@ function card() {
   const owned = active && wallets.length > 1 ? `<select id="switcher" aria-label="Select wallet">${wallets.map((w,i) => `<option value="${i}" ${w===file?'selected':''}>${schemeFor(w.type).name} · ${shorten(w.address)}</option>`).join('')}</select>` : '';
   $('account').innerHTML = `<div class="wallet-card tint-${scheme.type}" aria-label="${active?'Active wallet':'Wallet preview'}">
     ${art}
-    <div class="card-top"><span class="card-brand"><img src="./mark.png" alt="" width="36" height="36"> PQ-CypherBFT testnet</span><span class="card-tag">${active?'Active':'Preview'}</span></div>
+    <div class="card-top"><span class="card-brand"><img src="./mark.png" alt="" width="36" height="36"> PQ-CypherBFT testnet</span><span class="card-tag">${active?(file.binding?'Set-key':'Active'):migration?.stage==='done'?'Active':'Preview'}</span></div>
     ${active ? `<div class="card-main"><small>Available balance</small><strong class="${format(funds).split('.')[0].length>7?'compact':''}">${amountHTML(funds)} <b>BFT</b></strong></div>` :
     `<div class="card-main"><small>Signature scheme</small><strong>${scheme.name}</strong></div>`}
     <div class="card-bottom">${active ? `<button type="button" class="address" data-action="copy" aria-label="Copy wallet address">${shorten(file.address)} ${icon('copy')}</button><span>${scheme.name}</span>` :
@@ -133,8 +283,20 @@ function card() {
     <div class="addressline"><span>Wallet address</span><button type="button" data-action="copy">${file.address} ${icon('copy')}</button></div>
     <div class="exact"><span>Exact balance</span> ${price(funds)}</div>
     ${sessions.has(file) ? `<div class="session-note">${icon('lock')}<div><b>Open with a private key</b><p>This tab can sign without a password. Close all wallets when you finish.</p><button class="text-btn" type="button" data-action="save">Create encrypted JSON backup ${icon('arrow')}</button></div></div>` : ''}` : ''}`;
-  $('guidance').innerHTML = active ? `<div class="hint">${icon('lock')}<div>Keep your backup safe. Closing or reloading this page clears the open wallets.</div></div>` :
-    `<div class="benefit">${icon('lock')}<div><b>Sign in your browser</b><p>Open your wallet with an encrypted JSON file and password, or a BFT private key.</p></div></div>
+  if (page === 'migrate') {
+    $('guidance').innerHTML = `<div class="benefit">${icon('wallet')}<div><b>Same account, new key</b><p>Your address and on-chain records stay in place. You pay only the network fee. Apps that require an ECDSA signature may stop working.</p></div></div>
+      <div class="benefit">${icon('lock')}<div><b>Only on this testnet</b><p>Keep using MetaMask on other networks. Never enter its recovery phrase or private key here.</p></div></div>`;
+    return;
+  }
+  $('guidance').innerHTML = active ? `<div class="hint">${icon('lock')}<div>Auto-lock after 5 minutes of inactivity or 30 seconds in the background. Keep your backup safe.</div></div>` :
+    `${page === 'choose' ? `<div class="choice-note" aria-live="polite">
+      <b>${scheme.name} · ${guide[scheme.keyTag].use}</b>
+      <p>${guide[scheme.keyTag].note}</p>
+      <dl><div><dt>Public key</dt><dd>${bytes(scheme.pub)}</dd></div>
+        <div><dt>Signature</dt><dd>${bytes(scheme.sig)}</dd></div>
+        <div><dt>Combined</dt><dd>${bytes(scheme.pub+scheme.sig)}</dd></div></dl>
+    </div>` : ''}
+    <div class="benefit">${icon('lock')}<div><b>Sign in your browser</b><p>Open your wallet with an encrypted JSON file and password, or a BFT private key.</p></div></div>
     <div class="benefit">${icon('coin')}<div><b>One network for every wallet</b><p>Send test BFT between PQ wallets and MetaMask, or deploy an EVM contract.</p></div></div>`;
 }
 
@@ -148,11 +310,16 @@ const steps = () => `<div class="steps"><span>Step ${phases.indexOf(page)+1} of 
 
 function setup() {
   if (page === 'choose') return `${steps()}<h1>Create a PQ wallet</h1>
-   <p class="intro">Choose a signature. You can use your PQ wallet without MetaMask.</p>
-   <form id="choose"><fieldset><legend class="sr">Signature type</legend>${SCHEMES.map(s=>`
+   <p class="intro">Every wallet sends and receives the same test BFT. You can create one without MetaMask.</p>
+   <button type="button" class="text-btn compare-link" data-action="compare" aria-controls="scheme-guide">Compare all 10 wallets ${icon('arrow')}</button>
+   <a class="migration-link" href="#set-key">${icon('shield')}<span>Keep my MetaMask address<small>Switch to PQ signing · Testnet trial</small></span>${icon('arrow')}</a>
+   <p class="transfer-rates"><b>Transfer fees in BFT</b>ECDSA transfers cost 0.000021 BFT.</p>
+   <form id="choose"><fieldset><legend class="sr">Signature type and transfer fee in BFT</legend>${SCHEMES.map(s=>`
    <label class="scheme"><input type="radio" name="scheme" value="${s.type}" ${s.type===selected.type?'checked':''}>
    <span class="symbol tint-${s.type}">${icon(s.symbol)}</span>
-   <span class="scheme-name"><strong>${s.name}</strong><small>${s.detail}</small></span><i></i></label>`).join('')}</fieldset>
+   <span class="scheme-status">${s.detail.split(' · ')[0]}</span>
+   <span class="scheme-name"><strong>${s.name}</strong><small class="scheme-use">${guide[s.keyTag].use}</small>
+     <small class="scheme-fee">Gas fee <b>${feeAmount(transferFee(s))}</b></small></span><i></i></label>`).join('')}</fieldset>
    ${next('Continue')}</form>
    <button class="restore-button" type="button" data-action="restore">${icon('restore')} Restore from backup</button>
    ${file?`<div class="secondary">${back('home','Back to wallet')}</div>`:''}`;
@@ -163,7 +330,7 @@ function setup() {
     </div>
     ${page==='import' ? `<p class="intro">Paste your BFT testnet private key. The wallet detects the signature type automatically.</p>
     <form id="import" autocomplete="off">
-      <label>Private key<input id="import-key" type="password" required autocomplete="off" spellcheck="false" autocorrect="off" autocapitalize="off" translate="no" placeholder="BFT-…" aria-describedby="key-warning"></label>
+      <label>Private key<input id="import-key" type="password" maxlength="200" required autocomplete="off" spellcheck="false" autocorrect="off" autocapitalize="off" translate="no" placeholder="BFT-…" aria-describedby="key-warning"></label>
       <p class="hint caution" id="key-warning">${icon('shield')}Use only a key exported by this testnet wallet. Never enter a MetaMask key, recovery phrase or validator key.</p>
       ${errorBox}${next('Open wallet')}</form>` :
     `<p class="intro">Choose your encrypted JSON file and enter its password. Your file stays on this device.</p>
@@ -193,11 +360,14 @@ function tabs() {
 const coinAmount = (value='',optional=false) => `<label>Amount ${optional?'<small>Optional</small>':''}<span class="unit">
   <input name="amount" inputmode="decimal" maxlength="79" autocomplete="off" placeholder="0.00" value="${esc(value)}" ${optional?'':'required'}><b>BFT</b></span></label>`;
 
+const nftNotice = 'After switching, this address cannot receive safe ERC-721 or ERC-1155 transfers. You can still send NFTs you own.';
+
 function receive() {
   return `${tabs()}<h1>Receive test BFT</h1>
     <div class="receive"><canvas id="qr" width="216" height="216" aria-label="QR code for the wallet address"></canvas>
     <div><p>Send only on <strong>PQ-CypherBFT testnet</strong>.</p>
     <code>${file.address}</code><button type="button" class="text-btn" data-action="copy">${icon('copy')} Copy address</button></div></div>
+    ${file.binding?`<p class="hint caution">${icon('shield')}${nftNotice}</p>`:''}
     <div class="rule"></div><h2>Fund from MetaMask · Optional</h2>
     ${!meta?`<p>You can send BFT to the address above from any testnet wallet, or connect MetaMask here.</p><button class="outline full" type="button" data-action="connect">${icon('wallet')} Connect MetaMask</button>${errorBox}`:
     `<form id="fund"><div class="summary-row"><span>${shorten(meta)}</span><b>${price(metaBalance)}</b></div>
@@ -209,9 +379,9 @@ function transfer() {
   const deploy = page === 'deploy';
   const read = page === 'read';
   const choices = wallets.filter(w => w !== file).map(w=>[w.address,schemeFor(w.type).name]);
-  if (meta) choices.unshift([meta,'MetaMask']);
+  if (meta && meta !== file.address) choices.unshift([meta,'MetaMask']);
   return `${tabs()}<h1>${txLabel[page]}</h1>
-    ${contract?`<div class="modes">${[['deploy','Deploy'],['call','Execute'],['read','Read']].map(([key,text]) =>
+    ${contract?`<div class="modes">${[['deploy','Deploy'],['call','Execute'],['read','Read']].filter(([key])=>key!=='deploy'||!file.binding).map(([key,text]) =>
     `<button type="button" data-action="${key}" aria-pressed="${page===key}">${text}</button>`).join('')}</div>`:
     `<p class="intro">Send to a PQ or MetaMask address on this testnet.</p>`}
     <form id="transfer">
@@ -245,7 +415,9 @@ function activity() {
   if (el.hidden) return;
   el.innerHTML = `<h2>Transactions this session</h2>${records.map((r,i)=>{
     const state = r.done ? r.done.success?'Confirmed':'Reverted' : r.unknown?'Check status':'Pending';
-    return `<div class="record"><div><strong>${txLabel[r.action]}</strong><span><a class="hash" target="_blank" rel="noopener noreferrer" href="${EXPLORER}tx/${r.hash}">${shorten(r.hash)} ${icon('external')}</a><button type="button" class="copy-hash" data-action="copy-hash" data-index="${i}" aria-label="Copy transaction hash">${icon('copy')}</button></span></div>
+    const link = LOCAL_TRIAL ? `<code class="hash">${shorten(r.hash)}</code>` :
+      `<a class="hash" target="_blank" rel="noopener noreferrer" href="${EXPLORER}tx/${r.hash}">${shorten(r.hash)} ${icon('external')}</a>`;
+    return `<div class="record"><div><strong>${txLabel[r.action]}</strong><span>${link}<button type="button" class="copy-hash" data-action="copy-hash" data-index="${i}" aria-label="Copy transaction hash">${icon('copy')}</button></span></div>
     <div class="record-details"><span>${price(r.value)}</span><small>${r.done?`Fee ${price(r.done.fee)}`:'Awaiting receipt'}</small></div>
     <span class="state ${r.done?.success?'good':''}">${state}</span>
     ${r.done?.success && r.created?`<button type="button" class="text-btn" data-contract="${i}">Use contract ${icon('arrow')}</button>`:''}</div>`;
@@ -254,9 +426,22 @@ function activity() {
 }
 
 function show(pageName, focus=true) {
+  requireSession();
+  if (!idleDeadline && (pageName !== 'choose' || wallets.length)) {
+    idleDeadline = deadline(IDLE_MS);
+    scheduleLock();
+  }
+  if (page === 'migrate' && pageName !== 'migrate') {
+    migration = undefined;
+    if (location.hash === '#set-key') history.replaceState(null, '', location.pathname + location.search);
+  }
   page = pageName;
+  showComparison();
+  $('meta').hidden = page === 'migrate';
+  document.title = (page === 'migrate' ? 'Switch to PQ signing' : 'PQ Wallet') + ' · PQ-CypherBFT testnet';
   card();
-  panel.innerHTML = !signedIn() ? setup() : page === 'review' ? summary() : page === 'receive' ? receive() : transfer();
+  panel.innerHTML = page === 'migrate' ? migrationPage() : !signedIn() ? setup() :
+    page === 'review' ? summary() : page === 'receive' ? receive() : transfer();
   if (focus) {
     panel.focus({preventScroll:true});
     if (innerWidth<830) panel.scrollIntoView({block:'start'});
@@ -282,7 +467,7 @@ function download(w) {
   const blob = new Blob([JSON.stringify(w,null,2)], {type:'application/json'});
   const link = document.createElement('a');
   link.href = URL.createObjectURL(blob);
-  link.download = 'BFT-testnet-' + schemeFor(w.type).name + '-' + w.address + '.json';
+  link.download = 'BFT-testnet-' + (w.binding ? 'Set-key-' : '') + schemeFor(w.type).name + '-' + w.address + '.json';
   document.body.append(link);
   link.click();
   link.remove();
@@ -290,6 +475,7 @@ function download(w) {
 }
 
 function changeWallet(w) {
+  requireSession();
   const index = wallets.findIndex(other=>other.address===w.address);
   if (index < 0) wallets.push(w);
   else if (wallets[index] !== w) {
@@ -308,6 +494,7 @@ function changeWallet(w) {
 
 function dismissKeyDialog() {
   clearTimeout(revealTimer);
+  revealDeadline = undefined;
   if ($('revealed-key')) $('revealed-key').textContent = '';
   dialog.close();
   dialog.replaceChildren();
@@ -315,16 +502,16 @@ function dismissKeyDialog() {
 
 function openKeyDialog(backup) {
   const target = page === 'backup' ? draft : file;
-  const password = sessions.has(target) ? '' : secret();
+  const reenter = sessions.has(target) ? '<label>Re-enter this wallet’s BFT private key<input type="password" name="original" required maxlength="200" autocomplete="off" spellcheck="false" autocorrect="off" autocapitalize="off" translate="no" placeholder="BFT-…"></label>' : '';
   const title = backup ? 'Create a JSON backup' : 'Reveal private key';
   dialog.innerHTML = `<div class="dialog-heading">
     <h2 id="dialog-title">${title}</h2><button type="button" aria-label="Close dialog" data-action="dismiss">${icon('close')}</button></div>
     <p class="key-owner">${schemeFor(target.type).name} · ${shorten(target.address)}</p>
     <form id="${backup ? 'protect-import' : 'reveal'}" autocomplete="off">
     ${backup ? `<p>Set a new password to encrypt the file and approve future transactions in this tab. The private key still works on its own.</p>
-      ${secret('New wallet password','password',true)}${secret('Confirm password','confirm',true)}` :
+      ${reenter}${secret('New wallet password','password',true)}${secret('Confirm password','confirm',true)}` :
       `<p class="hint caution">${icon('shield')}Anyone with this key can spend your BFT. Make sure no one can see your screen.</p>
-      ${password}`}
+      ${reenter || secret()}`}
     <p id="dialog-error" role="alert" class="error" hidden></p>
     ${next(backup ? 'Encrypt and download' : 'Reveal private key')}</form>`;
   dialog.showModal();
@@ -340,11 +527,15 @@ function revealKey(value) {
     <button class="outline full" type="button" data-action="dismiss">Done</button>`);
   $('revealed-key').textContent = value;
   if (page === 'backup') $('backup').elements.saved.disabled = false;
+  revealDeadline = deadline(30000);
   revealTimer = setTimeout(dismissKeyDialog, 30000);
-  dialog.querySelector('[data-action="copy-key"]').focus();
+  dialog.querySelector('[data-action="dismiss"]').focus();
 }
 
 async function copyKey() {
+  if (expired() || !$('revealed-key') || document.hidden || !document.hasFocus()) return;
+  if (!window.confirm('Copy this private key? Clipboard history and synced devices may keep it.')) return;
+  if (expired() || !$('revealed-key') || document.hidden) return;
   const status = $('copy-status');
   try {
     await navigator.clipboard.writeText($('revealed-key').textContent);
@@ -355,6 +546,7 @@ async function copyKey() {
 }
 
 async function refresh() {
+  if (expired()) return;
   if (checking) { refreshQueued = true; return; }
   checking = true;
   try {
@@ -386,10 +578,18 @@ async function refresh() {
       const confirmation = await receipt(record);
       if (confirmation) {
         record.done = confirmation;
+        if (record.action==='migrate' && migration?.record===record) {
+          if (!confirmation.success) show('migrate',false);
+          continue;
+        }
         notify(confirmation.success?'Transaction confirmed.':'Execution reverted. Gas was charged.',!confirmation.success);
       }
     }
     if (open.length) activity();
+    if (migration?.stage==='pending') {
+      try { await confirmRegistration(migration); }
+      catch (err) { showError(err instanceof Notice ? err.message : 'Could not verify the registered PQ key.'); }
+    }
   } catch {
     $('height').textContent = 'Offline · Retry';
     $('dot').className = 'dot offline';
@@ -405,6 +605,7 @@ async function refresh() {
 }
 
 function addRecord(r) {
+  if (locked) return;
   records.unshift({...r,checked:0});
   formValues = {};
   review = undefined;
@@ -419,7 +620,9 @@ async function connect() {
   const address = await connectMeta();
   await status();
   const n = await balance(address);
+  requireSession();
   meta=address;
+  if (!idleDeadline) { idleDeadline = deadline(IDLE_MS); scheduleLock(); }
   metaBalance=n;
   $('meta-text').textContent = shorten(meta);
   if (page==='receive' || page==='send') show(page,false);
@@ -427,31 +630,171 @@ async function connect() {
 }
 
 
+function openMigration(backup) {
+  if (backup) selected = schemeFor(backup.type);
+  migration = { stage: 'connect', backup };
+  if (location.hash !== '#set-key') history.replaceState(null, '', '#set-key');
+  show('migrate');
+}
+
+function migrationPage() {
+  const { stage, backup, tx, pq, record, restored } = migration;
+  const header = back('choose', 'Wallet home');
+  const account = tx?.from || backup?.address;
+  const accountRow = account ? `<div class="key-owner"><span>Testnet address</span><code>${esc(account)}</code></div>` : '';
+  const trial = `<p class="hint caution">${icon('shield')}<span><b>This change is permanent.</b> After confirmation, this testnet rejects transactions from your old ECDSA key. Losing your PQ key means losing access.</span></p>
+    <p class="hint">${icon('wallet')}<span>${nftNotice} Existing token approvals stay active.</span></p>`;
+  if (stage === 'connect') return `${header}<h1>Switch to PQ signing</h1>
+    <p class="intro">${backup ? 'This backup is not registered yet. Connect the original account to finish, or check again if your transaction is pending.' :
+      'Keep your current 0x address and use a new post-quantum key on PQ-CypherBFT testnet.'}</p>
+    ${accountRow}
+    <ol class="key-steps">
+      <li><b>Connect MetaMask</b><span>Choose your existing account. No signature yet.</span></li>
+      <li><b>Protect your PQ key</b><span>Save and verify an encrypted backup in your browser.</span></li>
+      <li><b>Approve once in MetaMask</b><span>Review the new key and the network fee, then sign. Future sends use only your PQ key.</span></li>
+    </ol>
+    ${trial}<form id="migration-connect">${errorBox}${next('Connect MetaMask')}</form>
+    <div class="secondary">${backup?'<button type="button" data-action="check-key">Check registration</button>':'<button type="button" data-action="restore">Already switched? Restore a backup</button>'}</div>`;
+  if (stage === 'create') return `${header}<h1>Create your PQ key</h1>
+    ${accountRow}<form id="migration-create">
+    <label>New signing method<select name="scheme">${SCHEMES.map(s=>`<option value="${s.type}" ${s.type===selected.type?'selected':''}>${s.name} · ${s.detail}</option>`).join('')}</select></label>
+    ${secret('New PQ backup password','password',true)}${secret('Confirm new password','confirm',true)}
+    <p class="hint">${icon('lock')}Use a new test password. Never enter your MetaMask password or recovery phrase here.</p>
+    ${row('Maximum network fee',price(tx.gas*tx.price))}
+    ${errorBox}${next('Create encrypted backup')}</form>`;
+  if (stage === 'backup') return `${header}<h1>Verify your backup</h1>${accountRow}
+    <p class="intro">${restored?'Use this backup to prove that you hold the new key.':'Download the file, then open it here to check that you can restore this key. Keep your password separately.'}</p>
+    ${restored?'':`<button class="download" type="button" data-action="save-key">${icon('download')} Download encrypted file</button>`}
+    <form id="migration-verify">
+    ${restored?'':'<label>Open the saved JSON file<input name="backup" type="file" accept=".json,application/json" required></label>'}
+    ${sessions.has(backup)?'':secret('PQ backup password')}
+    <p class="hint">${icon('key')}Your key stays in this browser. You will review the change before anything is sent.</p>
+    ${errorBox}${next('Verify and review')}</form>`;
+  if (stage === 'approve') return `${back('key-review','Review again')}<h1>Approve the new key</h1>
+    <p class="intro">Check the selected MetaMask account and compare the key fingerprint. Cancel if either differs.</p>
+    <div class="summary key-summary">${row('Address',account)}${row('Key fingerprint',keccak256(pq.publicKey))}
+    ${row('Signature',selected.name)}${row('Network','PQ-CypherBFT testnet · 1616666')}
+    ${row('Nonce',tx.nonce)}${row('Maximum fee',price(tx.gas*tx.price))}
+    ${row('Valid until',new Date(Number(tx.validUntil)*1000).toUTCString())}
+    <details><summary>Compare with MetaMask</summary>
+      ${row('maximumFeeWei',tx.gas*tx.price)}${row('validUntil',tx.validUntil)}</details></div>
+    <form id="migration-approve">
+      <p class="hint caution">${icon('shield')}<span>${nftNotice} Existing token approvals stay active.</span></p>
+      <label class="check"><input name="confirm" type="checkbox" required>I have my PQ backup and understand that this permanently disables ECDSA transactions for this testnet address.</label>
+      ${errorBox}${next('Approve in MetaMask')}</form>`;
+  if (stage === 'done') return `<span class="key-success">${icon('check')}</span><h1>Your PQ key is active</h1>
+    <p class="intro">Your address is unchanged. Use your ${selected.name} backup for future transactions.</p>
+    ${accountRow}${row('Confirmed in block',record.done.block)}${row('Network fee',price(record.done.fee))}
+    <button class="primary" type="button" data-action="open-key">Open wallet ${icon('arrow')}</button>`;
+  return `${header}<h1>${record.done?.success===false?'Registration failed':'Check registration'}</h1>
+    <p class="intro" role="status">${record.done?.success===false?'The transaction reverted. Keep the backup and review the account before retrying.':
+      record.unknown?'Submission is uncertain. Check the transaction before trying again.':'Waiting for confirmation and a match with the key stored on the testnet.'}</p>
+    ${accountRow}${row('Transaction',record.hash)}
+    <p class="hint">${icon('lock')}Keep the verified backup. You can reopen it later from Restore from backup.</p>
+    ${errorBox}<button class="primary" type="button" data-action="check-key">Check registration ${icon('refresh')}</button>`;
+}
+
+async function parseBackup(backup) {
+  if (!backup || backup.size>4096) throw new Notice('Select an encrypted PQ-CypherBFT testnet backup under 4 KiB.');
+  try {
+    const parsed=JSON.parse(await backup.text());
+    schemeFor(parsed.type);
+    const fields = ['address','chainId','cipher','encrypted','format','genesis','iterations','iv','kdf','salt','type'];
+    if (parsed.binding !== undefined) fields.push('binding');
+    if (asAddress(parsed.address)!==parsed.address || Object.keys(parsed).sort().join()!==fields.sort().join()) throw Error();
+    return parsed;
+  } catch {throw new Notice('Not a valid encrypted PQ testnet backup.');}
+}
+
+async function openBackup(backup) {
+  const needsRegistration = backup.binding && !(await registered(backup));
+  requireSession();
+  if (needsRegistration) return openMigration(backup);
+  changeWallet(backup);
+}
+
+function checkPassword(data) {
+  if (data.get('password')!==data.get('confirm')) throw new Notice('Passwords do not match.');
+  if (data.get('password').trim().length<12) throw new Notice('Use at least 12 nonblank characters.');
+}
+
+async function submitMigration(form, data) {
+  const m = migration;
+  if (form.id === 'migration-connect') {
+    m.tx = await connectForMigration(m.backup?.address);
+    m.restored = Boolean(m.backup);
+    m.stage = m.restored ? 'backup' : 'create';
+  } else if (form.id === 'migration-create') {
+    checkPassword(data);
+    form.reset();
+    const result = await localTask({ action:'createSetKey', account:m.tx.from, type:selected.type, password:data.get('password') });
+    m.backup = result.file;
+    m.stage = 'backup';
+  } else if (form.id === 'migration-verify') {
+    const backup = m.restored ? m.backup : await parseBackup(data.get('backup'));
+    if (backup.address!==m.backup.address || backup.type!==m.backup.type || backup.binding!==m.backup.binding) {
+      throw new Notice('This is a different key. Select the file you just saved.');
+    }
+    if (form.elements.password) form.elements.password.value = '';
+    m.tx = await migrationTx(backup.address);
+    m.pq = await localTask({ action:'register', file:backup, type:backup.type,
+      session:sessions.get(backup), password:data.get('password'), tx:m.tx });
+    m.backup = backup;
+    m.stage = 'approve';
+  } else if (form.id === 'migration-approve') {
+    if (!data.has('confirm') || m.stage !== 'approve') throw new Notice('Review the key change first.');
+    form.reset();
+    const signed = await approveRegistration(m.backup, m.tx, m.pq, requireSession);
+    requireSession();
+    m.record = { action:'migrate', hash:signed.hash, from:m.tx.from, to:m.tx.from, value:0n, checked:0 };
+    m.pq = undefined;
+    m.stage = 'pending';
+    records.unshift(m.record);
+    try { await broadcast(signed); }
+    catch (err) {
+      m.record.unknown = true;
+      show('migrate');
+      throw err;
+    }
+  }
+  show('migrate');
+  if (m.stage === 'pending') refresh();
+}
+
+async function confirmRegistration(m) {
+  if (m.stage !== 'pending') return;
+  if (m.record.done?.success && await registered(m.backup) && m===migration) {
+    m.stage = 'done';
+    show('migrate',false);
+  }
+}
+
 async function submit(form) {
   if (form.id === 'import') {
     const request = localTask({action:'import', privateKey:$('import-key').value});
     form.reset();
     const result = await request;
+    requireSession();
     sessions.set(result.file, result.session);
-    changeWallet(result.file);
+    await openBackup(result.file);
     return;
   }
   const data = new FormData(form);
+  if (form.id.startsWith('migration-')) return submitMigration(form, data);
   if (form.id === 'choose') return show('protect');
   if (form.id === 'reveal') {
     const target = page === 'backup' ? draft : file;
     form.reset();
     const result = await localTask({action:'reveal', type:target.type, file:target,
-      session:sessions.get(target), password:data.get('password')});
+      session:sessions.get(target), privateKey:data.get('original'), password:data.get('password')});
     if (form.isConnected && dialog.open && !document.hidden && document.hasFocus()) revealKey(result.privateKey);
     result.privateKey = '';
   } else if (form.id === 'protect' || form.id === 'protect-import') {
-    if (data.get('password')!==data.get('confirm')) throw new Notice('Passwords do not match.');
-    if (data.get('password').trim().length<12) throw new Notice('Use at least 12 nonblank characters.');
+    checkPassword(data);
     form.reset();
     if (form.id === 'protect-import') {
       const result = await localTask({action:'backup', type:file.type, file,
-        session:sessions.get(file), password:data.get('password')});
+        session:sessions.get(file), privateKey:data.get('original'), password:data.get('password')});
       if (!form.isConnected || !dialog.open) return;
       download(result.file);
       dismissKeyDialog();
@@ -466,18 +809,10 @@ async function submit(form) {
     if (!draft || !data.has('saved')) throw new Notice('Save a backup first.');
     changeWallet(draft);
   } else if (form.id === 'restore') {
-    const backup = data.get('backup');
-    if (!backup || backup.size>4096) throw new Notice('Select an encrypted PQ-CypherBFT testnet backup under 4 KiB.');
-    let parsed;
-    try {
-      parsed=JSON.parse(await backup.text());
-      schemeFor(parsed.type);
-      if (asAddress(parsed.address)!==parsed.address || Object.keys(parsed).sort().join()!==
-        'address,chainId,cipher,encrypted,format,genesis,iterations,iv,kdf,salt,type') throw Error();
-    } catch {throw new Notice('Not a valid encrypted PQ testnet backup.');}
+    const parsed=await parseBackup(data.get('backup'));
     form.elements.password.value='';
     await localTask({action:'restore',type:parsed.type,file:parsed,password:data.get('password')});
-    changeWallet(parsed);
+    await openBackup(parsed);
   } else if (form.id === 'transfer') {
     formValues = Object.fromEntries(data);
     if (page==='read') {
@@ -492,8 +827,9 @@ async function submit(form) {
   } else if (form.id === 'sign') {
     const {tx,action:mode,created} = review;
     form.reset();
-    await recheck(tx);
+    await recheck(tx,file);
     const signed=await localTask({action:'sign',type:file.type,file,session:sessions.get(file),password:data.get('password'),tx});
+    requireSession();
     const record = { hash:signed.hash,from:file.address,to:tx.to,value:tx.value,action:mode,created };
     try { await broadcast(signed); }
     catch (err) {
@@ -503,12 +839,12 @@ async function submit(form) {
     }
     addRecord(record);
   } else if (form.id === 'fund') {
-    addRecord(await fundMeta(meta,file.address,data.get('amount')));
+    addRecord(await fundMeta(meta,file.address,data.get('amount'),requireSession));
   }
 }
 
 async function guarded(button, fn, label) {
-  if (busy) return;
+  if (expired() || busy) return;
   busy = true;
   const message = dialog.open ? $('dialog-error') : $('error');
   if (message) message.hidden = true;
@@ -535,7 +871,7 @@ async function guarded(button, fn, label) {
 
 document.addEventListener('change', event=>{
   const target=event.target;
-  if (busy) return;
+  if (expired() || busy) return;
   if (target.name==='scheme') {
     selected = schemeFor(Number(target.value));
     card();
@@ -547,17 +883,31 @@ document.addEventListener('change', event=>{
 document.addEventListener('submit', event=>{
   event.preventDefault();
   const form=event.target;
-  const text={protect:'Creating locally…',restore:'Opening backup…',import:'Opening wallet…',reveal:'Checking…',
+  const text={'migration-connect':'Checking testnet…','migration-create':'Creating locally…',
+    'migration-verify':'Checking key…','migration-approve':'Waiting for approval…',protect:'Creating locally…',restore:'Opening backup…',import:'Opening wallet…',reveal:'Checking…',
     'protect-import':'Encrypting…',sign:'Checking and signing…',transfer:'Checking testnet…',fund:'Waiting for MetaMask…'};
   guarded(event.submitter,()=>submit(form),text[form.id]);
 });
 
 document.addEventListener('click', event=>{
   const btn = event.target.closest('button');
-  if (!btn) return;
+  if (!btn || expired()) return;
   if (busy) {event.preventDefault();return;}
   if (btn.type==='submit') return;
   const cmd = btn.dataset.action || btn.id;
+  if (page === 'choose' && cmd === 'compare') {
+    comparison.focus({preventScroll:true});
+    comparison.scrollIntoView({block:'start'});
+    return;
+  }
+  if (page === 'choose' && (btn.dataset.pick || cmd === 'back-to-choices')) {
+    const input = btn.dataset.pick ? $('choose').querySelector('input[value="' + btn.dataset.pick + '"]') :
+      $('choose').querySelector('input:checked');
+    if (!input.checked) input.click();
+    input.focus({preventScroll:true});
+    input.closest('label').scrollIntoView({block:'center'});
+    return;
+  }
   guarded(btn,async()=>{
     if (btn.dataset.fill) {
       $('transfer').elements.to.value=btn.dataset.fill;
@@ -568,6 +918,23 @@ document.addEventListener('click', event=>{
       return show('call');
     }
     switch(cmd) {
+      case 'save-key': download(migration.backup); break;
+      case 'key-review':
+        migration.pq=undefined;
+        migration.stage='backup';
+        show('migrate');
+        break;
+      case 'check-key':
+        if (migration.record) {
+          const m = migration;
+          m.record.done ??= await receipt(m.record);
+          await confirmRegistration(m);
+          if (m.stage==='pending') throw new Notice('Registration is not confirmed. Check the transaction before retrying.');
+        } else if (await registered(migration.backup)) {
+          changeWallet(migration.backup);
+        } else throw new Notice('This key is not registered yet.');
+        break;
+      case 'open-key': changeWallet(migration.backup); break;
       case 'refresh': await refresh(); break;
       case 'copy-hash':
         try { await navigator.clipboard.writeText(records[Number(btn.dataset.index)].hash); notify('Transaction hash copied.'); }
@@ -598,7 +965,7 @@ document.addEventListener('click', event=>{
         const previous = $('transfer')?.elements.to?.value;
         formValues=(cmd==='read'||cmd==='call') && previous ? {to:previous} : {};
         review=undefined;
-        show(cmd==='contracts'?'deploy':cmd);
+        show(cmd==='contracts'?(file.binding?'call':'deploy'):cmd);
         break;
       }
       case 'lock':
@@ -614,17 +981,38 @@ document.addEventListener('input',event=>{
 });
 
 window.addEventListener('beforeunload',event=>{
-  if (page==='backup' || (busy && (page==='review' || page==='receive'))) {event.preventDefault();event.returnValue=true;}
+  if (locked) return;
+  if (page==='backup' || migration?.stage==='backup' || (busy && (page==='review' || page==='receive' || page==='migrate'))) {event.preventDefault();event.returnValue=true;}
 });
 window.addEventListener('pageshow', event=>{ if(event.persisted) location.reload(); });
 dialog.addEventListener('cancel', event=>{event.preventDefault();dismissKeyDialog();});
 function hideSecrets() {
-  if ($('import-key')) $('import-key').value = '';
+  document.querySelectorAll('input[type=password]').forEach(input => { input.value = ''; });
   if (dialog.open) dismissKeyDialog();
 }
-window.addEventListener('pagehide',hideSecrets);
+window.addEventListener('pagehide',lockWallet);
 window.addEventListener('blur',()=>{if ($('revealed-key') || (busy && $('reveal'))) dismissKeyDialog();});
-document.addEventListener('visibilitychange',()=>{if(document.hidden)hideSecrets();else refresh();});
-show('choose',false);
+document.addEventListener('visibilitychange', () => {
+  if (expired()) return;
+  if (document.hidden) {
+    hideSecrets();
+    if (idleDeadline) hiddenDeadline = deadline(BACKGROUND_MS);
+  } else {
+    hiddenDeadline = undefined;
+    refresh();
+  }
+  scheduleLock();
+});
+window.addEventListener('hashchange',()=>{
+  if (expired()) return;
+  if (busy) {
+    history.replaceState(null, '', page==='migrate'?'#set-key':location.pathname);
+    return;
+  }
+  if (location.hash==='#set-key' && page!=='migrate') openMigration();
+  else if (page==='migrate' && location.hash!=='#set-key') show('choose');
+});
+if (location.hash==='#set-key') openMigration();
+else show('choose',false);
 refresh();
 setInterval(()=>{if(!document.hidden && !busy)refresh();},15000);

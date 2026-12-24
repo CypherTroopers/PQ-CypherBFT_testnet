@@ -17,6 +17,10 @@
 package keystore
 
 import (
+	"crypto/rand"
+	"io"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/cypherium/cypher/common"
@@ -52,5 +56,62 @@ func TestKeyEncryptDecrypt(t *testing.T) {
 		if keyjson, err = EncryptKey(key, password, veryLightScryptN, veryLightScryptP); err != nil {
 			t.Errorf("test %d: failed to recrypt key %v", i, err)
 		}
+	}
+}
+
+// Confine reader replacement to this non-parallel test. No production hook.
+func TestWalletEntropyFailure(t *testing.T) {
+	source := rand.Reader
+	defer func() { rand.Reader = source }()
+	for _, n := range []int64{0, 31, 32, 47} {
+		dir := t.TempDir()
+		pass := rand.Text()
+		rand.Reader = io.LimitReader(source, n)
+		func() {
+			defer func() {
+				if recover() != nil {
+					t.Errorf("an incomplete salt or IV caused a panic after %d bytes", n)
+				}
+			}()
+			if _, err := EncryptDataV3([]byte("test input"), []byte(pass), veryLightScryptN, veryLightScryptP, ""); err == nil {
+				t.Errorf("accepted incomplete salt or IV after %d bytes", n)
+			}
+			rand.Reader = io.LimitReader(source, n)
+			a, err := StoreKey(dir, pass, veryLightScryptN, veryLightScryptP, "")
+			if err == nil || a.URL.Path != "" {
+				t.Errorf("account returned with incomplete entropy after %d bytes", n)
+			}
+		}()
+		rand.Reader = source
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+			t.Fatal("failed generation left files")
+		}
+	}
+}
+
+func TestWalletPublishFailure(t *testing.T) {
+	dir := t.TempDir()
+	key, err := newKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zeroKey(key.PrivateKey)
+	dest := filepath.Join(dir, "reserved")
+	if err := os.Mkdir(dest, 0700); err != nil {
+		t.Fatal(err)
+	}
+	ks := keyStorePassphrase{dir, veryLightScryptN, veryLightScryptP, false}
+	if ks.StoreKey(dest, key, rand.Text()) == nil {
+		t.Fatal("unexpected success")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "reserved" || !entries[0].IsDir() {
+		t.Fatal("temporary key file left after a failed publish")
+	}
+}
+
+func TestDirectICAPIncompleteEntropy(t *testing.T) {
+	if key := NewKeyForDirectICAP(io.LimitReader(rand.Reader, 1)); key != nil {
+		t.Fatal("accepted incomplete randomness")
 	}
 }

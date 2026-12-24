@@ -77,7 +77,12 @@ func (h *KeyBlockHeader) Size() common.StorageSize {
 	}
 	return size
 }
-func (h *KeyBlockHeader) HasNewNode() bool {
+
+// HasNewNode is the legacy header-only PoW check. Seat changes also
+// require the outgoing member recorded in the key block body.
+func (h *KeyBlockHeader) HasNewNode() bool { return h.HasPoWWinner() }
+
+func (h *KeyBlockHeader) HasPoWWinner() bool {
 	return h.BlockType == PowReconfig || h.BlockType == PacePowReconfig
 }
 
@@ -261,8 +266,12 @@ func (b *KeyBlock) OutAddress(flag int) string {
 	}
 	return b.outAddress
 }
+
+// HasPoWWinner includes winners who earn a reward without taking a seat.
+func (b *KeyBlock) HasPoWWinner() bool { return b.header.HasPoWWinner() }
+
 func (b *KeyBlock) HasNewNode() bool {
-	return b.header.BlockType == PowReconfig || b.header.BlockType == PacePowReconfig
+	return b.HasPoWWinner() && b.outPubKey != "" && b.outAddress != ""
 }
 func (b *KeyBlock) TypeCheck(last_T_Number uint64) bool {
 	/*

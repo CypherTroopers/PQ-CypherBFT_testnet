@@ -12,14 +12,14 @@ require (
 	github.com/aws/aws-sdk-go v1.25.48
 	github.com/btcsuite/btcd v0.0.0-20171128150713-2e60448ffcc6
 	github.com/cespare/cp v0.1.0
-	github.com/cloudflare/circl v1.6.3
+	github.com/cloudflare/circl v1.6.5
 	github.com/cloudflare/cloudflare-go v0.114.0
 	github.com/davecgh/go-spew v1.1.1
 	github.com/deckarep/golang-set v0.0.0-20180603214616-504e848d77ea
 	github.com/docker/docker v1.4.2-0.20180625184442-8e610b2b55bf
 	github.com/dop251/goja v0.0.0-20230605162241-28ee0ee714f3
 	github.com/edsrzf/mmap-go v0.0.0-20160512033002-935e0e8a636c
-	github.com/ethereum/go-ethereum v1.17.11
+	github.com/ethereum/go-ethereum v1.17.12
 	github.com/fatih/color v1.10.0
 	github.com/fjl/memsize v0.0.0-20180418122429-ca190fb6ffbc
 	github.com/gballet/go-libpcsclite v0.0.0-20190607065134-2772fd86a8ff
@@ -67,7 +67,7 @@ require (
 	gopkg.in/oleiade/lane.v1 v1.0.0
 	gopkg.in/satori/go.uuid.v1 v1.2.0
 	gopkg.in/urfave/cli.v1 v1.20.0
-	leanvm.org/go v0.25.0
+	leanvm.org/go v0.26.0
 	rsc.io/goversion v1.2.0
 )
 
@@ -146,10 +146,11 @@ require (
 	github.com/onsi/ginkgo v1.14.0 // indirect
 	github.com/onsi/gomega v1.10.1 // indirect
 	github.com/opentracing/opentracing-go v1.1.0 // indirect
-	github.com/pion/dtls/v3 v3.1.5 // indirect
+	github.com/pion/dtls/v3 v3.1.14 // indirect
 	github.com/pion/logging v0.2.4 // indirect
 	github.com/pion/stun/v3 v3.1.7 // indirect
 	github.com/pion/transport/v4 v4.1.0 // indirect
+	github.com/pion/transport/v5 v5.0.0 // indirect
 	github.com/pmezard/go-difflib v1.0.0 // indirect
 	github.com/prometheus/client_golang v1.16.0 // indirect
 	github.com/prometheus/client_model v0.3.0 // indirect
@@ -205,3 +206,6 @@ replace github.com/fjl/memsize => ./vendor/github.com/fjl/memsize
 
 // cmd/devp2p still uses the original Cloudflare DNS client API.
 replace github.com/cloudflare/cloudflare-go => github.com/cloudflare/cloudflare-go v0.10.2-0.20190916151808-a80f83b9add9
+
+// make geth prepares a verified, private copy. See build/geth.patch.
+replace github.com/ethereum/go-ethereum v1.17.12 => ./build/cache/geth-v1.17.12-pqfees1

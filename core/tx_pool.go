@@ -34,6 +34,7 @@ import (
 	"github.com/cypherium/cypher/log"
 	"github.com/cypherium/cypher/metrics"
 	"github.com/cypherium/cypher/params"
+	ethcore "github.com/ethereum/go-ethereum/core"
 )
 
 const (
@@ -245,6 +246,7 @@ type TxPool struct {
 	mu          sync.RWMutex
 
 	nextBlock   *big.Int
+	headTime    uint64 // parent timestamp in seconds, a lower bound for the next block
 	nextBaseFee *big.Int
 	istanbul    bool // Fork indicator whether we are in the istanbul stage.
 
@@ -538,12 +540,23 @@ func (pool *TxPool) local() map[common.Address]types.Transactions {
 	return txs
 }
 
-func (pool *TxPool) invalidTransferPrice(tx *types.Transaction) bool {
-	// When rechecking the pool, avoid loading state or copying the calldata
-	// of unrelated transactions.
-	return pool.chainconfig.IsFixedTransfer(pool.nextBlock) && tx.IsPlainTransferCandidate() &&
-		tx.EffectiveGasPrice(pool.nextBaseFee).Cmp(big.NewInt(params.TransferGasPrice)) != 0 &&
-		IsFixedTransferRecipient(pool.chainconfig, pool.nextBlock, pool.currentState, tx.To())
+func (pool *TxPool) fixedTransferError(tx *types.Transaction) error {
+	c, n := pool.chainconfig, pool.nextBlock
+	if !c.IsFixedTransfer(n) || !tx.IsPlainTransferCandidate() {
+		return nil
+	}
+	// Avoid loading recipient state on pool rechecks unless a fee rule
+	// could reject this transaction. Contracts use normal execution gas.
+	var err error
+	if tx.EffectiveGasPrice(pool.nextBaseFee).Cmp(big.NewInt(params.TransferGasPrice)) != 0 {
+		err = ErrTransferPrice
+	} else if kind := tx.PQType(); kind != 0 && c.IsNativePQ(n) && tx.Gas() < types.TransferGas(kind) {
+		err = ErrIntrinsicGas
+	}
+	if err != nil && IsFixedTransferRecipient(c, n, pool.currentState, tx.To()) {
+		return err
+	}
+	return nil
 }
 
 // validateTx checks whether a transaction is valid according to the consensus
@@ -578,8 +591,8 @@ func (pool *TxPool) validateTx(tx *types.Transaction, local bool) error {
 	if err != nil {
 		return ErrInvalidSender
 	}
-	if pool.invalidTransferPrice(tx) {
-		return ErrTransferPrice
+	if err := pool.fixedTransferError(tx); err != nil {
+		return err
 	}
 	// Drop non-local transactions under our own minimal accepted gas price
 	if !local && tx.GasPriceIntCmp(pool.gasPrice) < 0 {
@@ -598,7 +611,7 @@ func (pool *TxPool) validateTx(tx *types.Transaction, local bool) error {
 		return err
 	}
 	if pool.chainconfig.IsBerlin(pool.nextBlock) {
-		return validateExecutionGas(pool.chainconfig, pool.nextBlock, tx, pool.currentState.GetCode(from))
+		return validateExecutionGas(pool.chainconfig, pool.nextBlock, tx, pool.currentState, pool.headTime)
 	}
 	// Ensure the transaction has more gas than the basic tx fee.
 	intrGas, err := IntrinsicGas(tx.Data(), tx.To() == nil)
@@ -875,6 +888,17 @@ func (pool *TxPool) addTxs(txs []*types.Transaction, local, sync bool) []error {
 			errs[i] = ErrAlreadyKnown
 			knownTxMeter.Mark(1)
 			continue
+		}
+		// Avoid verifying a disabled frame profile before acquiring the write
+		// lock. validateTx checks the actual next height again under that lock.
+		if auth, ok := tx.FrameAuthorization(); ok {
+			pool.mu.RLock()
+			enabled := auth.Enabled(pool.chainconfig, pool.nextBlock)
+			pool.mu.RUnlock()
+			if !enabled {
+				errs[i] = ethcore.ErrTxTypeNotSupported
+				continue
+			}
 		}
 		// Exclude transactions with invalid signatures as soon as
 		// possible and cache senders in transactions before
@@ -1281,14 +1305,39 @@ func (pool *TxPool) setNextBlock(parent *types.Header) {
 	child := &types.Header{Number: new(big.Int).Add(parent.Number, common.Big1)}
 	child.SetExecutionFees(pool.chainconfig, parent)
 	pool.nextBlock, pool.nextBaseFee = child.Number, child.BaseFee
+	pool.headTime = pool.chainconfig.TimestampSeconds(parent.Time)
+
+	// A sponsored call can disable another account's key without changing
+	// its nonce. Recheck both queues on every new head, including reorgs.
+	if pool.chainconfig.IsSelfDelegation(child.Number) || pool.chainconfig.SetKeyBlock != nil {
+		for _, accounts := range []map[common.Address]*txList{pool.pending, pool.queue} {
+			for addr, list := range accounts {
+				standard := !pool.chainconfig.IsSelfDelegation(child.Number) || validSenderCode(pool.currentState.GetCode(addr), true)
+				if standard && pool.chainconfig.SetKeyBlock == nil {
+					continue
+				}
+				// Highest nonce first avoids demoting the rest of the list.
+				txs := list.Flatten()
+				for i := len(txs) - 1; i >= 0; i-- {
+					valid := standard
+					if auth, ok := txs[i].FrameAuthorization(); ok {
+						valid = checkFrameAuthority(pool.chainconfig, child.Number, pool.currentState, addr, auth, pool.headTime) == nil
+					}
+					if !valid {
+						pool.removeTx(txs[i].Hash(), true)
+					}
+				}
+			}
+		}
+	}
 
 	// A fork, changed base fee or EIP-7702 delegation can invalidate a
-	// pending price. Free the nonce so a correctly priced transaction can
+	// pending fee or gas limit. Free the nonce so a corrected transaction can
 	// replace it without the usual price bump. Range holds the lookup lock.
 	if pool.chainconfig.IsFixedTransfer(child.Number) {
 		var stale []common.Hash
 		pool.all.Range(func(hash common.Hash, tx *types.Transaction, _ bool) bool {
-			if pool.invalidTransferPrice(tx) {
+			if pool.fixedTransferError(tx) != nil {
 				if from, err := types.Sender(pool.signer, tx); err == nil && tx.Nonce() >= pool.currentState.GetNonce(from) {
 					stale = append(stale, hash)
 				}
