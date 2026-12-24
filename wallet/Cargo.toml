@@ -8,7 +8,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-lean_sphincs = { git = "https://github.com/leanEthereum/leanVM.git", rev = "9e2be15fa108cebd2b374f20e7e5955af6cacdbf" }
+lean_sphincs = { git = "https://github.com/leanEthereum/leanVM.git", rev = "5693a0f899bf77f02e59c567e88c8ac22302555a" }
 
 [profile.release]
 panic = "abort"

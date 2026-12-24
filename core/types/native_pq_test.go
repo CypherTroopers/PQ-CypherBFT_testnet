@@ -21,6 +21,19 @@ import (
 	leanpq "leanvm.org/go"
 )
 
+func TestNativePQLeanAddress(t *testing.T) {
+	// Public key from leanVM's python_key0_0 vector and its original Newchain address.
+	public := common.FromHex("0x529cbdd2840a00e2c6662c9365f797aa69ddbe4c7f877aed8f9e5be5331729f7810e6dc7bb4d4689")
+	want := common.HexToAddress("0xcfc2c68aa9fF2CF9422FC856b2f3902566C3d59F")
+	got, err := NativePQAddress(LeanSphincsTxType, public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("leanSPHINCS address changed: got %s, want %s", got.Hex(), want.Hex())
+	}
+}
+
 func TestNativePQEnvelopes(t *testing.T) {
 	ml, err := mldsa.GenerateKey(mldsa.MLDSA44())
 	if err != nil {
@@ -56,6 +69,19 @@ func TestNativePQEnvelopes(t *testing.T) {
 		{"SQIsign-p324-3", 0x4a, nil}, {"SQIsign-p664-17", 0x4b, nil},
 		{"ML-DSA-65", 0x4c, ml65}, {"ML-DSA-87", 0x4d, ml87},
 	}
+	// Reference envelopes use the original gas field so changing the price
+	// schedule cannot recursively change the measured wire size.
+	reference := NewTransaction(0, to, big.NewInt(params.Ether), params.TxGas, big.NewInt(params.TransferGasPrice), nil)
+	// The reference assumes two full-width ECDSA scalars. Shorter RLP
+	// encodings must never change the denominator.
+	ecdsa, err := reference.WithSignature(signer, append(bytes.Repeat([]byte{1}, 64), 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := ecdsa.MarshalBinary()
+	if err != nil || len(raw) != 112 || TransferGas(ecdsa.PQType()) != params.TxGas {
+		t.Fatalf("ECDSA reference size %d: %v", len(raw), err)
+	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.key == nil {
@@ -66,6 +92,15 @@ func TestNativePQEnvelopes(t *testing.T) {
 				defer k.Close()
 				tc.key = k
 			}
+			ref, err := SignNativePQTx(reference, chainID, tc.key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			signed, err := ref.MarshalBinary()
+			if err != nil || ref.PQType() != tc.kind || TransferGas(tc.kind) != (params.TxGas*uint64(len(signed))+111)/112 {
+				t.Fatalf("reference size %d, gas %d: %v", len(signed), TransferGas(tc.kind), err)
+			}
+			t.Logf("%d signed bytes, %d gas", len(signed), TransferGas(tc.kind))
 			tx, err := SignNativePQTx(NewTransaction(9, to, big.NewInt(27), 91234, big.NewInt(1e9), []byte{1, 2}), chainID, tc.key)
 			if err != nil {
 				t.Fatal(err)
@@ -240,6 +275,7 @@ func TestNativePQWalletInterop(t *testing.T) {
 			}
 			from, err := Sender(signer, &tx)
 			if err != nil || from != row.Address || from != rows[0].Address || tx.Type() != kind || tx.Nonce() != uint64(i) ||
+				i == 0 && tx.Gas() != TransferGas(kind) ||
 				tx.Value().Cmp(big.NewInt(123)) != 0 || tx.GasPrice().Cmp(big.NewInt(1e9)) != 0 {
 				t.Fatalf("%#x transaction %d: %v", kind, i, err)
 			}
@@ -249,6 +285,83 @@ func TestNativePQWalletInterop(t *testing.T) {
 				!bytes.Equal(tx.Data(), common.FromHex(data[i])) {
 				t.Fatalf("%#x transaction %d destination or calldata mismatch", kind, i)
 			}
+		}
+	}
+}
+
+// Proof bytes are excluded from the frame ID. Validate them even after a
+// different instance of the same transaction has already passed Sender.
+func TestNativePQSetKeyProofs(t *testing.T) {
+	dir := os.Getenv("BFT_WALLET_VECTORS")
+	if dir == "" {
+		t.Skip("run make test-pq for wallet interoperability")
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "set-key-68.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sample struct {
+		Vectors []struct {
+			Raw hexutil.Bytes
+		}
+	}
+	if err := json.Unmarshal(b, &sample); err != nil || len(sample.Vectors) != 3 {
+		t.Fatal("invalid wallet vectors", err)
+	}
+	signer := NewEIP155Signer(big.NewInt(params.NewchainID))
+	for i, v := range sample.Vectors {
+		var verified Transaction
+		if err := verified.UnmarshalBinary(v.Raw); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := verified.AsMessage(signer); err != nil {
+			t.Fatal(err)
+		}
+		check := func(label string, sameID bool, change func(*framePayload)) {
+			t.Helper()
+			var body framePayload
+			if err := rlp.DecodeBytes(v.Raw[1:], &body); err != nil {
+				t.Fatal(err)
+			}
+			change(&body)
+			raw, err := body.encode()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var other Transaction
+			if err := other.UnmarshalBinary(raw); err != nil {
+				if sameID {
+					t.Fatal(label, "proof should be checked when verifying the sender", err)
+				}
+				return
+			}
+			if (other.Hash() == verified.Hash()) != sameID {
+				t.Fatal(label, "unexpected commitment")
+			}
+			if _, err := other.AsMessage(signer); err == nil {
+				t.Fatal(label, "accepted modified frame", i)
+			}
+		}
+		for j := 0; j < len(verified.frame.body.Frames)-2; j++ {
+			check("signature", true, func(p *framePayload) {
+				d := p.Frames[j].Data
+				d[len(d)-1] ^= 1
+			})
+		}
+		check("nonce", false, func(p *framePayload) { p.Nonce++ })
+		check("chain", false, func(p *framePayload) { p.ChainID++ })
+		check("sender", false, func(p *framePayload) { p.Sender[0] ^= 1 })
+		check("proof length", false, func(p *framePayload) { p.Frames[0].Data = p.Frames[0].Data[:1] })
+		check("fee", false, func(p *framePayload) {
+			p.Fees[0].Lsh(p.Fees[0], 1)
+			p.Fees[1].Lsh(p.Fees[1], 1)
+		})
+		if i == 0 {
+			check("deadline", false, func(p *framePayload) { p.Frames[0].Data[41] ^= 1 })
+			check("key", false, func(p *framePayload) { p.Frames[3].Data[21] ^= 1 })
+		} else {
+			check("recipient", false, func(p *framePayload) { p.Frames[2].Target[0] ^= 1 })
+			check("value", false, func(p *framePayload) { p.Frames[2].Value.Add(p.Frames[2].Value, common.Big1) })
 		}
 	}
 }

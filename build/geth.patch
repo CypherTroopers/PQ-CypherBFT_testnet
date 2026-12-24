@@ -26,3 +26,12 @@
 @@ -145 +145 @@
 -	wd := &webtransport.Dialer{
 +	wd := &webtransport.Transport{
+--- a/core/state_transition.go
++++ b/core/state_transition.go
+@@ -276,0 +277 @@
++	NewchainTransferGas   uint64 // Optional intrinsic gas floor for a verified plain transfer.
+@@ -750,0 +752,4 @@
++	if msg.NewchainTransferGas > msg.GasLimit {
++		return nil, ErrIntrinsicGas
++	}
++	intrinsicGas = max(intrinsicGas, msg.NewchainTransferGas)

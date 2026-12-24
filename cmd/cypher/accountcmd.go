@@ -547,7 +547,7 @@ func prepareNativePQ(ctx context.Context, client *rpc.Client, from common.Addres
 	if err := client.CallContext(ctx, &nonce, "eth_getTransactionCount", from, "pending"); err != nil {
 		return nil, err
 	}
-	call := map[string]any{"from": from, "to": to, "value": (*hexutil.Big)(value), "gasPrice": (*hexutil.Big)(price), "data": hexutil.Bytes(data)}
+	call := map[string]any{"pqType": hexutil.Uint64(types.NativePQTxType), "from": from, "to": to, "value": (*hexutil.Big)(value), "gasPrice": (*hexutil.Big)(price), "data": hexutil.Bytes(data)}
 	if err := client.CallContext(ctx, &gas, "eth_estimateGas", call); err != nil {
 		return nil, err
 	}

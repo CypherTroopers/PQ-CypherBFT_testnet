@@ -909,6 +909,7 @@ func (s *PublicBlockChainAPI) GetStorageAt(ctx context.Context, address common.A
 
 // CallArgs represents the arguments for a call.
 type CallArgs struct {
+	PQType               *hexutil.Uint64            `json:"pqType,omitempty"`
 	Input                *hexutil.Bytes             `json:"input"`
 	AccessList           *eth.AccessList            `json:"accessList,omitempty"`
 	MaxFeePerGas         *hexutil.Big               `json:"maxFeePerGas,omitempty"`
@@ -1331,6 +1332,10 @@ func RPCMarshalHeader(head *types.Header, cfg *params.ChainConfig) map[string]in
 	if cfg != nil && cfg.TxTimeMillis {
 		fields["timestampMs"] = hexutil.Uint64(head.Time)
 	}
+	if cfg.IsSetKey(head.Number) {
+		fields["setKeyProfile"] = types.SetKeyProfile
+		fields["metaMaskSetKey"] = cfg.IsMetaMaskSetKey(head.Number)
+	}
 	if head.BaseFee != nil {
 		fields["baseFeePerGas"] = (*hexutil.Big)(head.BaseFee)
 	}
@@ -1472,6 +1477,9 @@ type RPCTransaction struct {
 	S                *hexutil.Big    `json:"s"`
 	PQPublicKey      hexutil.Bytes   `json:"pqPublicKey,omitempty"`
 	PQSignature      hexutil.Bytes   `json:"pqSignature,omitempty"`
+	FrameRaw         hexutil.Bytes   `json:"frameRaw,omitempty"`
+	PQType           hexutil.Uint64  `json:"pqType,omitempty"`
+	SetKey           bool            `json:"setKey,omitempty"`
 }
 
 // newRPCTransaction returns a transaction that will serialize to the RPC
@@ -1498,7 +1506,13 @@ func newRPCTransaction(tx *types.Transaction, blockHash common.Hash, blockNumber
 		R:        (*hexutil.Big)(r),
 		S:        (*hexutil.Big)(s),
 	}
-	if types.IsNativePQType(tx.Type()) {
+	if auth, ok := tx.FrameAuthorization(); ok {
+		result.Type = hexutil.Uint64(tx.Type())
+		result.ChainID = (*hexutil.Big)(tx.ChainId())
+		result.FrameRaw, _ = tx.MarshalBinary()
+		result.PQType, result.SetKey = hexutil.Uint64(tx.FrameScheme()), auth.ChangesKey()
+		result.V, result.R, result.S = nil, nil, nil
+	} else if types.IsNativePQType(tx.Type()) {
 		result.Type = hexutil.Uint64(tx.Type())
 		result.ChainID = (*hexutil.Big)(tx.ChainId())
 		result.PQPublicKey, result.PQSignature = tx.NativePQSignature()
@@ -1965,6 +1979,9 @@ func (args *SendTxArgs) toTransaction() *types.Transaction {
 
 // SubmitTransaction is a helper function that submits tx to txPool and logs a message.
 func SubmitTransaction(ctx context.Context, b Backend, tx *types.Transaction, sync bool) (common.Hash, error) {
+	if auth, ok := tx.FrameAuthorization(); ok && !auth.Enabled(b.ChainConfig(), new(big.Int).Add(b.CurrentBlock().Number(), common.Big1)) {
+		return common.Hash{}, ethcore.ErrTxTypeNotSupported
+	}
 	log.Info("SubmitTransaction", "tx chainid", tx.ChainId(), "tx ", tx.V())
 	// If the transaction fee cap is already specified, ensure the
 	// fee of the given transaction is _reasonable_.
@@ -2553,9 +2570,11 @@ func (args *SendTxArgs) feeCap() *big.Int {
 
 type callMessage struct {
 	types.Message
-	opts ethcore.Message
+	pqType byte
+	opts   ethcore.Message
 }
 
+func (m callMessage) PQType() byte                  { return m.pqType }
 func (m callMessage) CallOptions() *ethcore.Message { return &m.opts }
 
 // ExecutionMessage applies the same call defaults, gas cap and fork checks to
@@ -2565,6 +2584,14 @@ func (a *CallArgs) ExecutionMessage(cap uint64, h *types.Header, c *params.Chain
 		return nil, errors.New("data and input differ")
 	}
 	msg := callMessage{Message: a.ToMessage(cap)}
+	// Simulations cannot recover a signature type from a 20-byte sender.
+	// Signed transactions always take the scheme from their verified envelope.
+	if a.PQType != nil {
+		if *a.PQType > 255 || !types.IsNativePQType(byte(*a.PQType)) || !c.IsNativePQ(h.Number) {
+			return nil, ethcore.ErrTxTypeNotSupported
+		}
+		msg.pqType = byte(*a.PQType)
+	}
 	if a.AccessList != nil {
 		if !c.IsBerlin(h.Number) {
 			return nil, ethcore.ErrTxTypeNotSupported
@@ -2612,7 +2639,7 @@ func (s *PublicEthereumAPI) Config(ctx context.Context) (map[string]interface{},
 		return nil, errors.New("missing genesis")
 	}
 	head := s.b.CurrentBlock().Number()
-	heights := []*big.Int{new(big.Int), c.IstanbulBlock, c.EIP2565Block, c.FixedTransferBlock, c.BerlinBlock, c.LondonBlock, c.ShanghaiBlock, c.CancunBlock, c.PragueBlock, c.OsakaBlock, c.BPO1Block, c.BPO2Block, c.SelfDelegationBlock, c.AmsterdamBlock}
+	heights := []*big.Int{new(big.Int), c.IstanbulBlock, c.EIP2565Block, c.FixedTransferBlock, c.BerlinBlock, c.LondonBlock, c.ShanghaiBlock, c.CancunBlock, c.PragueBlock, c.OsakaBlock, c.BPO1Block, c.BPO2Block, c.SelfDelegationBlock, c.SetKeyBlock, c.MetaMaskSetKeyBlock, c.AmsterdamBlock}
 	var current, next, last *big.Int
 	for _, n := range heights {
 		if n == nil {

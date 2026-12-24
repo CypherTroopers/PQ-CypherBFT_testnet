@@ -4,7 +4,7 @@ set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
 module=github.com/ethereum/go-ethereum
 version=v1.17.12
-dest=build/cache/geth-$version
+dest=build/cache/geth-$version-pqfees1
 mkdir -p build/cache
 exec 9<build/cache
 flock 9

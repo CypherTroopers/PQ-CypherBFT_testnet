@@ -45,6 +45,11 @@ func traceCallClient(t *testing.T) (*rpc.Client, *Ethereum) {
 
 func traceCallClientAt(t *testing.T, selfDelegation *big.Int) (*rpc.Client, *Ethereum) {
 	t.Helper()
+	return traceCallClientWithForks(t, selfDelegation, nil, nil)
+}
+
+func traceCallClientWithForks(t *testing.T, selfDelegation, setKey, metaMask *big.Int) (*rpc.Client, *Ethereum) {
+	t.Helper()
 	data, err := os.ReadFile("../genesis.json")
 	if err != nil {
 		t.Fatal(err)
@@ -63,6 +68,8 @@ func traceCallClientAt(t *testing.T, selfDelegation *big.Int) (*rpc.Client, *Eth
 		tx.Config.SelfDelegationBlock = selfDelegation
 		key.Config.SelfDelegationBlock = selfDelegation
 	}
+	tx.Config.SetKeyBlock, key.Config.SetKeyBlock = setKey, setKey
+	tx.Config.MetaMaskSetKeyBlock, key.Config.MetaMaskSetKeyBlock = metaMask, metaMask
 	db := rawdb.NewMemoryDatabase()
 	t.Cleanup(func() { db.Close() })
 	t.Cleanup(func() { bftview.SetCommitteeConfig(nil, nil, nil) })
@@ -897,7 +904,9 @@ func TestEIP7851BlockAndPool(t *testing.T) {
 	account := crypto.PubkeyToAddress(owner.PublicKey)
 	impl, target := common.HexToAddress("0x19001"), common.HexToAddress("0x19002")
 	fee := big.NewInt(params.TransferGasPrice)
-	payment, err := types.SignNativePQTx(types.NewTransaction(0, account, big.NewInt(42), 90000, fee, nil), cfg.ChainID, pq)
+	// The pool sees an ordinary account at the parent. At execution time
+	// the preceding transactions have installed a payable delegation.
+	payment, err := types.SignNativePQTx(types.NewTransaction(0, account, big.NewInt(42), types.TransferGas(types.NativePQTxType), fee, nil), cfg.ChainID, pq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -979,6 +988,9 @@ func TestEIP7851BlockAndPool(t *testing.T) {
 			t.Fatalf("delegation changed after transaction %d", i)
 		}
 	}
+	if receipts[2].GasUsed >= 90000 {
+		t.Fatal("delegated contract was charged a flat transfer fee")
+	}
 	if st.GetBalance(account).Cmp(big.NewInt(params.Ether+42)) != 0 ||
 		st.GetState(account, common.Hash{}) != common.BigToHash(big.NewInt(42)) ||
 		st.GetState(target, common.Hash{}) != (common.Hash{}) {
@@ -1000,6 +1012,15 @@ func TestEIP7851BlockAndPool(t *testing.T) {
 		t.Fatalf("block replay failed: %v", err)
 	}
 	e.txPool.ResetHead(h)
+	// Once the delegation is canonical, normal contract gas is enough
+	// even at admission. Rollback must evict the now-underfunded payment.
+	nextPayment, err := types.SignNativePQTx(types.NewTransaction(1, account, big.NewInt(42), 90000, fee, nil), cfg.ChainID, pq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.txPool.AddLocal(nextPayment); err != nil {
+		t.Fatal("delegated contract admission", err)
+	}
 	for _, tx := range old {
 		if e.txPool.Has(tx.Hash()) {
 			t.Fatalf("disabled sender nonce %d survived pool reset", tx.Nonce())
@@ -1009,6 +1030,9 @@ func TestEIP7851BlockAndPool(t *testing.T) {
 		t.Fatal("pool accepted old key", err)
 	}
 	e.txPool.ResetHead(parent.Header())
+	if e.txPool.Has(nextPayment.Hash()) {
+		t.Fatal("stale contract gas limit survived the return to a plain account")
+	}
 	if err := e.txPool.AddLocal(old[0]); err != nil {
 		t.Fatal("original state did not restore sender eligibility", err)
 	}

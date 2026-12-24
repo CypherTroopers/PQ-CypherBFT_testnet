@@ -141,6 +141,19 @@ func (e *GenesisMismatchError) Error() string {
 	return fmt.Sprintf("database contains incompatible genesis (have %x, new %x)", e.Stored, e.New)
 }
 
+// Initial EIP-712 approvals are bound to this exact transaction genesis.
+func checkSetKeyGenesis(cfg *params.ChainConfig, hash common.Hash) error {
+	if cfg.MetaMaskSetKeyBlock != nil && hash != params.MainnetGenesisHash {
+		return errors.New("MetaMask Set-key requires the Newchain testnet genesis")
+	}
+	return nil
+}
+
+func sameSetKeySchedule(tx, key *params.ChainConfig) bool {
+	equal := func(a, b *big.Int) bool { return a == b || (a != nil && b != nil && a.Cmp(b) == 0) }
+	return equal(tx.SetKeyBlock, key.SetKeyBlock) && equal(tx.MetaMaskSetKeyBlock, key.MetaMaskSetKeyBlock)
+}
+
 // SetupGenesisBlocks resolves the consensus rules before committing the key
 // genesis. The key header alone cannot identify Newchain: the transaction
 // genesis hash and chain ID must both match the built-in configuration.
@@ -153,6 +166,12 @@ func SetupGenesisBlocks(db ethdb.Database, key *GenesisKey, tx *Genesis) (*param
 		cfg := tx.configOrDefault(hash)
 		if a, b := tx.Config.SelfDelegationBlock, key.Config.SelfDelegationBlock; (a == nil) != (b == nil) || (a != nil && a.Cmp(b) != 0) {
 			return nil, hash, errors.New("inconsistent key and transaction self-delegation heights")
+		}
+		if !sameSetKeySchedule(tx.Config, key.Config) {
+			return nil, hash, errors.New("inconsistent key and transaction Set-key heights")
+		}
+		if err := checkSetKeyGenesis(cfg, hash); err != nil {
+			return nil, hash, err
 		}
 		if cfg.TxTimeMillis != tx.Config.TxTimeMillis || cfg.TxTimeMillis != key.Config.TxTimeMillis ||
 			(cfg.TxTimeMillis && tx.Timestamp != key.Time) {
@@ -225,6 +244,9 @@ func SetupGenesisBlocks(db ethdb.Database, key *GenesisKey, tx *Genesis) (*param
 		return nil, common.Hash{}, fmt.Errorf("key genesis: %w", err)
 	}
 	cfg, hash, err := SetupGenesisBlock(db, tx)
+	if err == nil && !sameSetKeySchedule(cfg, kcfg) {
+		return nil, hash, errors.New("inconsistent stored Set-key heights")
+	}
 	if err == nil && cfg.TxTimeMillis != kcfg.TxTimeMillis {
 		return nil, hash, errors.New("inconsistent stored genesis timestamp units")
 	}
@@ -292,9 +314,14 @@ func SetupGenesisBlock(db ethdb.Database, genesis *Genesis) (*params.ChainConfig
 		if known && storedcfg.ChainID != nil && storedcfg.ChainID.Cmp(newcfg.ChainID) == 0 {
 			newcfg.GenCommittee = storedcfg.GenCommittee
 			newcfg.TransactionSizeLimit = storedcfg.TransactionSizeLimit
+			newcfg.SetKeyBlock = storedcfg.SetKeyBlock
+			newcfg.MetaMaskSetKeyBlock = storedcfg.MetaMaskSetKeyBlock
 		} else {
 			newcfg = storedcfg
 		}
+	}
+	if err := checkSetKeyGenesis(newcfg, stored); err != nil {
+		return newcfg, stored, err
 	}
 	if err := newcfg.CheckConfigForkOrder(); err != nil {
 		return newcfg, common.Hash{}, err
@@ -363,6 +390,10 @@ func (g *Genesis) configOrDefault(ghash common.Hash) *params.ChainConfig {
 			}
 			cfg.GenCommittee = g.Config.GenCommittee
 			cfg.TransactionSizeLimit = g.Config.TransactionSizeLimit
+			// This local test fork is enabled explicitly at init and persisted
+			// across restarts. Never infer it from the historical genesis hash.
+			cfg.SetKeyBlock = g.Config.SetKeyBlock
+			cfg.MetaMaskSetKeyBlock = g.Config.MetaMaskSetKeyBlock
 		}
 		return &cfg
 	case g != nil:
@@ -440,6 +471,9 @@ func (g *Genesis) Commit(db ethdb.Database) (*types.Block, error) {
 	config := g.configOrDefault(block.Hash())
 	if config == nil {
 		config = params.AllEthashProtocolChanges
+	}
+	if err := checkSetKeyGenesis(config, block.Hash()); err != nil {
+		return nil, err
 	}
 	if err := config.CheckConfigForkOrder(); err != nil {
 		return nil, err

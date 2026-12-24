@@ -165,7 +165,7 @@ func (r *Receipt) DecodeRLP(s *rlp.Stream) error {
 		if err != nil {
 			return err
 		}
-		if len(raw) < 2 || raw[0] == 0 || (raw[0] > 4 && !IsNativePQType(raw[0])) {
+		if len(raw) < 2 || raw[0] == 0 || (raw[0] > 4 && raw[0] != FrameTxType && !IsNativePQType(raw[0])) {
 			return errors.New("invalid typed receipt")
 		}
 		r.Type = raw[0]
@@ -254,7 +254,7 @@ func (r *ReceiptForStorage) DecodeRLP(s *rlp.Stream) error {
 		if err != nil {
 			return err
 		}
-		if len(raw) < 2 || raw[0] == 0 || (raw[0] > 4 && !IsNativePQType(raw[0])) {
+		if len(raw) < 2 || raw[0] == 0 || (raw[0] > 4 && raw[0] != FrameTxType && !IsNativePQType(raw[0])) {
 			return errors.New("invalid stored receipt envelope")
 		}
 		r.Type = raw[0]

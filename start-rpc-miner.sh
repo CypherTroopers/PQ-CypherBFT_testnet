@@ -15,8 +15,8 @@ const http = require('node:http');
 const {setTimeout: delay} = require('node:timers/promises');
 
 const publicIP = '0.0.0.0';
-const genesisHash = '0x81051e5e7405480011901e5eb276123c9122bbc4d6b8f3ffcb8b939e906ae2b7';
-const keyGenesisHash = '0x380168395733cd8f00e58a9b1b326a85e4bad8289b0aeb0e8b0b15747585675c';
+const genesisHash = '0x613c886ec189c03407dcbf9a6c86b08a288ccf94f65b39569ff34149e14d95cd';
+const keyGenesisHash = '0x258d363424102870caef696ebffcefe821a32914af533c2df84de6f0e58ad06b';
 const publicPort = 8000;
 const hosts = new Set([process.argv[3] + ':8000', '127.0.0.1:8000', 'localhost:8000', 'localhost']);
 const maxInput = 1024 * 1024;

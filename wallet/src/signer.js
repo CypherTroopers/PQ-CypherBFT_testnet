@@ -2,35 +2,43 @@
 // portable private key. Expanded signing keys never leave this worker.
 import { ml_dsa44, ml_dsa65, ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import { slh_dsa_sha2_128s } from '@noble/post-quantum/slh-dsa.js';
-import { getBytes, hexlify, keccak256, toUtf8Bytes } from 'ethers';
+import { getAddress, getBytes, hexlify, isHexString, keccak256, toUtf8Bytes, ZeroAddress } from 'ethers';
 import leanWasm from 'lean-wallet.wasm';
 import oqsWasm from 'oqs-wallet.wasm';
 import { addressFor, CHAIN, envelope, GENESIS, SCHEMES, schemeFor } from './protocol.js';
+import { keyBinding, signFrame } from './set-key.js';
 
 const FORMAT = 'cph-pq-testnet-v1';
+const BOUND_FORMAT = 'bft-pq-set-key-v1';
 const ITERATIONS = 600000;
 const random = n => crypto.getRandomValues(new Uint8Array(n));
-const aad = (scheme, address) => toUtf8Bytes([FORMAT, CHAIN, GENESIS, scheme.type, address].join('|'));
+function aad({ type, address, binding }) {
+  const fields = [binding ? BOUND_FORMAT : FORMAT, CHAIN, GENESIS, type, address];
+  if (binding) fields.push(binding);
+  return toUtf8Bytes(fields.join('|'));
+}
 
 // V1 carries the original seed, not a library-specific expanded secret key.
 // The checksum detects copying errors, including a change of signature scheme.
-function privateKeyText(scheme, seed) {
-  const body = 'BFT-' + scheme.keyTag + '-V1-' + hexlify(seed).slice(2);
+function privateKeyText(scheme, seed, owner) {
+  const tag = owner ? 'SK1-' + owner.slice(2).toLowerCase() : 'V1';
+  const body = 'BFT-' + scheme.keyTag + '-' + tag + '-' + hexlify(seed).slice(2);
   return body + '-' + keccak256(toUtf8Bytes(body)).slice(2, 10);
 }
 
 function parsePrivateKey(text) {
-  if (typeof text !== 'string' || text.length > 160) throw Error();
+  if (typeof text !== 'string' || text.length > 200) throw Error();
   const value = text.trim();
-  const match = /^BFT-([A-Z0-9]+)-V1-([0-9a-f]+)-[0-9a-f]{8}$/.exec(value);
+  const match = /^BFT-([A-Z0-9]+)-(?:V1|SK1-([0-9a-f]{40}))-([0-9a-f]+)-[0-9a-f]{8}$/.exec(value);
   const scheme = match && SCHEMES.find(item => item.keyTag === match[1]);
-  if (!scheme || match[2].length !== scheme.seed * 2) throw Error();
-  const seed = getBytes('0x' + match[2]);
-  if (privateKeyText(scheme, seed) !== value) {
+  if (!scheme || match[3].length !== scheme.seed * 2) throw Error();
+  const owner = match[2] && getAddress('0x' + match[2]);
+  const seed = getBytes('0x' + match[3]);
+  if (privateKeyText(scheme, seed, owner) !== value) {
     seed.fill(0);
     throw Error();
   }
-  return { scheme, seed };
+  return { scheme, seed, owner };
 }
 
 async function passwordKey(password, salt) {
@@ -43,24 +51,25 @@ async function passwordKey(password, salt) {
   } finally { bytes.fill(0); }
 }
 
-async function seal(seed, scheme, address, key) {
+async function seal(seed, descriptor, key) {
   const iv = random(12);
   const encrypted = await crypto.subtle.encrypt({
-    name: 'AES-GCM', iv, additionalData: aad(scheme, address),
+    name: 'AES-GCM', iv, additionalData: aad(descriptor),
   }, key, seed);
   return { iv: hexlify(iv), encrypted: hexlify(new Uint8Array(encrypted)) };
 }
 
-async function encrypt(seed, scheme, address, password) {
+async function encrypt(seed, descriptor, password) {
   const salt = random(16);
   const key = await passwordKey(password, salt);
-  return { format: FORMAT, chainId: CHAIN, genesis: GENESIS, type: scheme.type, address,
+  return { format: descriptor.binding ? BOUND_FORMAT : FORMAT, chainId: CHAIN, genesis: GENESIS, ...descriptor,
     kdf: 'PBKDF2-SHA256', iterations: ITERATIONS, cipher: 'AES-256-GCM',
-    salt: hexlify(salt), ...await seal(seed, scheme, address, key) };
+    salt: hexlify(salt), ...await seal(seed, descriptor, key) };
 }
 
 async function decrypt(file, scheme, password, session) {
   if (file.type !== scheme.type || typeof file.address !== 'string' || file.address.length !== 42) throw Error();
+  if (file.binding !== undefined && !isHexString(file.binding, 64)) throw Error();
   const iv = getBytes((session || file).iv);
   const encrypted = getBytes((session || file).encrypted);
   if (iv.length !== 12 || encrypted.length !== scheme.seed + 16) throw Error();
@@ -69,14 +78,14 @@ async function decrypt(file, scheme, password, session) {
     if (file.format !== undefined || session.key.extractable) throw Error();
     key = session.key;
   } else {
-    if (file.format !== FORMAT || file.chainId !== CHAIN || file.genesis !== GENESIS ||
+    if (file.format !== (file.binding ? BOUND_FORMAT : FORMAT) || file.chainId !== CHAIN || file.genesis !== GENESIS ||
         file.kdf !== 'PBKDF2-SHA256' || file.iterations !== ITERATIONS || file.cipher !== 'AES-256-GCM') throw Error();
     const salt = getBytes(file.salt);
     if (salt.length !== 16) throw Error();
     key = await passwordKey(password, salt);
   }
   return new Uint8Array(await crypto.subtle.decrypt({
-    name: 'AES-GCM', iv, additionalData: aad(scheme, file.address),
+    name: 'AES-GCM', iv, additionalData: aad(file),
   }, key, encrypted));
 }
 
@@ -95,6 +104,12 @@ async function lean(seed) {
     sign(digest) {
       view(32, 8).set(toUtf8Bytes('CPHPQT01'));
       view(40, 32).set(digest);
+      if (!run(ptr, true)) throw Error();
+      return view(112, 6772).slice();
+    },
+    signWide(digest) {
+      if (digest.length !== 40) throw Error();
+      view(32, 40).set(digest);
       if (!run(ptr, true)) throw Error();
       return view(112, 6772).slice();
     },
@@ -172,30 +187,48 @@ async function expand(scheme, seed) {
   };
 }
 
-async function perform({ action, password, type, file, tx, privateKey, session }) {
-  if (!['create', 'restore', 'sign', 'import', 'reveal', 'backup'].includes(action)) throw Error();
-  let scheme, seed, key;
+async function perform({ action, password, type, file, tx, privateKey, session, account }) {
+  if (!['create', 'createSetKey', 'restore', 'sign', 'register', 'import', 'reveal', 'backup'].includes(action)) throw Error();
+  let scheme, seed, key, owner;
   try {
     if (action === 'import') {
-      ({ scheme, seed } = parsePrivateKey(privateKey));
+      ({ scheme, seed, owner } = parsePrivateKey(privateKey));
     } else {
       scheme = schemeFor(type);
-      seed = action === 'create' ? random(scheme.seed) : await decrypt(file, scheme, password, session);
+      if (action === 'createSetKey') owner = getAddress(account);
+      if (action === 'create' || action === 'createSetKey') {
+        seed = random(scheme.seed);
+      } else {
+        seed = await decrypt(file, scheme, password, session);
+        if (file.binding) owner = getAddress(file.address);
+      }
     }
+    if (owner === ZeroAddress) throw Error();
     key = await expand(scheme, seed);
-    const address = addressFor(scheme, key.publicKey);
-    if (action === 'create') return { file: await encrypt(seed, scheme, address, password) };
+    const address = owner || addressFor(scheme, key.publicKey);
+    const descriptor = { type: scheme.type, address };
+    if (owner) descriptor.binding = keyBinding(scheme, key.publicKey);
+    if (action === 'create' || action === 'createSetKey') return { file: await encrypt(seed, descriptor, password) };
     if (action === 'import') {
       // The encrypted session and its non-exportable key live only in this tab.
       // They are separate from the public descriptor and any downloadable file.
       const wrappingKey = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
-      return { file: { type: scheme.type, address },
-        session: { key: wrappingKey, ...await seal(seed, scheme, address, wrappingKey) } };
+      return { file: descriptor, session: { key: wrappingKey, ...await seal(seed, descriptor, wrappingKey) } };
     }
-    if (address !== file.address) throw Error();
+    if (address !== file.address || descriptor.binding !== file.binding) throw Error();
+    // An open private-key session may sign, but it does not authorize
+    // another export or a password change on an unattended device.
+    if (session && (action === 'reveal' || action === 'backup')) {
+      if (typeof privateKey !== 'string' || privateKey.length > 200 ||
+          privateKey.trim() !== privateKeyText(scheme, seed, owner)) throw Error();
+    }
     if (action === 'restore') return { address };
-    if (action === 'reveal') return { privateKey: privateKeyText(scheme, seed) };
-    if (action === 'backup' && session) return { file: await encrypt(seed, scheme, address, password) };
+    if (action === 'reveal') return { privateKey: privateKeyText(scheme, seed, owner) };
+    if (action === 'backup' && session) return { file: await encrypt(seed, descriptor, password) };
+    if (owner && (action === 'sign' || action === 'register')) {
+      if (tx.from !== owner) throw Error();
+      return signFrame(scheme, tx, key, action === 'register');
+    }
     if (action !== 'sign') throw Error();
     const request = envelope(scheme, tx, key.publicKey);
     return request.finish(key.sign(request.digest));
@@ -207,7 +240,10 @@ async function perform({ action, password, type, file, tx, privateKey, session }
 
 self.onmessage = async ({ data }) => {
   try {
-    const result = await perform(data);
+    const operation = perform(data);
+    data.privateKey = data.password = '';
+    data.session = undefined;
+    const result = await operation;
     self.postMessage({ result });
   } catch {
     // Never stringify cryptographic exceptions or user input.

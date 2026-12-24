@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
@@ -49,7 +50,7 @@ func TestMainnetEVMUpgradeConfig(t *testing.T) {
 	if len(key.Config.GenCommittee) != 7 {
 		t.Fatal("expected 7 founding PQ wallets")
 	}
-	if g.Timestamp != 1797912488738 || key.Time != g.Timestamp || !g.Config.TxTimeMillis || !key.Config.TxTimeMillis {
+	if g.Timestamp != 1798066123421 || key.Time != g.Timestamp || !g.Config.TxTimeMillis || !key.Config.TxTimeMillis {
 		t.Fatalf("unexpected genesis timestamps: transaction %d, key %d", g.Timestamp, key.Time)
 	}
 	db := rawdb.NewMemoryDatabase()
@@ -71,9 +72,19 @@ func TestMainnetEVMUpgradeConfig(t *testing.T) {
 			}
 		}
 	}
+	if params.MainnetChainConfig.SetKeyBlock != nil || params.MainnetChainConfig.MetaMaskSetKeyBlock != nil {
+		t.Fatal("Set-key must be explicitly scheduled in genesis")
+	}
 	check(params.MainnetChainConfig)
-	check(g.Config)
-	check(key.Config)
+	checkEnabled := func(c *params.ChainConfig) {
+		t.Helper()
+		check(c)
+		if !c.IsMetaMaskSetKey(common.Big0) {
+			t.Fatal("testnet must enable both Set-key profiles at genesis")
+		}
+	}
+	checkEnabled(g.Config)
+	checkEnabled(key.Config)
 	for _, spec := range []*Genesis{&g, &g, nil} {
 		var keySpec *GenesisKey
 		if spec != nil {
@@ -83,15 +94,66 @@ func TestMainnetEVMUpgradeConfig(t *testing.T) {
 		if err != nil || hash != params.MainnetGenesisHash || params.IsCypheriumMainnet(cfg, hash) || params.TrustedCheckpoints[hash] != nil {
 			t.Fatalf("unexpected genesis %s, err %v", hash.Hex(), err)
 		}
-		check(cfg)
-		check(rawdb.ReadChainConfig(db, hash))
+		checkEnabled(cfg)
+		checkEnabled(rawdb.ReadChainConfig(db, hash))
 		kh := rawdb.ReadKeyBlockHash(db, 0)
 		initial := rawdb.ReadKeyBlock(db, kh, 0)
 		if kh != params.MainnetKeyGenesisHash || initial == nil || g.ExtraData != initial.CommitteeHash().Hex() {
 			t.Fatal("unexpected key genesis or committee commitment")
 		}
-		check(rawdb.ReadChainConfig(db, kh))
+		checkEnabled(rawdb.ReadChainConfig(db, kh))
 	}
+	t.Run("opt-in Set-key schedule", func(t *testing.T) {
+		other := rawdb.NewMemoryDatabase()
+		defer other.Close()
+		defer bftview.SetCommitteeConfig(db, nil, nil)
+		tx, kb := g, key
+		tc, kc := *tx.Config, *kb.Config
+		tx.Config, kb.Config = &tc, &kc
+		init := func(wantOK bool) {
+			t.Helper()
+			got, hash, err := SetupGenesisBlocks(other, &kb, &tx)
+			if (err == nil) != wantOK || wantOK && (hash != params.MainnetGenesisHash || !got.IsMetaMaskSetKey(common.Big0)) {
+				t.Fatalf("Set-key init, success expected %t: %v", wantOK, err)
+			}
+		}
+		tc.SetKeyBlock, kc.SetKeyBlock = nil, nil
+		tc.MetaMaskSetKeyBlock, kc.MetaMaskSetKeyBlock = new(big.Int), new(big.Int)
+		init(false) // no Set-key
+		tc.SetKeyBlock = new(big.Int)
+		init(false) // mismatched key and transaction schedules
+		kc.SetKeyBlock = new(big.Int)
+		tx.Nonce++
+		init(false) // wrong EIP-712 domain
+		tx.Nonce--
+		if rawdb.ReadKeyBlockHash(other, 0) != (common.Hash{}) || rawdb.ReadCanonicalHash(other, 0) != (common.Hash{}) {
+			t.Fatal("failed trial wrote headers")
+		}
+		init(true)
+		init(true)
+		cfg, hash, err := SetupGenesisBlocks(other, nil, nil)
+		if err != nil || hash != params.MainnetGenesisHash || !cfg.IsMetaMaskSetKey(common.Big0) {
+			t.Fatal("lost trial on restart", err)
+		}
+		tc.MetaMaskSetKeyBlock, kc.MetaMaskSetKeyBlock = nil, nil
+		init(false)
+		tc.SetKeyBlock, kc.SetKeyBlock = nil, nil
+		if _, _, err := SetupGenesisBlocks(other, &kb, &tx); err == nil {
+			t.Fatal("disabled live trial by re-init")
+		}
+		for _, h := range []common.Hash{params.MainnetGenesisHash, params.MainnetKeyGenesisHash} {
+			if !rawdb.ReadChainConfig(other, h).IsMetaMaskSetKey(common.Big0) {
+				t.Fatal("changed stored activation")
+			}
+		}
+		rawdb.WriteChainConfig(other, params.MainnetKeyGenesisHash, &kc)
+		if _, _, err := SetupGenesisBlocks(other, nil, nil); err == nil {
+			t.Fatal("reopened inconsistent schedules")
+		}
+		if _, _, err := SetupGenesisBlocks(db, &kb, &tx); err == nil {
+			t.Fatal("disabled Set-key on the configured testnet")
+		}
+	})
 	t.Run("self delegation schedule", func(t *testing.T) {
 		other := rawdb.NewMemoryDatabase()
 		defer other.Close()
@@ -698,10 +760,10 @@ func TestTypedExecution(t *testing.T) {
 			h.BlobGasUsed, h.ExcessBlobGas = new(uint64), new(uint64)
 		}
 		cfg := &isolated
-		if err := validateExecutionGas(cfg, h.Number, tx, nil); err != nil {
+		st := executionState(t)
+		if err := validateExecutionGas(cfg, h.Number, tx, st, cfg.TimestampSeconds(h.Time)); err != nil {
 			t.Fatal(err)
 		}
-		st := executionState(t)
 		st.AddBalance(from, big.NewInt(1e18))
 		if tx.Type() == eth.DynamicFeeTxType {
 			st.SetCode(common.Address(to), []byte{0}) // contract, not a fixed-price transfer
@@ -1258,6 +1320,63 @@ func TestExecutionTransferFeeAccounting(t *testing.T) {
 				t.Logf("type %d gas %d paid %v tip %v burn %v", tx.Type(), r.GasUsed, fee, tip, burn)
 			})
 		}
+	}
+}
+
+func TestNativePQTransferAccounting(t *testing.T) {
+	key, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := *params.MainnetChainConfig
+	cfg.FixedTransferBlock = big.NewInt(2)
+	cfg.SetKeyBlock = common.Big0
+	to := common.HexToAddress("0x21345")
+	const feeGas = 709875
+	price := big.NewInt(params.TransferGasPrice)
+	value := big.NewInt(params.Ether)
+	tx, err := types.SignNativePQTx(types.NewTransaction(0, to, value, feeGas+100, price, nil), cfg.ChainID, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	from, err := types.Sender(types.NewEIP155Signer(cfg.ChainID), tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		number int64
+		base   int64
+		code   []byte
+		gas    uint64
+	}{
+		{"before fixed fee", 1, 100, nil, params.TxGas},
+		{"normal", 2, 100, nil, feeGas},
+		{"migrated recipient", 2, 100, keyedCode, feeGas},
+		{"high base fee", 2, params.TransferGasPrice + 1, nil, feeGas},
+		{"empty contract call", 2, 100, []byte{0}, params.TxGas},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := executionState(t)
+			st.SetBalance(from, new(big.Int).Add(value, new(big.Int).Mul(price, new(big.Int).SetUint64(tx.Gas()))))
+			if tc.code != nil {
+				st.SetCode(to, tc.code)
+			}
+			st.Finalise(true)
+			h := executionHeader(tc.number)
+			h.BaseFee = big.NewInt(tc.base)
+			gp := new(GasPool).AddGas(h.GasLimit)
+			st.Prepare(tx.Hash(), common.Hash{}, 0)
+			r, err := ApplyTransaction(&cfg, nil, &h.Coinbase, gp, st, h, tx, &h.GasUsed, vm.Config{})
+			if err != nil || r.Status != 1 || r.GasUsed != tc.gas || h.GasUsed != tc.gas || gp.Gas() != h.GasLimit-tc.gas {
+				t.Fatalf("receipt or block gas mismatch: %d %v", h.GasUsed, err)
+			}
+			refund := new(big.Int).Mul(new(big.Int).SetUint64(tx.Gas()-tc.gas), price)
+			tip := new(big.Int).Mul(new(big.Int).SetUint64(tc.gas), big.NewInt(max(int64(params.TransferGasPrice)-tc.base, 0)))
+			if st.GetBalance(from).Cmp(refund) != 0 || st.GetBalance(to).Cmp(value) != 0 || st.GetBalance(h.Coinbase).Cmp(tip) != 0 {
+				t.Fatal("sender refund, recipient balance or validator tip mismatch")
+			}
+		})
 	}
 }
 

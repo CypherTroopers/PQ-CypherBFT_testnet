@@ -55,7 +55,7 @@ test-pq: pq-crypto pq-wallet
 	@set -e; dir=$$(mktemp -d); export BFT_WALLET_VECTORS="$$dir"; \
 		trap 'rm -f "$$dir"/*.json; rmdir "$$dir"' EXIT; \
 		node wallet/backup.test.mjs; \
-		GOFLAGS=-mod=readonly go test -count=1 -timeout 10m -run '^TestNativePQ' ./core/types ./eth
+		GOFLAGS=-mod=readonly go test -count=1 -timeout 10m -run '^TestNativePQ' ./core/types ./core ./eth
 
 bootnode:
 	$(GORUN) build/ci.go install ./cmd/bootnode

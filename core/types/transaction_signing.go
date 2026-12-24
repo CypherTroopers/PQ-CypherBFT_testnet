@@ -84,7 +84,7 @@ func MakeSignerRecover(config *params.ChainConfig, blockNumber, Vb *big.Int) Sig
 
 // SignTx signs the transaction using the given signer and private key
 func SignTx(tx *Transaction, s Signer, prv *ecdsa.PrivateKey) (*Transaction, error) {
-	if tx.pq != nil {
+	if tx.pq != nil || tx.frame != nil {
 		return nil, ErrInvalidNativePQ
 	}
 	h := s.Hash(tx)
@@ -156,6 +156,9 @@ func (s EIP155Signer) Equal(s2 Signer) bool {
 var big8 = big.NewInt(8)
 
 func (s EIP155Signer) Sender(tx *Transaction) (common.Address, error) {
+	if tx.frame != nil {
+		return tx.frame.sender(s.chainId)
+	}
 	if tx.pq != nil {
 		return tx.pq.sender(s.chainId)
 	}
@@ -198,6 +201,9 @@ func (s EIP155Signer) SignatureValues(tx *Transaction, sig []byte) (R, S, V *big
 // Hash returns the hash to be signed by the sender.
 // It does not uniquely identify the transaction.
 func (s EIP155Signer) Hash(tx *Transaction) common.Hash {
+	if tx.frame != nil {
+		return tx.Hash()
+	}
 	if tx.pq != nil {
 		return tx.pq.signingHash()
 	}
@@ -244,7 +250,7 @@ func (s FrontierSigner) Equal(s2 Signer) bool {
 // SignatureValues returns signature values. This signature
 // needs to be in the [R || S || V] format where V is 0 or 1.
 func (fs FrontierSigner) SignatureValues(tx *Transaction, sig []byte) (r, s, v *big.Int, err error) {
-	if tx.pq != nil {
+	if tx.pq != nil || tx.frame != nil {
 		return nil, nil, nil, ErrInvalidNativePQ
 	}
 	if len(sig) != crypto.SignatureLength {

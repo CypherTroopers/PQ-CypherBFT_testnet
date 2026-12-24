@@ -47,6 +47,7 @@ type Transaction struct {
 	// fields to legacy pool, wallet and transaction ordering code.
 	typed *eth.Transaction
 	pq    *nativePQEnvelope
+	frame *frameEnvelope
 	data  txdata    // Consensus contents of a transaction
 	time  time.Time // Time first seen locally (spam avoidance)
 
@@ -121,6 +122,9 @@ func newTransaction(nonce uint64, to *common.Address, amount *big.Int, gasLimit 
 
 // ChainId returns which chain id this transaction was signed for (if at all)
 func (tx *Transaction) ChainId() *big.Int {
+	if tx.frame != nil {
+		return new(big.Int).SetUint64(tx.frame.body.ChainID)
+	}
 	if tx.pq != nil {
 		return new(big.Int).SetUint64(tx.pq.ChainID)
 	}
@@ -132,7 +136,7 @@ func (tx *Transaction) ChainId() *big.Int {
 
 // Protected returns whether the transaction is protected from replay protection.
 func (tx *Transaction) Protected() bool {
-	if tx.pq != nil || tx.typed != nil {
+	if tx.pq != nil || tx.frame != nil || tx.typed != nil {
 		return true
 	}
 	return isProtectedV(tx.data.V)
@@ -149,8 +153,8 @@ func isProtectedV(V *big.Int) bool {
 
 // EncodeRLP implements rlp.Encoder
 func (tx *Transaction) EncodeRLP(w io.Writer) error {
-	if tx.pq != nil {
-		raw, err := tx.pq.encode()
+	if tx.pq != nil || tx.frame != nil {
+		raw, err := tx.MarshalBinary()
 		if err != nil {
 			return err
 		}
@@ -186,6 +190,9 @@ func (tx *Transaction) DecodeRLP(s *rlp.Stream) error {
 
 // MarshalJSON encodes the web3 RPC transaction format.
 func (tx *Transaction) MarshalJSON() ([]byte, error) {
+	if tx.frame != nil {
+		return json.Marshal(tx.frameJSON())
+	}
 	if tx.pq != nil {
 		return tx.marshalNativePQJSON()
 	}
@@ -205,6 +212,9 @@ func (tx *Transaction) UnmarshalJSON(input []byte) error {
 	}
 	if err := json.Unmarshal(input, &kind); err != nil {
 		return err
+	}
+	if kind.Type == hexutil.Uint64(FrameTxType) {
+		return tx.unmarshalFrameJSON(input)
 	}
 	if kind.Type <= 0x7f && IsNativePQType(byte(kind.Type)) {
 		return tx.unmarshalNativePQJSON(input)
@@ -240,10 +250,22 @@ func (tx *Transaction) UnmarshalJSON(input []byte) error {
 	return nil
 }
 
+// PQType returns the signing scheme of a native or migrated PQ sender.
+// Registration and key rotation have separate gas rules.
+func (tx *Transaction) PQType() byte {
+	if tx.pq != nil {
+		return tx.pq.kind
+	}
+	if tx.frame != nil && !tx.frame.auth.ChangesKey() {
+		return tx.frame.kind
+	}
+	return 0
+}
+
 // IsPlainTransferCandidate checks only signed fields. Whether the recipient
 // executes code depends on the active precompiles and the current state.
 func (tx *Transaction) IsPlainTransferCandidate() bool {
-	return tx.data.Recipient != nil && len(tx.data.Payload) == 0 && (tx.pq != nil || tx.Type() <= eth.DynamicFeeTxType) &&
+	return tx.data.Recipient != nil && len(tx.data.Payload) == 0 && (tx.pq != nil || tx.frame != nil || tx.Type() <= eth.DynamicFeeTxType) &&
 		(tx.typed == nil || len(tx.typed.AccessList()) == 0)
 }
 
@@ -271,9 +293,12 @@ func (tx *Transaction) To() *common.Address {
 	return &to
 }
 
-// Hash hashes the RLP encoding of tx.
-// It uniquely identifies the transaction.
+// Hash returns the transaction ID. For frames it commits to the claims and
+// proof lengths. The transaction trie also commits to the full proof bytes.
 func (tx *Transaction) Hash() common.Hash {
+	if tx.frame != nil {
+		return common.Hash(tx.frame.digest[:32])
+	}
 	if tx.typed != nil {
 		return common.Hash(tx.typed.Hash())
 	}
@@ -320,8 +345,15 @@ func (tx *Transaction) Size() common.StorageSize {
 //
 // XXX Rename message to something less arbitrary?
 func (tx *Transaction) AsMessage(s Signer) (Message, error) {
+	if tx.frame != nil {
+		// RPC sender hints may be used for display, never to execute a frame.
+		if _, ok := s.(EIP155Signer); !ok {
+			return Message{}, ErrInvalidChainId
+		}
+	}
 	msg := Message{
 		typed:      tx.typed,
+		pqType:     tx.PQType(),
 		nonce:      tx.data.AccountNonce,
 		gasLimit:   tx.data.GasLimit,
 		gasPrice:   new(big.Int).Set(tx.data.Price),
@@ -331,19 +363,26 @@ func (tx *Transaction) AsMessage(s Signer) (Message, error) {
 		checkNonce: true,
 	}
 
-	if tx.pq != nil {
+	if tx.pq != nil || tx.frame != nil {
 		// Message accessors expose pointers and slices. Never alias signed bytes.
 		msg.to, msg.amount, msg.data = tx.To(), tx.Value(), tx.Data()
 	}
 	var err error
 	msg.from, err = Sender(s, tx)
+	if tx.frame != nil {
+		if err != nil {
+			return Message{}, err
+		}
+		auth := tx.frame.auth
+		msg.frame = &auth
+	}
 	return msg, err
 }
 
 // WithSignature returns a new transaction with the given signature.
 // This signature needs to be in the [R || S || V] format where V is 0 or 1.
 func (tx *Transaction) WithSignature(signer Signer, sig []byte) (*Transaction, error) {
-	if tx.pq != nil {
+	if tx.pq != nil || tx.frame != nil {
 		return nil, ErrInvalidNativePQ
 	}
 	if tx.typed != nil {
@@ -531,7 +570,9 @@ func (t *TransactionsByPriceAndNonce) Pop() {
 //
 // NOTE: In a future PR this will be removed.
 type Message struct {
+	pqType     byte
 	typed      *eth.Transaction
+	frame      *FrameAuthorization
 	to         *common.Address
 	from       common.Address
 	nonce      uint64
@@ -555,6 +596,7 @@ func NewMessage(from common.Address, to *common.Address, nonce uint64, amount *b
 	}
 }
 
+func (m Message) PQType() byte         { return m.pqType }
 func (m Message) From() common.Address { return m.from }
 func (m Message) To() *common.Address  { return m.to }
 func (m Message) GasPrice() *big.Int   { return m.gasPrice }
@@ -564,10 +606,21 @@ func (m Message) Nonce() uint64        { return m.nonce }
 func (m Message) Data() []byte         { return m.data }
 func (m Message) CheckNonce() bool     { return m.checkNonce }
 
+// Only AsMessage on a signature-verified frame can populate this field.
+func (m Message) FrameAuthorization() (FrameAuthorization, bool) {
+	if m.frame == nil {
+		return FrameAuthorization{}, false
+	}
+	return *m.frame, true
+}
+
 // MarshalBinary is the signed transaction for RPC and trie derivation.
 // Cypherium transports validated blob data inside block bodies, but EIP-4844
 // excludes that data from the signed hash and transaction root.
 func (tx *Transaction) MarshalBinary() ([]byte, error) {
+	if tx.frame != nil {
+		return tx.frame.body.encode()
+	}
 	if tx.pq != nil {
 		return tx.pq.encode()
 	}
@@ -585,6 +638,9 @@ func (tx *Transaction) UnmarshalBinary(raw []byte) error {
 }
 
 func (tx *Transaction) decodeTyped(raw []byte) error {
+	if len(raw) >= 2 && raw[0] == FrameTxType {
+		return tx.decodeFrame(raw)
+	}
 	if len(raw) >= 2 && IsNativePQType(raw[0]) {
 		var p nativePQEnvelope
 		if err := rlp.DecodeBytes(raw[1:], &p); err != nil {
@@ -625,6 +681,9 @@ func (tx *Transaction) setTyped(t *eth.Transaction) error {
 }
 
 func (tx *Transaction) Type() byte {
+	if tx.frame != nil {
+		return FrameTxType
+	}
 	if tx.pq != nil {
 		return tx.pq.kind
 	}

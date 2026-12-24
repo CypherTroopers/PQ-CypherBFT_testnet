@@ -23,7 +23,7 @@ import (
 // The type selects exactly one verifier, address domain and wire format.
 const (
 	NativePQTxType      = 0x44 // ML-DSA-44
-	LeanSphincsTxType   = 0x45 // leanVM bindings v0.25.0
+	LeanSphincsTxType   = 0x45 // leanSPHINCS
 	SLHDSATxType        = 0x46 // SLH-DSA-SHA2-128s (FIPS 205)
 	Falcon512TxType     = 0x47 // Falcon-padded-512
 	Falcon1024TxType    = 0x48 // Falcon-padded-1024
@@ -49,6 +49,37 @@ var mlDSASchemes = map[byte]struct {
 func IsNativePQType(kind byte) bool {
 	pk, _ := nativePQSizes(kind)
 	return pk != 0
+}
+
+// TransferGas is the fixed gas used for a plain BFT transfer. The reference
+// is ceil(21000 * signedBytes / 112) for a 1 BFT transfer at 1 gwei,
+// nonce zero and a 21000 gas field. Pin the results independently of future
+// library versions, the actual amount, nonce, gas limit and Set-key framing.
+func TransferGas(kind byte) uint64 {
+	switch kind {
+	case NativePQTxType:
+		return 709875
+	case MLDSA65TxType:
+		return 996563
+	case MLDSA87TxType:
+		return 1363688
+	case SLHDSATxType:
+		return 1488750
+	case LeanSphincsTxType:
+		return 1287000
+	case Falcon512TxType:
+		return 303188
+	case Falcon1024TxType:
+		return 586313
+	case MAYO1TxType:
+		return 370125
+	case SQIsignLevel1TxType:
+		return 62813
+	case SQIsignLevel5TxType:
+		return 117750
+	default:
+		return params.TxGas
+	}
 }
 
 func nativePQSizes(kind byte) (publicKey, signature int) {
@@ -81,6 +112,7 @@ func NativePQAddress(kind byte, public []byte) (common.Address, error) {
 	case MLDSA65TxType, MLDSA87TxType:
 		domain = "Cypherium/EVM/native/address/" + mlDSASchemes[kind].domain
 	case LeanSphincsTxType:
+		// This address domain stays fixed across leanVM upgrades.
 		domain = "Cypherium/EVM/native/address/leanSPHINCS/0.25.0"
 	case SLHDSATxType:
 		domain = "Cypherium/EVM/native/address/SLH-DSA-SHA2-128s/v1"
@@ -160,8 +192,14 @@ func (p *nativePQEnvelope) sender(chainID *big.Int) (common.Address, error) {
 	if chainID == nil || !chainID.IsUint64() || chainID.Uint64() != p.ChainID {
 		return common.Address{}, ErrInvalidChainId
 	}
-	// setNativePQ checks canonical lengths before any conversion to arrays.
-	h := p.signingHash()
+	if !p.verify(p.signingHash()) {
+		return common.Address{}, ErrInvalidNativePQ
+	}
+	return NativePQAddress(p.kind, p.PublicKey)
+}
+
+// Both envelope decoders check lengths before conversion to fixed-size arrays.
+func (p *nativePQEnvelope) verify(h common.Hash) bool {
 	var valid bool
 	switch p.kind {
 	case NativePQTxType, MLDSA65TxType, MLDSA87TxType:
@@ -178,10 +216,7 @@ func (p *nativePQEnvelope) sender(chainID *big.Int) (common.Address, error) {
 		s := oqsSchemes[p.kind]
 		valid = s != nil && s.verify(h, p.PublicKey, p.Signature)
 	}
-	if !valid {
-		return common.Address{}, ErrInvalidNativePQ
-	}
-	return NativePQAddress(p.kind, p.PublicKey)
+	return valid
 }
 
 // SignNativePQTx signs a fixed-price transfer, call or creation with a single
