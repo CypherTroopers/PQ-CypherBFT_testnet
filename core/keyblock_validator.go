@@ -204,7 +204,7 @@ func (kbc *KeyBlockChain) DerivePQCommittee(block *types.KeyBlock, address strin
 	case types.PowReconfig, types.PacePowReconfig:
 		if kbc.Config().PQTransitionParent(n-1) || (dual && !pq.ValidBLSKey(block.InPubKey())) ||
 			(!dual && !pq.ValidPublicKey(block.InPubKey())) ||
-			!common.IsHexAddress(block.InAddress()) || block.OutAddress(0) == "" {
+			!common.IsHexAddress(block.InAddress()) {
 			return nil, types.ErrInvalidCommittee
 		}
 		in := &common.Cnode{Public: block.InPubKey(), CoinBase: block.InAddress(), Address: address}
@@ -212,6 +212,19 @@ func (kbc *KeyBlockChain) DerivePQCommittee(block *types.KeyBlock, address strin
 		if kbc.Config().PQFromGenesis() {
 			if !pq.ValidRewardAddress(in.Public, in.CoinBase) {
 				return nil, types.ErrInvalidCommittee
+			}
+			// A PoW winner without a seat is still the reward recipient in
+			// the signed body. Only the leader may change in this case.
+			if !kbc.CanJoinPQCommittee(cm, in) {
+				if member, _ := cm.Get(in.Public, bftview.PublicKey); member != nil ||
+					block.OutPubKey() != "" || block.OutAddress(0) != "" {
+					return nil, types.ErrInvalidCommittee
+				}
+				next.Add(nil, index, "")
+				if next.RlpHash() != block.CommitteeHash() {
+					return nil, types.ErrInvalidCommittee
+				}
+				return next, nil
 			}
 			target := ""
 			if block.OutAddress(0) != block.OutAddress(1) {
@@ -227,7 +240,7 @@ func (kbc *KeyBlockChain) DerivePQCommittee(block *types.KeyBlock, address strin
 		} else {
 			out = next.Add(in, index, block.OutAddress(1))
 		}
-		if out == nil || out.Public != block.OutPubKey() || out.CoinBase != block.OutAddress(1) {
+		if block.OutAddress(0) == "" || out == nil || out.Public != block.OutPubKey() || out.CoinBase != block.OutAddress(1) {
 			return nil, types.ErrInvalidCommittee
 		}
 	default:

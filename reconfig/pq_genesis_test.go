@@ -60,7 +60,11 @@ func TestPQFromGenesis(t *testing.T) {
 	b := &ReconfigBackend{chainDb: db, eventMux: new(event.TypeMux), engine: ethash.NewFaker(),
 		calcGasLimitFunc: func(block *types.Block) uint64 { return block.GasLimit() }}
 	defer b.eventMux.Stop()
-	chain, err := core.NewKeyBlockChain(b, db, nil, &cfg, b.engine, b.eventMux)
+	fresh, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain, err := newTestPQKeyChain(b, &cfg, common.HexString(fresh.PublicKey().Bytes()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,10 +111,6 @@ func TestPQFromGenesis(t *testing.T) {
 	}
 	if err := s.start(&common.NodeConfig{}); err == nil {
 		t.Fatal("started Ed25519 mining at genesis")
-	}
-	fresh, err := mldsa.GenerateKey(mldsa.MLDSA44())
-	if err != nil {
-		t.Fatal(err)
 	}
 	candidate := types.NewCandidate(genesis.Hash(), big.NewInt(1), 1, 0, nil, []byte{127, 0, 0, 1}, common.HexString(fresh.PublicKey().Bytes()), self.CoinBase, 9400)
 	if err := chain.ValidateMiningCandidate(genesis, candidate); err != nil {
@@ -193,8 +193,7 @@ func TestPQFromGenesis(t *testing.T) {
 		}
 	}
 	checkBalance(payout, 0)
-	// The incoming miner uses the outgoing member's EVM recipient. It
-	// must be admitted by its own key and must not inherit wallet trust.
+	// An additional trusted mining key may share the outgoing EVM recipient.
 	candidate.PubKey = common.HexString(fresh.PublicKey().Bytes())
 	candidate.KeyCandidate.T_Number = bc.CurrentBlockN()
 	candidate.Port = peers[0].LocalAddr().(*net.UDPAddr).Port - params.RNetQUICPortOffset
@@ -226,9 +225,9 @@ func TestPQFromGenesis(t *testing.T) {
 	checkBalance(payout, 5*params.Ether)
 	s.applyPQHead(chain.CurrentBlock())
 	current := bftview.GetCurrentMember()
-	if !s.consensusReady() || current.In().Address != self.Address || chain.IsTrustedMember(current.In()) ||
+	if !s.consensusReady() || current.In().Address != self.Address || !chain.IsTrustedMember(current.In()) ||
 		current.In().CoinBase != self.CoinBase || bftview.IamMember() != len(peers)-1 {
-		t.Fatal("unexpected binding or inherited wallet trust after PoW admission")
+		t.Fatal("unexpected binding or missing wallet trust after PoW admission")
 	}
 	t.Run("DiscoveryAfterRotation", func(t *testing.T) {
 		checkDiscoveryRotation(t, s, genesis.Hash(), key, keys[current.List[0].Public])

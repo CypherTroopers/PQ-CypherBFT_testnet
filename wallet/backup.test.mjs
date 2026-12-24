@@ -14,17 +14,53 @@ const workerName = app.match(/signer-[a-f0-9]{16}\.js/)[0];
 const worker = new Script(await readFile(new URL(workerName, dist), 'utf8'));
 const password = () => randomBytes(24).toString('base64url');
 
-async function run(data) {
+async function run(data, crypto = webcrypto) {
   let reply, closed = false;
   const self = {
     postMessage(result) { reply = structuredClone(result); },
     close() { closed = true; },
   };
-  worker.runInNewContext({ self, crypto: webcrypto, TextEncoder, TextDecoder, atob, btoa });
+  worker.runInNewContext({ self, crypto, TextEncoder, TextDecoder, atob, btoa });
   await self.onmessage({ data: structuredClone(data) });
   assert.ok(closed && reply);
   return reply;
 }
+
+// Test-only adapter for the bundled worker. It never replaces runtime code.
+function failingCrypto(after, malformed = false) {
+  let calls = 0;
+  return {
+    subtle: webcrypto.subtle,
+    getRandomValues(out) {
+      if (calls++ === after) {
+        if (malformed === 'noop') return out;
+        if (malformed === 'short') return new Uint8Array();
+        throw new Error('Entropy unavailable');
+      }
+      return webcrypto.getRandomValues(out);
+    },
+  };
+}
+
+test('Incomplete browser entropy cannot produce a backup', async () => {
+  for (const { type } of SCHEMES) {
+    for (const action of ['create', 'createSetKey']) {
+      const account = '0x1111111111111111111111111111111111111111';
+      const rejected = await run({ action, type, password: password(), account }, failingCrypto(0));
+      assert.ok(rejected.failed && Object.keys(rejected).length === 1);
+    }
+  }
+  for (const step of [0, 1, 2]) {
+    const rejected = await run({ action: 'create', type: 0x44, password: password() }, failingCrypto(step));
+    assert.ok(rejected.failed && Object.keys(rejected).length === 1);
+  }
+  for (const [type, step] of [[0x45, 0], [0x44, 1], [0x44, 2]]) {
+    for (const failure of ['short', 'noop']) {
+      const rejected = await run({ action: 'create', type, password: password() }, failingCrypto(step, failure));
+      assert.ok(rejected.failed && Object.keys(rejected).length === 1, 'Invalid random source result accepted');
+    }
+  }
+});
 
 test('The page pins the exact JavaScript, CSS and font bytes', async () => {
   const html = await readFile(new URL('index.html', dist), 'utf8');
@@ -228,6 +264,16 @@ for (const [type, tag, length, pkBytes, sigBytes, expected] of [
 
     const tx = { from: file.address, chainId: file.chainId, genesis: file.genesis, nonce: 0n,
       to: '0x1111111111111111111111111111111111111111', value: 123n, data: '0x', gas: transferGas(schemeFor(type)), price: 1000000000n };
+    // leanSPHINCS signs deterministically. All other suites need fresh randomness.
+    const unavailable = await run({ action: 'sign', type, ...recovered, tx }, failingCrypto(0));
+    if (type === 0x45) assert.ok(unavailable.result?.raw);
+    else assert.ok(unavailable.failed && Object.keys(unavailable).length === 1);
+    if (type !== 0x45) {
+      for (const failure of ['short', 'noop']) {
+        const malformed = await run({ action: 'sign', type, ...recovered, tx }, failingCrypto(0, failure));
+        assert.ok(malformed.failed && Object.keys(malformed).length === 1);
+      }
+    }
     const vectors = [];
     for (const [identity, fields] of [
       [{ file: backup, password: second }, tx],

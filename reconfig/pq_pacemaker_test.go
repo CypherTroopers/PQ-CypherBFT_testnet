@@ -75,7 +75,8 @@ func TestPQNewViewBeforeTimeout(t *testing.T) {
 		synctest.Wait()
 
 		// The other validators can reach a quorum without the leader's own vote.
-		for i := 2; i < 16; i++ {
+		q := hotstuff.CalcThreshold(voters.Size())
+		for i := 2; i <= q; i++ {
 			if err := s.handleProtocolMessage(vote(i)); err != hotstuff.ErrInsufficientQC {
 				t.Fatal("below quorum", i, err)
 			}
@@ -83,7 +84,7 @@ func TestPQNewViewBeforeTimeout(t *testing.T) {
 		if err := s.handleProtocolMessage(vote(2)); err != hotstuff.ErrInsufficientQC {
 			t.Fatal("duplicate vote", err)
 		}
-		bad := vote(16)
+		bad := vote(q + 1)
 		bad.DataB[0] ^= 1
 		if err := s.handleProtocolMessage(bad); err != hotstuff.ErrQCVerification {
 			t.Fatal("forged vote", err)
@@ -92,7 +93,7 @@ func TestPQNewViewBeforeTimeout(t *testing.T) {
 			t.Fatal("unconfirmed votes changed the timer or leader")
 		}
 
-		if err := s.handleProtocolMessage(vote(16)); err != nil {
+		if err := s.handleProtocolMessage(vote(q + 1)); err != nil {
 			// Let the proposer's delayed retry finish inside the test clock.
 			time.Sleep(3 * time.Second)
 			synctest.Wait()
@@ -100,9 +101,9 @@ func TestPQNewViewBeforeTimeout(t *testing.T) {
 		}
 		m := app.prepare
 		if m == nil || m.Code != hotstuff.MsgPrepare || !view.EqualAll(s.GetCurrentView()) || s.hotstuffMsgQ.Len() != 0 ||
-			!voters.VerifyQC(pq.NewView, data, m.DataC, m.DataD, 15) ||
+			!voters.VerifyQC(pq.NewView, data, m.DataC, m.DataD, q) ||
 			!voters.Verify(1, pq.Proposal, m.DataB, m.DataF, m.DataA) {
-			t.Fatal("expected a signed Prepare from the elected leader with 15 votes")
+			t.Fatalf("expected a signed Prepare from the elected leader with %d votes", q)
 		}
 		// Withhold Prepare delivery. A stalled leader must still time out.
 		time.Sleep(params.PaceMakerTimeout - 3*time.Second)

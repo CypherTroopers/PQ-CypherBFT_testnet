@@ -555,6 +555,17 @@ web3._extend({
 			inputFormatter: [web3._extend.formatters.inputTransactionFormatter]
 		}),
 		new web3._extend.Method({
+			name: 'getBlockReceipts',
+			call: 'eth_getBlockReceipts',
+			params: 1,
+			inputFormatter: [function(block) {
+				return typeof block === 'number' ? web3._extend.formatters.inputBlockNumberFormatter(block) : block;
+			}],
+			outputFormatter: function(receipts) {
+				return receipts && receipts.map(web3._extend.formatters.outputTransactionReceiptFormatter);
+			}
+		}),
+		new web3._extend.Method({
 			name: 'getHeaderByNumber',
 			call: 'eth_getHeaderByNumber',
 			params: 1

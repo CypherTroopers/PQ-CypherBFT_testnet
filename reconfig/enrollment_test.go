@@ -1595,7 +1595,7 @@ func exercisePQCandidate(t *testing.T, b *ReconfigBackend, server *rpc.Server, c
 	// The original trust rule checks the incumbent coinbases, even if the
 	// candidate itself would be trusted. Keep the global trust list intact.
 	untrusted := roster.Copy()
-	for i := 0; i < params.NonTrustedCountThresold; i++ {
+	for i := 0; i < params.LegacyNonTrustedLimit; i++ {
 		member := *untrusted.List[i]
 		member.CoinBase = common.BigToAddress(big.NewInt(int64(i + 1))).Hex()
 		untrusted.List[i] = &member
@@ -2190,12 +2190,13 @@ func exerciseQUICCutover(t *testing.T, size int) {
 	}
 	next := cm.Copy()
 	in := &common.Cnode{Public: candidate.Public, Address: candidate.Address, CoinBase: tx.Coinbase}
-	if next.Add(in, 1, "") == nil {
+	out := next.Add(in, 1, "")
+	if out == nil {
 		t.Fatal("failed to propose candidate")
 	}
 	header := chain.CurrentBlock().Header()
 	header.ParentHash, header.Number, header.BlockType, header.CommitteeHash = chain.CurrentBlock().Hash(), big.NewInt(5), types.PowReconfig, next.RlpHash()
-	block := types.NewKeyBlock(header)
+	block := types.NewKeyBlock(header).WithBody(in.Public, in.CoinBase, out.Public, out.CoinBase, next.Leader().Public, next.Leader().CoinBase)
 	if !next.StoreWithoutCallback(block) {
 		t.Fatal("proposed roster unavailable")
 	}

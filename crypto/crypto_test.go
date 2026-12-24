@@ -19,15 +19,19 @@ package crypto
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/hex"
 	"io/ioutil"
 	"math/big"
 	"os"
 	"reflect"
+	"sync"
 	"testing"
 
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/common/hexutil"
+	"github.com/cypherium/cypher/crypto/bls"
 )
 
 var testAddrHex = "970e8128ab834e8eac17ab8e3812f010678cf791"
@@ -290,4 +294,44 @@ func TestPythonIntegration(t *testing.T) {
 
 	t.Logf("msg: %x, privkey: %s sig: %x\n", msg0, kh, sig0)
 	t.Logf("msg: %x, privkey: %s sig: %x\n", msg1, kh, sig1)
+}
+
+func TestParallelLegacyKeyDerivation(t *testing.T) {
+	if err := bls.Init(bls.CurveFp254BNb); err != nil {
+		t.Fatal(err)
+	}
+	const workers = 12
+	var keys [workers]ed25519.PrivateKey
+	var public [workers][]byte
+	for i := range keys {
+		_, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys[i] = priv
+		defer clear(priv)
+		pub, sec, err := EDDSAToBLS(priv)
+		clear(sec)
+		if err != nil || len(pub) == 0 {
+			t.Fatal("legacy derivation failed")
+		}
+		public[i] = pub
+	}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range keys {
+		wg.Go(func() {
+			<-start
+			for range 24 {
+				pub, sec, err := EDDSAToBLS(keys[i])
+				clear(sec)
+				if err != nil || !bytes.Equal(pub, public[i]) {
+					t.Error("parallel derivation did not match the same identity derived serially")
+					return
+				}
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
 }

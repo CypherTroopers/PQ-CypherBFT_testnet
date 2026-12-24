@@ -4,7 +4,7 @@ import { concat, encodeRlp, getAddress, getBytes, hexlify, keccak256, toBeHex, t
 
 export const CHAIN = 1616666;
 export const CHAIN_HEX = toBeHex(CHAIN);
-export const GENESIS = '0x613c886ec189c03407dcbf9a6c86b08a288ccf94f65b39569ff34149e14d95cd';
+export const GENESIS = '0x37e47ab6507ce3b92a615a77fee4da0c45c6886ea053780d01d3d8c60218defd';
 export const LOCAL_TRIAL = typeof TRIAL_RPC !== 'undefined' && !!TRIAL_RPC;
 export const RPC = LOCAL_TRIAL ? TRIAL_RPC : 'https://rpc.funoncypherium.org/';
 export const EXPLORER = 'https://exp.funoncypherium.org/';

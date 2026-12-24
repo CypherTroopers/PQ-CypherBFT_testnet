@@ -24,6 +24,7 @@ import (
 	"github.com/cypherium/cypher/internal/ethapi"
 	"github.com/cypherium/cypher/params"
 	"github.com/cypherium/cypher/rlp"
+	"github.com/cypherium/cypher/rpc"
 	"github.com/cypherium/cypher/trie"
 	ethcommon "github.com/ethereum/go-ethereum/common"
 	ethcore "github.com/ethereum/go-ethereum/core"
@@ -40,6 +41,27 @@ type pqTestParent struct {
 
 func (p pqTestParent) CurrentBlock() *types.Block                  { return p.head }
 func (p pqTestParent) StateAt(common.Hash) (*state.StateDB, error) { return p.initial.Copy(), nil }
+
+// Exercise the wire decoder as well as native and migrated receipt fields.
+func checkBlockReceipts(t *testing.T, client *rpc.Client, block *types.Block) func(int, map[string]interface{}) {
+	t.Helper()
+	var raw []json.RawMessage
+	if err := client.Call(&raw, "eth_getBlockReceipts", block.Hash()); err != nil || len(raw) != len(block.Transactions()) {
+		t.Fatalf("block %d: %d receipts: %v", block.NumberU64(), len(raw), err)
+	}
+	return func(i int, single map[string]interface{}) {
+		t.Helper()
+		want, err := json.Marshal(single)
+		if err != nil || !bytes.Equal(raw[i], want) {
+			t.Fatalf("individual and bulk receipts disagree at block %d index %d: %v", block.NumberU64(), i, err)
+		}
+		var receipt types.Receipt
+		tx := block.Transactions()[i]
+		if err := json.Unmarshal(raw[i], &receipt); err != nil || receipt.Type != tx.Type() || receipt.TxHash != tx.Hash() || receipt.TransactionIndex != uint(i) {
+			t.Fatalf("receipt decoding at block %d index %d: %v", block.NumberU64(), i, err)
+		}
+	}
+}
 
 func TestNativePQTransferEstimates(t *testing.T) {
 	client, e := traceCallClientWithForks(t, nil, common.Big0, common.Big0)
@@ -97,7 +119,7 @@ func TestNativePQTransferEstimates(t *testing.T) {
 // Exercise all 110 directed pairs and 11 self-transfers, both kinds of
 // Ethereum envelopes and each of the single-signature PQ envelopes.
 func TestNativePQSharedLedger(t *testing.T) {
-	_, e := traceCallClient(t)
+	client, e := traceCallClient(t)
 	bc := e.blockchain
 	cfg := bc.Config()
 	if !cfg.IsNativePQ(big.NewInt(0)) || params.LegacyMainnetChainConfig.IsNativePQ(big.NewInt(0)) {
@@ -269,6 +291,7 @@ func TestNativePQSharedLedger(t *testing.T) {
 		receipts = append(receipts, r)
 		return r
 	}
+	var accountIndex supplyAccountIndex
 	finish := func() {
 		t.Helper()
 		e.engine.Finalize(bc, h, st, pending, nil, 0)
@@ -307,6 +330,7 @@ func TestNativePQSharedLedger(t *testing.T) {
 		rawdb.WriteCanonicalHash(e.chainDb, b.Hash(), b.NumberU64())
 		rawdb.WriteReceipts(e.chainDb, b.Hash(), b.NumberU64(), receipts)
 		rawdb.WriteTxLookupEntries(e.chainDb, b)
+		checkReceipt := checkBlockReceipts(t, client, b)
 		for j, tx := range pending {
 			sender, err := types.Sender(signer, tx)
 			if err != nil {
@@ -316,6 +340,7 @@ func TestNativePQSharedLedger(t *testing.T) {
 			if err != nil || r["from"] != sender || r["type"] != hexutil.Uint64(tx.Type()) || r["gasUsed"] != hexutil.Uint64(receipts[j].GasUsed) {
 				t.Fatal("receipt RPC", err)
 			}
+			checkReceipt(j, r)
 			if tx.To() == nil && r["contractAddress"] != receipts[j].ContractAddress {
 				t.Fatal("stored creation address")
 			}
@@ -335,6 +360,15 @@ func TestNativePQSharedLedger(t *testing.T) {
 		st, err = bc.StateAt(root)
 		if err != nil {
 			t.Fatal(err)
+		}
+		counts, err := accountIndex.snapshot(t.Context(), bc, b)
+		if err != nil {
+			t.Fatal("mixed signature counts", err)
+		}
+		for _, label := range supplySchemes {
+			if counts[label] != 1 {
+				t.Fatalf("block %d: expected one sender per scheme, got %v", b.NumberU64(), counts)
+			}
 		}
 		parent = b
 		t.Logf("block %d, %d transactions, gas %d, matched state and receipt roots", b.NumberU64(), len(pending), gas)
@@ -649,6 +683,7 @@ func TestNativePQSetKeyWallet(t *testing.T) {
 			}
 		})
 	}
+	var accountIndex supplyAccountIndex
 	for phase := 0; phase < 3; phase++ {
 		initial := st.Copy()
 		h := parent.Header()
@@ -736,6 +771,7 @@ func TestNativePQSetKeyWallet(t *testing.T) {
 		rawdb.WriteCanonicalHash(e.chainDb, b.Hash(), b.NumberU64())
 		rawdb.WriteReceipts(e.chainDb, b.Hash(), b.NumberU64(), receipts)
 		rawdb.WriteTxLookupEntries(e.chainDb, b)
+		checkReceipt := checkBlockReceipts(t, client, b)
 		root, err := st.Commit(true)
 		if err != nil || root != b.Root() {
 			t.Fatal("commit", err)
@@ -755,6 +791,16 @@ func TestNativePQSetKeyWallet(t *testing.T) {
 			r, err := api.GetTransactionReceipt(t.Context(), txs[i].Hash())
 			if err != nil || r["from"] != address || r["type"] != hexutil.Uint64(types.FrameTxType) {
 				t.Fatal("receipt RPC", err)
+			}
+			checkReceipt(i, r)
+		}
+		counts, err := accountIndex.snapshot(t.Context(), bc, b)
+		if err != nil || counts["ECDSA"] != 0 {
+			t.Fatal("Set-key retained a former signer", err, counts)
+		}
+		for i := range accounts {
+			if counts[supplySchemes[byte(0x44+i)]] != 1 {
+				t.Fatalf("Set-key phase %d: expected one account per PQ scheme, got %v", phase, counts)
 			}
 		}
 		parent = b

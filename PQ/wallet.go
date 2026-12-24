@@ -102,7 +102,9 @@ func newAccount(dir, password, version string, address func([]byte) common.Addre
 	seed := sk.Bytes()
 	defer clear(seed)
 	salt := make([]byte, saltSize)
-	rand.Read(salt)
+	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
+		return zero, errors.New("PQ wallet: secure salt unavailable")
+	}
 	aead, err := walletCipher(password, salt)
 	if err != nil {
 		return zero, err

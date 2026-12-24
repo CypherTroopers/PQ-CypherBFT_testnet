@@ -213,6 +213,9 @@ func TestPQHotStuff(t *testing.T) {
 				}
 			}
 			q := CalcThreshold(n)
+			if q != map[int]int{7: 5, 10: 7, 21: 14}[n] {
+				t.Fatalf("unexpected quorum for %d seats: %d", n, q)
+			}
 			if dual {
 				const size = mldsa.MLDSA44SignatureSize
 				for _, mutate := range []func(*HotstuffMessage){
@@ -238,17 +241,33 @@ func TestPQHotStuff(t *testing.T) {
 			bad = cloneHotstuffMessage(apps[1].writes[0])
 			bad.Id = apps[2].self
 			reject(leader, bad, ErrInvalidReplica)
-			for i := 0; i < q; i++ {
+			// A repeated vote cannot make up for the last missing signer.
+			for i := 0; i < q-1; i++ {
 				reject(leader, apps[i].writes[0], ErrInsufficientQC)
 			}
 			reject(leader, apps[1].writes[0], ErrInsufficientQC)
 			if len(apps[0].broadcasts) != 0 {
 				t.Fatal("duplicate NewView was counted")
 			}
-			if err := leader.HandleMessage(apps[q].writes[0]); err != nil {
+			if err := leader.HandleMessage(apps[q-1].writes[0]); err != nil {
 				t.Fatal(err)
 			}
+			if len(apps[0].broadcasts) != 1 || apps[0].onNewViewCalls != 1 {
+				t.Fatal("exact quorum did not produce one Prepare")
+			}
 			prepare := apps[0].broadcasts[0]
+			if len(prepare.DataC) != q*width || !apps[1].voters.VerifyQC(pq.NewView, view.EncodeToBytes(), prepare.DataC, prepare.DataD, q) {
+				t.Fatal("invalid NewView certificate at quorum")
+			}
+			// Keep every remaining signature valid and the mask consistent.
+			// The replica must still reject a certificate one vote short.
+			short := cloneHotstuffMessage(prepare)
+			short.DataC = short.DataC[:(q-1)*width]
+			short.DataD[(q-1)/8] &^= 1 << ((q - 1) % 8)
+			if !apps[1].voters.VerifyQC(pq.NewView, view.EncodeToBytes(), short.DataC, short.DataD, q-1) {
+				t.Fatal("malformed sub-quorum fixture")
+			}
+			reject(managers[1], short, ErrInvalidHighQC)
 			for _, mutate := range []func(*HotstuffMessage){
 				func(m *HotstuffMessage) { m.DataA[0] ^= 1 },
 				func(m *HotstuffMessage) { m.DataB[0] ^= 1 },

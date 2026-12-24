@@ -1043,9 +1043,8 @@ func (hsm *HotstuffProtocolManager) handleNewViewMsg(msg *HotstuffMessage) error
 		}
 	}
 
-	threshold := min(v.threshold+1, v.cmLen)
-
-	if len(v.highVoteInfo) < threshold {
+	// NewView and Prepare require the same number of distinct voters.
+	if len(v.highVoteInfo) < v.threshold {
 		log.Info("handleNewViewMsg need more voteInfo", "threshold", v.threshold, "current", len(v.highVoteInfo))
 		return ErrInsufficientQC
 	}
@@ -1259,7 +1258,7 @@ func (v *View) validPQPrepare(m *HotstuffMessage) bool {
 		m.Id == v.leaderId && bytes.Equal(m.PubKey, v.voters.LeaderKey()) &&
 		bytes.Equal(v.currentState, m.DataE) && len(m.DataB) > 0 &&
 		v.voters.Verify(int(v.voters.View().LeaderIndex), pq.Proposal, m.DataB, m.DataF, m.DataA) &&
-		v.voters.VerifyQC(pq.NewView, v.currentState, m.DataC, m.DataD, min(v.threshold+1, v.cmLen))
+		v.voters.VerifyQC(pq.NewView, v.currentState, m.DataC, m.DataD, v.threshold)
 }
 
 func (v *View) validPQDecide(m *HotstuffMessage) bool {

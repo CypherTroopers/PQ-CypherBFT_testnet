@@ -34,8 +34,8 @@ const NewchainID = 1616666
 
 // Genesis hashes to enforce below configs on.
 var (
-	MainnetGenesisHash       = common.HexToHash("0x613c886ec189c03407dcbf9a6c86b08a288ccf94f65b39569ff34149e14d95cd")
-	MainnetKeyGenesisHash    = common.HexToHash("0x258d363424102870caef696ebffcefe821a32914af533c2df84de6f0e58ad06b")
+	MainnetGenesisHash       = common.HexToHash("0x37e47ab6507ce3b92a615a77fee4da0c45c6886ea053780d01d3d8c60218defd")
+	MainnetKeyGenesisHash    = common.HexToHash("0x1bd098b5a3a28c81015c6b2965f67524ce675e734623828c124c28ed02206b5c")
 	LegacyMainnetGenesisHash = common.HexToHash("0xe8186a2e15328b38547348dec5d25b051bc1d17681c66b8c8ac15c06afa223c6")
 	RopstenGenesisHash       = common.HexToHash("0x1d2bc30c28ad041bc4e426dfe92327d5dff58d442d671106e32309d4e374bd85")
 	RinkebyGenesisHash       = common.HexToHash("0x6341fd3daf94b748c72ced5a5b26028f2474f5f00d824504e4fa37a75767e177")

@@ -15,8 +15,8 @@ const http = require('node:http');
 const {setTimeout: delay} = require('node:timers/promises');
 
 const publicIP = '0.0.0.0';
-const genesisHash = '0x613c886ec189c03407dcbf9a6c86b08a288ccf94f65b39569ff34149e14d95cd';
-const keyGenesisHash = '0x258d363424102870caef696ebffcefe821a32914af533c2df84de6f0e58ad06b';
+const genesisHash = '0x37e47ab6507ce3b92a615a77fee4da0c45c6886ea053780d01d3d8c60218defd';
+const keyGenesisHash = '0x1bd098b5a3a28c81015c6b2965f67524ce675e734623828c124c28ed02206b5c';
 const publicPort = 8000;
 const hosts = new Set([process.argv[3] + ':8000', '127.0.0.1:8000', 'localhost:8000', 'localhost']);
 const maxInput = 1024 * 1024;
@@ -28,7 +28,7 @@ const allowed = new Set([
   'eth_BFTsupply', 'eth_keyBlockNumber', 'eth_getKeyBlockByNumber', 'eth_getKeyBlockByHash',
   'eth_gasPrice', 'eth_feeHistory', 'eth_maxPriorityFeePerGas',
   'eth_call', 'eth_estimateGas', 'eth_getBalance', 'eth_getTransactionCount',
-  'eth_getCode', 'eth_getStorageAt', 'eth_getLogs', 'eth_getTransactionReceipt',
+  'eth_getCode', 'eth_getStorageAt', 'eth_getLogs', 'eth_getTransactionReceipt', 'eth_getBlockReceipts',
   'eth_getBlockByNumber', 'eth_getBlockByHash', 'eth_getTransactionByHash',
   'eth_getTransactionByBlockHashAndIndex', 'eth_getTransactionByBlockNumberAndIndex',
   'eth_getBlockTransactionCountByNumber', 'eth_getBlockTransactionCountByHash',
@@ -58,6 +58,7 @@ function sanitize(msg) {
   if (!allowed.has(method)) return error(id, -32601, 'Method not available');
   if (!Array.isArray(params) ||
       (method === 'eth_BFTsupply' && params.length !== 0) ||
+      (method === 'eth_getBlockReceipts' && params.length !== 1) ||
       (method === 'eth_sendRawTransaction' &&
        (params.length !== 1 || typeof params[0] !== 'string' ||
         params[0].length % 2 !== 0 || !/^0x[0-9a-f]+$/i.test(params[0]))) ||

@@ -536,10 +536,10 @@ func rewardNewchainWinner(db *state.StateDB, header *types.Header) {
 	if header.BlockType != types.Key_Block {
 		return
 	}
-	// The PQ committee checks bind the incoming address to the selected
-	// candidate. Internal rotations have an InAddress too, but no winner.
+	// InAddress is the verified PoW payout even when no seat changes.
+	// A rotation without a winner also has an InAddress and must not pay.
 	key := types.DecodeToKeyBlock(header.KeyInfo)
-	if key == nil || !key.HasNewNode() || key.ParentHash() != header.KeyHash ||
+	if key == nil || !key.HasPoWWinner() || key.ParentHash() != header.KeyHash ||
 		!pq.ValidPublicKey(key.InPubKey()) || !pq.ValidRewardAddress(key.InPubKey(), key.InAddress()) {
 		return
 	}

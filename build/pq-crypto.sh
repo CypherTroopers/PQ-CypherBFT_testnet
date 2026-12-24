@@ -42,7 +42,7 @@ if [[ $mode == wallet ]]; then
             -DOQS_PERMIT_UNSUPPORTED_ARCHITECTURE=ON -DOQS_EMBEDDED_BUILD=ON
             -DCMAKE_C_FLAGS=-DSQISIGN_SINGLE_THREADED)
 else
-    flags+=(-DCMAKE_POSITION_INDEPENDENT_CODE=ON)
+    flags+=(-DCMAKE_POSITION_INDEPENDENT_CODE=ON -DOQS_EMBEDDED_BUILD=OFF)
 fi
 
 out="$root/$mode"
@@ -53,6 +53,12 @@ if [[ ! -f $out/Makefile || $0 -nt $out/Makefile ]]; then
         -DOQS_DIST_BUILD=OFF -DOQS_OPT_TARGET=generic \
         '-DOQS_MINIMAL_BUILD=SIG_falcon_padded_512;SIG_falcon_padded_1024;SIG_mayo_1;SIG_sqisign_p324_3;SIG_sqisign_p664_17' \
         "${flags[@]}"
+fi
+# Only the WebAssembly build replaces the OS reader with Web Crypto.
+# Check cached builds as well as fresh configurations.
+if [[ $mode == native ]] && ! grep -Fxq 'OQS_EMBEDDED_BUILD:BOOL=OFF' "$out/CMakeCache.txt"; then
+    echo "Expected the native liboqs system random source." >&2
+    exit 1
 fi
 cmake --build "$out" --target oqs --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
 

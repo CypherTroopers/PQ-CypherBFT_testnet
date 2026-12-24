@@ -11,7 +11,14 @@ import { keyBinding, signFrame } from './set-key.js';
 const FORMAT = 'cph-pq-testnet-v1';
 const BOUND_FORMAT = 'bft-pq-set-key-v1';
 const ITERATIONS = 600000;
-const random = n => crypto.getRandomValues(new Uint8Array(n));
+// Web Crypto must fill and return the exact view. Never use a replacement
+// array or a silent no-op as a seed, salt, IV or signing input.
+function fillRandom(out) {
+  out.fill(0); // WASM can reuse memory from a previous call.
+  if (crypto.getRandomValues(out) !== out || !out.some(byte => byte !== 0)) throw Error();
+  return out;
+}
+const random = n => fillRandom(new Uint8Array(n));
 function aad({ type, address, binding }) {
   const fields = [binding ? BOUND_FORMAT : FORMAT, CHAIN, GENESIS, type, address];
   if (binding) fields.push(binding);
@@ -134,7 +141,7 @@ async function experimental(scheme, seed) {
     wallet: {
       random(ptr, length) {
         const out = view(ptr, length);
-        for (let i = 0; i < length; i += 65536) crypto.getRandomValues(out.subarray(i, i + 65536));
+        for (let i = 0; i < length; i += 65536) fillRandom(out.subarray(i, i + 65536));
       },
     },
     wasi_snapshot_preview1: {
@@ -170,6 +177,7 @@ async function experimental(scheme, seed) {
 }
 
 async function expand(scheme, seed) {
+  if (seed.length !== scheme.seed) throw Error();
   if (scheme.type === 0x45) return lean(seed);
   if (scheme.oqs) return experimental(scheme, seed);
   const algo = { 0x44: ml_dsa44, 0x4c: ml_dsa65, 0x4d: ml_dsa87, 0x46: slh_dsa_sha2_128s }[scheme.type];
@@ -179,9 +187,15 @@ async function expand(scheme, seed) {
   return {
     publicKey,
     sign(digest) {
-      const signature = algo.sign(digest, secretKey, { context });
-      if (!algo.verify(signature, digest, publicKey, { context })) throw Error();
-      return signature;
+      // Use the suite's full hedging input and the same Web Crypto checks as keygen.
+      const extraEntropy = random(algo.lengths.signRand);
+      try {
+        const signature = algo.sign(digest, secretKey, { context, extraEntropy });
+        if (!algo.verify(signature, digest, publicKey, { context })) throw Error();
+        return signature;
+      } finally {
+        extraEntropy.fill(0);
+      }
     },
     close() { secretKey.fill(0); },
   };

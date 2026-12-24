@@ -45,7 +45,8 @@ and `build/bin/qc` in place. Run the remaining commands from this repository.
 
 **Public RPC** exposes HTTP on all IPv4 interfaces at port 8000 after checking
 the chain ID, network ID and both genesis hashes. The gateway allows selected
-calls including `eth_BFTsupply` and `eth_sendRawTransaction`. It limits requests
+calls including `eth_BFTsupply`, `eth_sendRawTransaction`, `eth_getTransactionReceipt`
+and `eth_getBlockReceipts`. It limits requests
 to 1 MiB and responses to 32 MiB. A batch of up to 20 requests shares the
 same response limit. Use `eth_getBlockByNumber` with `false` to fetch only
 transaction hashes when reading many blocks. The gateway accepts the
@@ -83,7 +84,7 @@ Create or select a local ML-DSA-44 mining wallet. Enter a separate EVM reward
 address you control and confirm both addresses. Enter the passphrase only at
 the hidden prompts. Back up the encrypted `keystore/pq/*.pq` file and keep its
 passphrase separately. See [mining and rewards](#newchain-mining-and-rewards)
-and the [two-seat rule](#trusted-pq-mining-wallets).
+and [committee eligibility](#trusted-pq-mining-wallets).
 
 Type `exit` to leave IPC. Use `pm2 logs cypher-miner --lines 30 --nostream`
 to check logs, or substitute `cypher-rpc-miner`. A PM2 restart restarts the
@@ -912,8 +913,8 @@ Use a fresh data directory and verify these values before connecting peers.
 | --- | --- |
 | Source block hash | `0x1be05d5201f8461d3b164255796ca606e24c4b6bf038f54579a7203f215ee7f9` |
 | Source state root | `0x192af3b028d97b0a308ee15af54147cb0cbd2affaf329734a3a77264e11890e9` |
-| Transaction genesis | `0x613c886ec189c03407dcbf9a6c86b08a288ccf94f65b39569ff34149e14d95cd` |
-| Key genesis | `0x258d363424102870caef696ebffcefe821a32914af533c2df84de6f0e58ad06b` |
+| Transaction genesis | `0x37e47ab6507ce3b92a615a77fee4da0c45c6886ea053780d01d3d8c60218defd` |
+| Key genesis | `0x1bd098b5a3a28c81015c6b2965f67524ce675e734623828c124c28ed02206b5c` |
 | Genesis state root | `0x78fccd1488b26fdf9eca2585ed9f5802f198e1c3ac1c62f6161645a20727ed7d` |
 
 ```javascript
@@ -936,6 +937,36 @@ and `admin.peers` shows ordinary P2P connections. The PoW candidate format
 and work calculation still include the miner's IP and port. Peers receiving
 that candidate can read them and validators still check reachability.
 
+### Read execution receipts
+
+Use `eth_getTransactionReceipt` with a transaction hash for a single transfer
+or contract call. Pending and unknown transactions return `null`. A mined
+transaction can have a receipt even when execution failed. Check `status`.
+
+Use `eth_getBlockReceipts` to read every receipt in transaction order with
+one request. For example, transaction block 48 has hexadecimal height `0x30`.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"eth_getBlockReceipts","params":["0x30"]}
+```
+
+In the IPC console, read the block and then inspect a single transaction.
+
+```js
+var receipts = eth.getBlockReceipts(48)
+if (receipts && receipts.length) eth.getTransactionReceipt(receipts[0].transactionHash)
+```
+
+You can also pass a block hash, `"earliest"`, `"latest"`, or an EIP-1898
+selector such as `{"blockNumber":"0x30"}`. Use `{"blockHash":hash,"requireCanonical":true}`
+to reject a known side block. An empty block returns `[]`. An unknown block
+returns `null`. Newchain has no separate pending receipt set or independent
+safe and finalized head pointers, so these three tags return `null`.
+Missing or inconsistent receipt data for a known nonempty block is an error.
+
+Receipts record execution results. To measure latency, record the pending
+notification, block observation and receipt response separately as they occur.
+
 ### Newchain supply and PoW activity
 
 Read the property `eth.BFTsupply` in the IPC console. The public JSON-RPC
@@ -949,7 +980,16 @@ The report uses whole BFT. `totalSupply` is cumulative issuance before
 burns (`premint + powPaid + aiPaid`). `powRemaining` includes the unpaid
 `powCarry`, which is issued only when a miner wins. The report also includes
 the supply limits, AI reserve, current block and key block, genesis hashes,
-committee size and number of seats outside the trusted list.
+and committee size.
+
+`accountCounts` groups addresses in that block's state by the last confirmed
+signing scheme. Read `eth.BFTsupply.accountCounts` over IPC. All eleven schemes
+are present even at zero. Genesis allocations and receive-only accounts stay
+`Unknown` until a transaction identifies the sender. A successful Set-key moves
+the same address into its new category. A reverted call still identifies the
+signer, but a failed key change leaves the previous scheme in place.
+Contracts, the zero address and protocol accounting addresses are excluded.
+The counts describe on-chain accounts, not people or wallets created offline.
 
 PoW counts cover work on the reported key block hash for the next height.
 They reflect the local node's pool and reset when it restarts or the key
@@ -998,14 +1038,16 @@ A missing vote in a certificate can also mean the vote arrived late.
   transaction leader. A more recent outage still relies on the pacemaker.
 - At a key rotation, count misses from the current key's `T_Number + 1`
   through the confirmed transaction head. During the first ten blocks of
-  that window, discount one miss per founding key. Below the two-seat
-  limit, the highest positive score reserves a seat for replacement.
+  that window, discount one miss per founding key. The highest positive
+  score reserves a seat for replacement.
   Ties use current committee order.
 - Skip the reserved signer when choosing the next key leader, even if no
   PoW winner is available. The pacemaker also skips the previous timed-out
-  leader. A winner replaces the reserved signer, or the usual outgoing
-  member if no seat is reserved. Without a winner the same members rotate.
-  Skipping a leader leaves the voting threshold unchanged.
+  leader. A trusted winner replaces the reserved signer, or the usual
+  outgoing member if no seat is reserved. Otherwise the leader rotates
+  within the existing committee.
+- NewView and Prepare each require five distinct votes in a seven-seat
+  committee. Offline members still count toward the committee size.
 
 ### Trusted PQ mining wallets
 
@@ -1016,13 +1058,11 @@ as `common.HexToAddress("<PQ address>"),` in `TrustedPQAddressList` in
 consensus. Deploy the same rules and list to all nodes together. Genesis
 stays unchanged. Changing an IP or EVM reward address has no effect on trust.
 
-- With zero or one outside seat, both trusted and outside miners can
-  compete under the ordinary rotation rules.
-- With two or more outside seats, only trusted miners can submit eligible
-  candidates. Reserve the outside seat with the most adjusted misses.
-  Ties, including zero misses, go to the first such member in committee
-  order. A PoW win replaces that member and reopens outside admission
-  once fewer than two outside seats remain.
+All eligible miners compete under the same PoW rules. The winner receives
+5 BFT plus any carry at the specified EVM address, subject to the issuance
+cap. Only a trusted PQ mining wallet can take a committee seat. When an
+unlisted miner wins, the key block records the winner and payout in the
+incoming fields and leaves both outgoing fields empty.
 
 A displaced member with mining still running automatically resumes PoW
 with the same unlocked PQ wallet and EVM payout. It can vote again after

@@ -22,12 +22,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/big"
 	"net"
 	"os"
 
 	//	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/cypherium/cypher/PQ"
 	"github.com/cypherium/cypher/common"
@@ -37,6 +39,7 @@ import (
 	"github.com/cypherium/cypher/core/rawdb"
 	"github.com/cypherium/cypher/core/state"
 	"github.com/cypherium/cypher/core/types"
+	"github.com/cypherium/cypher/crypto"
 	"github.com/cypherium/cypher/internal/ethapi"
 	"github.com/cypherium/cypher/log"
 	"github.com/cypherium/cypher/params"
@@ -44,18 +47,21 @@ import (
 	"github.com/cypherium/cypher/rlp"
 	"github.com/cypherium/cypher/rpc"
 	"github.com/cypherium/cypher/trie"
+	gethtypes "github.com/ethereum/go-ethereum/core/types"
+	gethparams "github.com/ethereum/go-ethereum/params"
 	"golang.org/x/crypto/ed25519"
 )
 
 // PublicEthereumAPI provides an API to access Ethereum full node-related
 // information.
 type PublicEthereumAPI struct {
-	e *Ethereum
+	e        *Ethereum
+	accounts supplyAccountIndex
 }
 
 // NewPublicEthereumAPI creates a new Ethereum protocol API for full nodes.
 func NewPublicEthereumAPI(e *Ethereum) *PublicEthereumAPI {
-	return &PublicEthereumAPI{e}
+	return &PublicEthereumAPI{e: e}
 }
 
 // Etherbase is the address that mining rewards will be send to
@@ -127,21 +133,220 @@ type BFTSupply struct {
 	AIPaid               uint64 `json:"aiPaid"`
 	AIRemaining          uint64 `json:"aiRemaining"`
 
-	ChainID           uint64      `json:"chainId"`
-	GenesisHash       common.Hash `json:"genesisHash"`
-	KeyGenesisHash    common.Hash `json:"keyGenesisHash"`
-	BlockNumber       uint64      `json:"blockNumber"`
-	BlockHash         common.Hash `json:"blockHash"`
-	KeyBlockNumber    uint64      `json:"keyBlockNumber"`
-	KeyBlockHash      common.Hash `json:"keyBlockHash"`
-	CommitteeHash     common.Hash `json:"committeeHash"`
-	CommitteeSize     int         `json:"committeeSize"`
-	NonTrustedMembers int         `json:"nonTrustedMembers"`
-	NonTrustedLimit   int         `json:"nonTrustedLimit"`
+	ChainID        uint64            `json:"chainId"`
+	GenesisHash    common.Hash       `json:"genesisHash"`
+	KeyGenesisHash common.Hash       `json:"keyGenesisHash"`
+	BlockNumber    uint64            `json:"blockNumber"`
+	BlockHash      common.Hash       `json:"blockHash"`
+	KeyBlockNumber uint64            `json:"keyBlockNumber"`
+	KeyBlockHash   common.Hash       `json:"keyBlockHash"`
+	CommitteeHash  common.Hash       `json:"committeeHash"`
+	CommitteeSize  int               `json:"committeeSize"`
+	AccountCounts  map[string]uint64 `json:"accountCounts"`
 
 	PoWSubmissions int `json:"powSubmissions"`
 	PoWSubmitters  int `json:"powSubmitters"`
 	PoWCandidates  int `json:"powCandidates"`
+}
+
+// Signature labels are the wallet and Explorer names. Omit no scheme, even
+// at genesis. A receiver's address or inherited nonce does not identify a key.
+var supplySchemes = map[byte]string{
+	0:                    "ECDSA",
+	types.NativePQTxType: "ML-DSA-44", types.MLDSA65TxType: "ML-DSA-65", types.MLDSA87TxType: "ML-DSA-87",
+	types.SLHDSATxType: "SLH-DSA", types.LeanSphincsTxType: "LeanSPHINCS",
+	types.Falcon512TxType: "Falcon-512", types.Falcon1024TxType: "Falcon-1024", types.MAYO1TxType: "MAYO-1",
+	types.SQIsignLevel1TxType: "SQIsign Level I", types.SQIsignLevel5TxType: "SQIsign Level V",
+}
+
+// This index is local to the RPC service. Only confirmed senders need an
+// entry. Keys match the secure state trie, which can lack address preimages.
+type supplyAccountIndex struct {
+	mu      sync.Mutex
+	head    *types.Header
+	senders map[common.Hash]string
+	counts  map[string]uint64
+}
+
+func (index *supplyAccountIndex) snapshot(ctx context.Context, bc *core.BlockChain, head *types.Block) (map[string]uint64, error) {
+	index.mu.Lock()
+	defer index.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if index.head != nil && index.head.Hash() == head.Hash() {
+		return maps.Clone(index.counts), nil
+	}
+
+	// Start at genesis on first use or after a rewind/reorg. Stage changes
+	// separately so cancellation and partial sync never publish half a count.
+	base, known := index.head, index.senders
+	if base != nil && (base.Number.Uint64() >= head.NumberU64() || bc.GetCanonicalHash(base.Number.Uint64()) != base.Hash()) {
+		base, known = nil, nil
+	}
+	parent := bc.Genesis().Header()
+	if base != nil {
+		parent = base
+	}
+	updates := make(map[common.Hash]string)
+	for n := parent.Number.Uint64() + 1; n <= head.NumberU64(); n++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		h := bc.GetHeaderByNumber(n)
+		if h == nil || h.ParentHash != parent.Hash() {
+			return nil, fmt.Errorf("incomplete account history at block %d", n)
+		}
+		parent = h
+		if h.TxHash != types.EmptyRootHash {
+			if err := collectSupplySigners(ctx, bc, h, updates); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if parent.Hash() != head.Hash() {
+		return nil, errors.New("account history does not match the supply head")
+	}
+
+	db := bc.StateCache()
+	current, err := db.OpenTrie(head.Root())
+	if err != nil {
+		return nil, err
+	}
+	var previous state.Trie
+	if base != nil {
+		// If pruning removed the previous root, count the current leaves
+		// once, keeping the already established canonical signing history.
+		if old, err := db.OpenTrie(base.Root); err == nil {
+			previous = old
+		}
+	}
+	var counts map[string]uint64
+	after := current.NodeIterator(nil)
+	if previous == nil {
+		counts = map[string]uint64{"Unknown": 0}
+		for _, label := range supplySchemes {
+			counts[label] = 0
+		}
+	} else {
+		counts = maps.Clone(index.counts)
+		before, _ := trie.NewDifferenceIterator(current.NodeIterator(nil), previous.NodeIterator(nil))
+		if err := countSupplyLeaves(ctx, db, before, counts, known, nil, true); err != nil {
+			return nil, err
+		}
+		after, _ = trie.NewDifferenceIterator(previous.NodeIterator(nil), after)
+	}
+	if err := countSupplyLeaves(ctx, db, after, counts, known, updates, false); err != nil {
+		return nil, err
+	}
+	if bc.GetCanonicalHash(head.NumberU64()) != head.Hash() {
+		return nil, errors.New("canonical block changed during supply query")
+	}
+	if known == nil {
+		known = updates
+	} else {
+		maps.Copy(known, updates)
+	}
+	index.head, index.senders, index.counts = head.Header(), known, counts
+	return maps.Clone(counts), nil
+}
+
+// An included transaction proves the sender even if its EVM call reverted.
+// Only a successful Set-key changes the signing method of that address.
+func collectSupplySigners(ctx context.Context, bc *core.BlockChain, h *types.Header, updates map[common.Hash]string) error {
+	block := bc.GetBlock(h.Hash(), h.Number.Uint64())
+	if block == nil || len(block.Transactions()) == 0 {
+		return fmt.Errorf("missing account transactions at block %d", h.Number)
+	}
+	signer := types.MakeSigner(bc.Config(), h.Number)
+	var receipts types.Receipts
+	for i, tx := range block.Transactions() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		from, err := types.Sender(signer, tx)
+		if err != nil {
+			return fmt.Errorf("cannot identify sender at block %d: %w", h.Number, err)
+		}
+		kind := tx.Type()
+		if auth, ok := tx.FrameAuthorization(); ok {
+			kind = tx.FrameScheme()
+			if auth.ChangesKey() {
+				if receipts == nil {
+					receipts = bc.GetReceiptsByHash(block.Hash())
+				}
+				if len(receipts) != len(block.Transactions()) || receipts[i] == nil || receipts[i].TxHash != tx.Hash() {
+					return fmt.Errorf("missing Set-key receipt at block %d", h.Number)
+				}
+				if receipts[i].Status != types.ReceiptStatusSuccessful {
+					if !auth.Initial() {
+						continue // A failed rotation retains the previous PQ key.
+					}
+					kind = 0
+				}
+			}
+		} else if kind <= gethtypes.SetCodeTxType {
+			kind = 0 // Legacy and typed Ethereum envelopes all use ECDSA.
+		}
+		label := supplySchemes[kind]
+		if label == "" {
+			return fmt.Errorf("unknown signature type %d at block %d", kind, h.Number)
+		}
+		updates[crypto.Keccak256Hash(from[:])] = label
+	}
+	return nil
+}
+
+// Include receivers of rewards and internal transfers even without a top-level
+// transaction. Ordinary contracts, the burn address and protocol state are
+// excluded. EIP-7702 and Set-key accounts have delegation code.
+func countSupplyLeaves(ctx context.Context, db state.Database, nodes trie.NodeIterator, counts map[string]uint64, known, updates map[common.Hash]string, remove bool) error {
+	zero := crypto.Keccak256Hash(common.Address{}.Bytes())
+	system := crypto.Keccak256Hash(gethparams.SystemAddress[:])
+	history := crypto.Keccak256Hash(gethparams.HistoryStorageAddress[:])
+	empty := crypto.Keccak256Hash(nil)
+	it := trie.NewIterator(nodes)
+	for it.Next() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		key := common.BytesToHash(it.Key)
+		if key == zero || key == system || key == history {
+			continue
+		}
+		var account state.Account
+		if err := rlp.DecodeBytes(it.Value, &account); err != nil {
+			return err
+		}
+		label := updates[key]
+		if label == "" {
+			label = known[key]
+		}
+		if codeHash := common.BytesToHash(account.CodeHash); codeHash != empty {
+			code, err := db.ContractCode(key, codeHash)
+			if err != nil {
+				return err
+			}
+			if _, delegated := gethtypes.ParseDelegation(code); !delegated {
+				continue
+			}
+			if label == "ECDSA" && !gethtypes.IsEIP7702Delegation(code) {
+				label = "" // Self-delegation may permanently retire ECDSA.
+			}
+		}
+		if label == "" {
+			label = "Unknown"
+		}
+		if remove {
+			if counts[label] == 0 {
+				return errors.New("inconsistent account counts")
+			}
+			counts[label]--
+		} else {
+			counts[label]++
+		}
+	}
+	return it.Err
 }
 
 func supplyAt(db *state.StateDB, height uint64) (*BFTSupply, error) {
@@ -176,7 +381,7 @@ func supplyAt(db *state.StateDB, height uint64) (*BFTSupply, error) {
 
 // BFTSupply returns a snapshot for the current full block. Candidate counts
 // are node-local observations for work on top of that block's key head.
-func (api *PublicEthereumAPI) BFTSupply() (*BFTSupply, error) {
+func (api *PublicEthereumAPI) BFTSupply(ctx context.Context) (*BFTSupply, error) {
 	bc, keys := api.e.BlockChain(), api.e.KeyBlockChain()
 	if bc == nil || keys == nil || api.e.CandidatePool() == nil || !bc.Config().PQFromGenesis() ||
 		bc.Config().ChainID.Cmp(params.MainnetChainConfig.ChainID) != 0 ||
@@ -216,15 +421,14 @@ func (api *PublicEthereumAPI) BFTSupply() (*BFTSupply, error) {
 	report.GenesisHash, report.KeyGenesisHash = bc.Genesis().Hash(), keys.Genesis().Hash()
 	report.BlockNumber, report.BlockHash = head.NumberU64(), head.Hash()
 	report.KeyBlockHash, report.CommitteeHash = key.Hash(), key.CommitteeHash()
-	report.CommitteeSize, report.NonTrustedLimit = len(cm.List), params.NonTrustedCountThresold
-	for _, seat := range cm.List {
-		if !keys.IsTrustedMember(seat) {
-			report.NonTrustedMembers++
-		}
+	report.CommitteeSize = len(cm.List)
+	report.AccountCounts, err = api.accounts.snapshot(ctx, bc, head)
+	if err != nil {
+		return nil, err
 	}
 	report.PoWSubmissions, report.PoWSubmitters, report.PoWCandidates = api.e.CandidatePool().PoWCounts(key)
-	if keys.CurrentBlock().Hash() != expected {
-		return nil, errors.New("key head changed during supply query")
+	if keys.CurrentBlock().Hash() != expected || bc.GetCanonicalHash(head.NumberU64()) != head.Hash() {
+		return nil, errors.New("chain head changed during supply query")
 	}
 	return report, nil
 }

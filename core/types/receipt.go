@@ -69,8 +69,28 @@ type Receipt struct {
 	TransactionIndex uint        `json:"transactionIndex"`
 }
 
+// Keep the receipt type check in the field override so regenerated codecs
+// accept the same native PQ and frame envelopes as DecodeRLP.
+type receiptJSONType byte
+
+func (t receiptJSONType) MarshalText() ([]byte, error) {
+	return hexutil.Uint64(t).MarshalText()
+}
+
+func (t *receiptJSONType) UnmarshalJSON(input []byte) error {
+	var kind hexutil.Uint64
+	if err := kind.UnmarshalJSON(input); err != nil {
+		return err
+	}
+	if kind > 0xff || (kind > 4 && kind != hexutil.Uint64(FrameTxType) && !IsNativePQType(byte(kind))) {
+		return errors.New("invalid receipt type")
+	}
+	*t = receiptJSONType(kind)
+	return nil
+}
+
 type receiptMarshaling struct {
-	Type              hexutil.Uint64
+	Type              receiptJSONType
 	PostState         hexutil.Bytes
 	Status            hexutil.Uint64
 	CumulativeGasUsed hexutil.Uint64

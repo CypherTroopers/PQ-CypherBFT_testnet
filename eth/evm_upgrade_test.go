@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cypherium/cypher"
 	"github.com/cypherium/cypher/accounts"
 	"github.com/cypherium/cypher/common"
 	"github.com/cypherium/cypher/common/hexutil"
@@ -22,6 +23,7 @@ import (
 	"github.com/cypherium/cypher/core/types"
 	"github.com/cypherium/cypher/core/vm"
 	"github.com/cypherium/cypher/crypto"
+	"github.com/cypherium/cypher/ethclient"
 	"github.com/cypherium/cypher/event"
 	"github.com/cypherium/cypher/internal/ethapi"
 	"github.com/cypherium/cypher/params"
@@ -107,9 +109,185 @@ func traceCallClientWithForks(t *testing.T, selfDelegation, setKey, metaMask *bi
 	if err := server.RegisterName("eth", ethapi.NewPublicEthereumAPI(e.APIBackend)); err != nil {
 		t.Fatal(err)
 	}
+	if err := server.RegisterName("eth", ethapi.NewPublicTransactionPoolAPI(e.APIBackend, new(ethapi.AddrLocker))); err != nil {
+		t.Fatal(err)
+	}
 	client := rpc.DialInProc(server)
 	t.Cleanup(client.Close)
 	return client, e
+}
+
+// Check the public wire format and the console against a real memory database.
+func TestBlockReceiptsRPC(t *testing.T) {
+	client, e := traceCallClient(t)
+	call := func(ref any) json.RawMessage {
+		t.Helper()
+		var result json.RawMessage
+		if err := client.Call(&result, "eth_getBlockReceipts", ref); err != nil {
+			t.Fatal("getBlockReceipts", err)
+		}
+		return result
+	}
+	parent := e.blockchain.CurrentBlock()
+	for _, ref := range []any{"earliest", "0x0", "latest", parent.Hash()} {
+		if string(call(ref)) != "[]" {
+			t.Fatal("empty block must return an empty array")
+		}
+	}
+	// BatchCall decodes directly into RawMessage, retaining literal JSON null.
+	for _, ref := range []any{"0x99", common.Hash{}, "safe", "finalized", "pending"} {
+		var raw json.RawMessage
+		batch := []rpc.BatchElem{{Method: "eth_getBlockReceipts", Args: []any{ref}, Result: &raw}}
+		if err := client.BatchCall(batch); err != nil || batch[0].Error != nil || string(raw) != "null" {
+			t.Fatal("unavailable block must return null", ref, err, batch[0].Error)
+		}
+	}
+	for _, ref := range []any{"0x01", "oops", nil, map[string]any{},
+		map[string]any{"blockHash": parent.Hash(), "blockNumber": "0x0"},
+		map[string]any{"blockNumber": "0x0", "requireCanonical": true},
+		map[string]any{"blockHash": parent.Hash(), "blockNumber": nil},
+		map[string]any{"blockHash": parent.Hash(), "requireCanonical": nil},
+		map[string]any{"blockHash": nil}, map[string]any{"blockNumber": nil},
+		map[string]any{"blockNumber": "0x8000000000000000"}, map[string]any{"BlockNumber": "0x0"},
+		map[string]any{"blockHash": parent.Hash(), "extra": 1}} {
+		if err := client.Call(nil, "eth_getBlockReceipts", ref); err == nil {
+			t.Fatalf("accepted invalid selector %v", ref)
+		}
+	}
+	if err := client.Call(nil, "eth_getBlockReceipts"); err == nil {
+		t.Fatal("missing block argument")
+	}
+	sdk := ethclient.NewClient(client)
+	if empty, err := sdk.BlockReceipts(t.Context(), rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)); err != nil || empty == nil || len(empty) != 0 {
+		t.Fatal("empty SDK block", err)
+	}
+	for _, ref := range []rpc.BlockNumberOrHash{rpc.BlockNumberOrHashWithNumber(99), rpc.BlockNumberOrHashWithHash(common.Hash{}, false)} {
+		if _, err := sdk.BlockReceipts(t.Context(), ref); !errors.Is(err, cypher.NotFound) {
+			t.Fatal("missing SDK block", err)
+		}
+	}
+	var missing json.RawMessage
+	if err := client.Call(&missing, "eth_getTransactionReceipt", common.Hash{}); err != nil || missing != nil {
+		t.Fatal("unknown transaction", err)
+	}
+
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := e.blockchain.Config()
+	to := common.HexToAddress("0x70001")
+	tx, err := types.SignTx(types.NewTransaction(0, to, common.Big1, 21000, big.NewInt(params.TransferGasPrice), nil),
+		types.NewEIP155Signer(cfg.ChainID), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	header := parent.Header()
+	header.Number, header.ParentHash, header.GasUsed = big.NewInt(1), parent.Hash(), 21000
+	header.Time += 1000
+	receipts := types.Receipts{types.NewReceipt(nil, false, 21000)}
+	receipts[0].Logs = []*types.Log{{Address: to, Topics: []common.Hash{common.HexToHash("0x123")}, Data: []byte{42}}}
+	receipts[0].Bloom = types.CreateBloom(receipts)
+	block := types.NewBlock(header, []*types.Transaction{tx}, nil, receipts, new(trie.Trie))
+	rawdb.WriteBlock(e.chainDb, block)
+	rawdb.WriteCanonicalHash(e.chainDb, block.Hash(), 1)
+	if err := client.Call(nil, "eth_getBlockReceipts", "0x1"); err == nil {
+		t.Fatal("missing receipt data reported as a successful block")
+	}
+	rawdb.WriteReceipts(e.chainDb, block.Hash(), 1, receipts)
+	// Block lookup must work before the individual transaction index exists.
+	want := call("0x1")
+	var decoded types.Receipts
+	if err := json.Unmarshal(want, &decoded); err != nil || len(decoded) != 1 || decoded[0].TxHash != tx.Hash() ||
+		len(decoded[0].Logs) != 1 || decoded[0].Logs[0].BlockHash != block.Hash() || decoded[0].Logs[0].TxHash != tx.Hash() {
+		t.Fatal("block lookup or receipt log metadata", err)
+	}
+	// Never return an incomplete list or attach a mismatched receipt to a transaction.
+	backend := &feeBackend{forkEstimateBackend: &forkEstimateBackend{parent: block}}
+	api := ethapi.NewPublicBlockChainAPI(backend)
+	ref := ethapi.ReceiptBlock{BlockNumberOrHash: rpc.BlockNumberOrHashWithNumber(1)}
+	wrong := *decoded[0]
+	wrong.TransactionIndex++
+	for _, bad := range []types.Receipts{{nil}, {&wrong}, {decoded[0], decoded[0]}} {
+		backend.receipts = bad
+		if got, err := api.GetBlockReceipts(t.Context(), ref); err == nil || got != nil {
+			t.Fatal("returned inconsistent receipt data")
+		}
+	}
+	backend.receipts = decoded
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := api.GetBlockReceipts(cancelled, ref); !errors.Is(err, context.Canceled) {
+		t.Fatal("cancelled block receipt request", err)
+	}
+	for _, ref := range []any{block.Hash(), map[string]any{"blockNumber": "0x1"},
+		map[string]any{"blockHash": block.Hash(), "requireCanonical": true}} {
+		if !bytes.Equal(call(ref), want) {
+			t.Fatal("inconsistent results by number and hash")
+		}
+	}
+	rawdb.WriteTxLookupEntries(e.chainDb, block)
+	var single json.RawMessage
+	if err := client.Call(&single, "eth_getTransactionReceipt", tx.Hash()); err != nil || !bytes.Equal(single, want[1:len(want)-1]) {
+		t.Fatal("individual receipt differs from the block entry", err)
+	}
+	for _, ref := range []rpc.BlockNumberOrHash{rpc.BlockNumberOrHashWithNumber(1), rpc.BlockNumberOrHashWithHash(block.Hash(), true)} {
+		got, err := sdk.BlockReceipts(t.Context(), ref)
+		if err != nil || len(got) != 1 || got[0].TxHash != tx.Hash() || got[0].GasUsed != 21000 {
+			t.Fatal("block receipts SDK", err)
+		}
+	}
+	header.Time++
+	side := types.NewBlock(header, []*types.Transaction{tx}, nil, receipts, new(trie.Trie))
+	rawdb.WriteBlock(e.chainDb, side)
+	rawdb.WriteReceipts(e.chainDb, side.Hash(), 1, receipts)
+	if err := json.Unmarshal(call(side.Hash()), &decoded); err != nil || len(decoded) != 1 || decoded[0].BlockHash != side.Hash() {
+		t.Fatal("side block borrowed a canonical receipt", err)
+	}
+	if err := client.Call(nil, "eth_getBlockReceipts", map[string]any{"blockHash": side.Hash(), "requireCanonical": true}); err == nil {
+		t.Fatal("accepted a non-canonical hash")
+	}
+	// Never use a cached height across a reorg or after unindexing.
+	rawdb.WriteCanonicalHash(e.chainDb, side.Hash(), 1)
+	if r, err := sdk.TransactionReceipt(t.Context(), tx.Hash()); err != nil || r.BlockHash != side.Hash() {
+		t.Fatal("transaction lookup did not follow canonical block", err)
+	}
+	rawdb.WriteCanonicalHash(e.chainDb, block.Hash(), 1)
+	rawdb.DeleteTxLookupEntry(e.chainDb, tx.Hash())
+	if _, err := sdk.TransactionReceipt(t.Context(), tx.Hash()); !errors.Is(err, cypher.NotFound) {
+		t.Fatal("cached transaction survived index deletion", err)
+	}
+	rawdb.WriteTxLookupEntries(e.chainDb, block)
+	t.Chdir("..") // Source maps are resolved from the repository root.
+	var out bytes.Buffer
+	js, err := console.New(console.Config{DataDir: t.TempDir(), Client: client, Printer: &out})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer js.Stop(false)
+	for _, input := range []string{"1", "'0x1'", "'" + block.Hash().Hex() + "'", "{blockNumber:'0x1'}"} {
+		out.Reset()
+		js.Evaluate("eth.getBlockReceipts(" + input + ")[0].gasUsed === eth.getTransactionReceipt('" + tx.Hash().Hex() + "').gasUsed")
+		if !strings.Contains(out.String(), "true") {
+			t.Fatalf("console receipt lookup %s: %s", input, out.String())
+		}
+	}
+}
+
+func TestReceiptJSONTypes(t *testing.T) {
+	for _, kind := range []uint64{0, 1, 2, 3, 4, 5, 6, 7, 0x43, 0x44, 0x46, 0x4d, 0x4e, 0x100, 0x144} {
+		raw, err := json.Marshal(types.Receipt{Logs: []*types.Log{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		data := bytes.Replace(raw, []byte(`"type":"0x0"`), []byte(`"type":"`+hexutil.EncodeUint64(kind)+`"`), 1)
+		var r types.Receipt
+		err = json.Unmarshal(data, &r)
+		valid := kind <= 4 || kind == uint64(types.FrameTxType) || (kind >= 0x44 && kind <= 0x4d)
+		if (err == nil) != valid || (valid && uint64(r.Type) != kind) {
+			t.Fatalf("receipt type %#x: %v", kind, err)
+		}
+	}
 }
 
 func TestNewchainClock(t *testing.T) {

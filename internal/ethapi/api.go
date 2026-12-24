@@ -19,6 +19,7 @@ package ethapi
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -781,6 +782,101 @@ func (s *PublicBlockChainAPI) GetBlockByHash(ctx context.Context, hash common.Ha
 		return s.rpcMarshalBlock(ctx, block, true, fullTx)
 	}
 	return nil, err
+}
+
+// ReceiptBlock keeps receipt-specific tags local to this RPC. A pending
+// miner block in Cypher aliases the current head. There are no separate
+// pending receipts or safe/finalized head pointers to return for these tags.
+type ReceiptBlock struct{ rpc.BlockNumberOrHash }
+
+func (b *ReceiptBlock) UnmarshalJSON(input []byte) error {
+	*b = ReceiptBlock{}
+	if len(input) > 0 && input[0] == '{' {
+		// EIP-1898 permits requireCanonical only with a block hash.
+		var ref map[string]json.RawMessage
+		if err := json.Unmarshal(input, &ref); err != nil {
+			return err
+		}
+		if raw, ok := ref["blockNumber"]; ok && len(ref) == 1 {
+			var n hexutil.Uint64
+			if err := json.Unmarshal(raw, &n); err != nil || rpc.BlockNumber(n) < 0 {
+				return errors.New("invalid block number")
+			}
+			b.BlockNumberOrHash = rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(n))
+			return nil
+		}
+		var hash common.Hash
+		var canonical bool
+		if raw, ok := ref["requireCanonical"]; ok {
+			if string(raw) == "null" || json.Unmarshal(raw, &canonical) != nil {
+				return errors.New("requireCanonical must be a boolean")
+			}
+			delete(ref, "requireCanonical")
+		}
+		if len(ref) != 1 || json.Unmarshal(ref["blockHash"], &hash) != nil {
+			return errors.New("expected a block number or a block hash with optional requireCanonical")
+		}
+		b.BlockNumberOrHash = rpc.BlockNumberOrHashWithHash(hash, canonical)
+		return nil
+	}
+	var tag string
+	if err := json.Unmarshal(input, &tag); err != nil || tag == "" {
+		return errors.New("expected a block number, hash or tag")
+	}
+	switch tag {
+	case "pending", "safe", "finalized":
+		return nil
+	}
+	return b.BlockNumberOrHash.UnmarshalJSON(input)
+}
+
+// GetBlockReceipts resolves the block once and never requires a per-transaction
+// lookup index. Unknown blocks return null and known empty blocks return [].
+func (s *PublicBlockChainAPI) GetBlockReceipts(ctx context.Context, ref ReceiptBlock) ([]map[string]interface{}, error) {
+	var block *types.Block
+	var err error
+	if hash, ok := ref.Hash(); ok {
+		block, err = s.b.BlockByHash(ctx, hash)
+		if err == nil && block != nil && ref.RequireCanonical {
+			canonical, err := s.b.HeaderByNumber(ctx, rpc.BlockNumber(block.NumberU64()))
+			if err != nil {
+				return nil, err
+			}
+			if canonical == nil || canonical.Hash() != hash {
+				return nil, errors.New("hash is not currently canonical")
+			}
+		}
+	} else if number, ok := ref.Number(); ok {
+		block, err = s.b.BlockByNumber(ctx, number)
+	}
+	if err != nil || block == nil {
+		return nil, err
+	}
+	hash, txs := block.Hash(), block.Transactions()
+	receipts, err := s.b.GetReceipts(ctx, hash)
+	if err != nil {
+		return nil, err
+	}
+	if len(receipts) != len(txs) {
+		return nil, fmt.Errorf("block %d has %d transactions but %d receipts", block.NumberU64(), len(txs), len(receipts))
+	}
+	header, config := block.Header(), s.b.ChainConfig()
+	result := make([]map[string]interface{}, len(txs))
+	for i, tx := range txs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		r := receipts[i]
+		if r == nil || r.BlockHash != hash || r.BlockNumber == nil || r.BlockNumber.Cmp(header.Number) != 0 ||
+			r.TransactionIndex != uint(i) || r.TxHash != tx.Hash() || r.Type != tx.Type() {
+			return nil, fmt.Errorf("invalid receipt at block %d index %d", block.NumberU64(), i)
+		}
+		result[i], err = marshalReceipt(tx, r, header, config)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
 }
 
 // GetUncleByBlockNumberAndIndex returns the uncle block for the given block hash and index. When fullTx is true
@@ -1713,29 +1809,47 @@ func (s *PublicTransactionPoolAPI) GetRawTransactionByHash(ctx context.Context, 
 // GetTransactionReceipt returns the transaction receipt for the given transaction hash.
 func (s *PublicTransactionPoolAPI) GetTransactionReceipt(ctx context.Context, hash common.Hash) (map[string]interface{}, error) {
 	tx, blockHash, blockNumber, index, err := s.b.GetTransaction(ctx, hash)
-	if err != nil {
-		return nil, nil
+	if err != nil || tx == nil {
+		return nil, err
 	}
 	receipts, err := s.b.GetReceipts(ctx, blockHash)
 	if err != nil {
 		return nil, err
 	}
-	if len(receipts) <= int(index) {
+	if index >= uint64(len(receipts)) {
 		return nil, nil
 	}
 	receipt := receipts[index]
+	if receipt == nil || receipt.Type != tx.Type() || receipt.BlockNumber == nil || receipt.BlockNumber.Uint64() != blockNumber ||
+		receipt.BlockHash != blockHash || receipt.TxHash != hash || uint64(receipt.TransactionIndex) != index {
+		return nil, errors.New("transaction and receipt do not match")
+	}
+	var head *types.Header
+	if tx.Typed() != nil && tx.Type() >= eth.DynamicFeeTxType {
+		head, err = s.b.HeaderByHash(ctx, blockHash)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return marshalReceipt(tx, receipt, head, s.b.ChainConfig())
+}
 
+// Both receipt methods use identical sender, fee and log formatting.
+func marshalReceipt(tx *types.Transaction, receipt *types.Receipt, head *types.Header, config *params.ChainConfig) (map[string]interface{}, error) {
 	var signer types.Signer = types.HomesteadSigner{}
 	if tx.Protected() {
 		signer = types.NewEIP155Signer(tx.ChainId())
 	}
-	from, _ := types.Sender(signer, tx)
+	from, err := types.Sender(signer, tx)
+	if err != nil {
+		return nil, err
+	}
 
 	fields := map[string]interface{}{
-		"blockHash":         blockHash,
-		"blockNumber":       hexutil.Uint64(blockNumber),
-		"transactionHash":   hash,
-		"transactionIndex":  hexutil.Uint64(index),
+		"blockHash":         receipt.BlockHash,
+		"blockNumber":       hexutil.Uint64(receipt.BlockNumber.Uint64()),
+		"transactionHash":   receipt.TxHash,
+		"transactionIndex":  hexutil.Uint64(receipt.TransactionIndex),
 		"from":              from,
 		"to":                tx.To(),
 		"gasUsed":           hexutil.Uint64(receipt.GasUsed),
@@ -1752,22 +1866,16 @@ func (s *PublicTransactionPoolAPI) GetTransactionReceipt(ctx context.Context, ha
 	}
 	fields["type"] = hexutil.Uint64(tx.Type())
 	fields["effectiveGasPrice"] = (*hexutil.Big)(tx.GasPrice())
-	if tx.Typed() != nil && tx.Type() >= eth.DynamicFeeTxType {
-		head, err := s.b.HeaderByHash(ctx, blockHash)
-		if err != nil {
-			return nil, err
-		}
-		if head != nil {
-			fields["effectiveGasPrice"] = (*hexutil.Big)(tx.EffectiveGasPrice(head.BaseFee))
-			if tx.Type() == eth.BlobTxType {
-				fields["blobGasUsed"] = hexutil.Uint64(tx.BlobGas())
-				fields["blobGasPrice"] = (*hexutil.Big)(head.BlobFee(s.b.ChainConfig()))
-			}
+	if tx.Typed() != nil && tx.Type() >= eth.DynamicFeeTxType && head != nil {
+		fields["effectiveGasPrice"] = (*hexutil.Big)(tx.EffectiveGasPrice(head.BaseFee))
+		if tx.Type() == eth.BlobTxType {
+			fields["blobGasUsed"] = hexutil.Uint64(tx.BlobGas())
+			fields["blobGasPrice"] = (*hexutil.Big)(head.BlobFee(config))
 		}
 	}
 
 	if receipt.Logs == nil {
-		fields["logs"] = [][]*types.Log{}
+		fields["logs"] = []*types.Log{}
 	}
 	// If the ContractAddress is 20 0x0 bytes, assume it is not a contract creation
 	if receipt.ContractAddress != (common.Address{}) {

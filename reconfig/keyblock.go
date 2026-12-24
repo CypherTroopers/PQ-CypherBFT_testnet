@@ -113,7 +113,10 @@ func (keyS *keyService) verifyKeyBlock(keyblock *types.KeyBlock, bestCandi *type
 	if err := verifyKeyBlockLeaderForCommittee(prepareView, prepareCommittee, keyblock.LeaderPubKey()); err != nil {
 		return err
 	}
-	if keyblock.HasNewNode() {
+	if keyblock.HasPoWWinner() {
+		if !keyblock.HasNewNode() && !keyS.config.PQFromGenesis() {
+			return types.ErrInvalidCommittee
+		}
 		if err := kbc.ValidateMiningCandidate(parent, bestCandi); err != nil {
 			return err
 		}
@@ -177,7 +180,7 @@ func (keyS *keyService) verifyKeyBlock(keyblock *types.KeyBlock, bestCandi *type
 	}
 
 	keyType := keyblock.BlockType()
-	if keyType == types.PowReconfig || keyType == types.PacePowReconfig {
+	if keyblock.HasPoWWinner() {
 		if bestCandi == nil {
 			return fmt.Errorf("keyblock verify failed, pow reconfig need the best candidate")
 		}
@@ -232,7 +235,7 @@ func (keyS *keyService) verifyKeyBlock(keyblock *types.KeyBlock, bestCandi *type
 		return fmt.Errorf("keyblock verify failed, chash:%x, block hash:%x", mb.RlpHash(), keyblock.CommitteeHash())
 	}
 
-	if keyType == types.PowReconfig || keyType == types.PacePowReconfig {
+	if keyblock.HasNewNode() {
 		if outer == nil {
 			return fmt.Errorf("keyblock verify failed, PowReconfig or PacePowReconfig should has outer")
 		}
@@ -259,7 +262,10 @@ func (keyS *keyService) verifyKeyBlock(keyblock *types.KeyBlock, bestCandi *type
 	if mb.Leader().CoinBase != keyblock.LeaderAddress() || mb.Leader().Public != keyblock.LeaderPubKey() {
 		return fmt.Errorf("keyblock verify failed, leader is not correct")
 	}
-	if mb.In().CoinBase != keyblock.InAddress() || mb.In().Public != keyblock.InPubKey() {
+	// A winner without a seat was checked against the sealed candidate
+	// above. DerivePQCommittee also checked the complete rotated roster.
+	rewardOnly := keyblock.HasPoWWinner() && !keyblock.HasNewNode()
+	if !rewardOnly && (mb.In().CoinBase != keyblock.InAddress() || mb.In().Public != keyblock.InPubKey()) {
 		return fmt.Errorf("keyblock verify failed, in is not correct")
 	}
 	if bftview.InRescueMode(keyblock.NumberU64(), keyblock.Hash()) {
@@ -367,21 +373,23 @@ func (keyS *keyService) tryProposalChangeCommittee(leaderIndex uint, isDone bool
 	}
 	header.BlockType = reconfigType
 
-	if reconfigType == types.PowReconfig || reconfigType == types.PacePowReconfig {
+	var winner *common.Cnode
+	if best != nil {
 		ck := best.KeyCandidate
 		header.Time, header.Difficulty, header.MixDigest, header.Nonce = ck.Time, ck.Difficulty, ck.MixDigest, ck.Nonce
-		newNode := &common.Cnode{
+		winner = &common.Cnode{
 			Address:  net.IP(best.IP).String() + ":" + strconv.Itoa(best.Port),
 			CoinBase: best.Coinbase,
 			Public:   best.PubKey,
 		}
-
+	}
+	if winner != nil && (!keyS.config.PQFromGenesis() || keyS.kbc.CanJoinPQCommittee(mb, winner)) {
 		var outer *common.Cnode
 		if keyS.config.PQFromGenesis() {
-			outer = mb.AddByPublicKey(newNode, int(leaderIndex), badAddress)
+			outer = mb.AddByPublicKey(winner, int(leaderIndex), badAddress)
 		} else {
 			badAddress = keyS.getBadAddress()
-			outer = mb.Add(newNode, int(leaderIndex), badAddress)
+			outer = mb.Add(winner, int(leaderIndex), badAddress)
 		}
 		if outer == nil { //not new add
 			return nil, nil, nil, fmt.Errorf("not new best candidate")
@@ -390,10 +398,8 @@ func (keyS *keyService) tryProposalChangeCommittee(leaderIndex uint, isDone bool
 		if badAddress != "" && keyS.seatID(outer) == badAddress {
 			outerCoinBase = "*" + outerCoinBase
 		}
-
-	} else { //exchange in internal
+	} else {
 		mb.Add(nil, int(leaderIndex), "")
-		outerPublic, outerCoinBase = "", ""
 	}
 
 	header.CommitteeHash = mb.RlpHash()
@@ -404,8 +410,12 @@ func (keyS *keyService) tryProposalChangeCommittee(leaderIndex uint, isDone bool
 		}
 		header.T_Number = tip.NumberU64()
 	}
+	in := mb.In()
+	if winner != nil {
+		in = winner
+	}
 	keyblock := types.NewKeyBlock(header)
-	keyblock = keyblock.WithBody(mb.In().Public, mb.In().CoinBase, outerPublic, outerCoinBase, mb.Leader().Public, mb.Leader().CoinBase)
+	keyblock = keyblock.WithBody(in.Public, in.CoinBase, outerPublic, outerCoinBase, mb.Leader().Public, mb.Leader().CoinBase)
 	log.Info("tryProposalChangeCommittee", "committeeHash", header.CommitteeHash, "leader", keyblock.LeaderPubKey(), "outerCoinBase", outerCoinBase)
 	if !mb.Store(keyblock) && keyS.config.PQConsensusActive(header.NumberU64(), false) {
 		return nil, nil, nil, types.ErrInvalidCommittee
@@ -545,9 +555,8 @@ func (ks *keyService) pqParticipation(key *types.KeyBlock, tip *types.Block, rot
 			}
 		}
 	}
-	// Reserve the outgoing seat before choosing a leader, even when the
-	// winner is not known yet. At the limit only a trusted miner can win,
-	// so an outside seat must be reserved even if nobody missed a vote.
+	// Reserve the outgoing seat before choosing a leader. Only a
+	// winning miner eligible for a seat can replace this signer.
 	eligible, highest := cm.List, 0
 	if outside := ks.kbc.NonTrustedAtLimit(cm); len(outside) != 0 {
 		eligible, highest = outside, -1
